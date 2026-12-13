@@ -23,25 +23,38 @@ def main():
         print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.")
         return
 
+    auth_val = REVIEWNOTE_AUTH
+    for prefix in ("cookie:", "Cookie:", "authorization:", "Authorization:"):
+        if auth_val.startswith(prefix):
+            auth_val = auth_val[len(prefix):].strip()
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "application/json, text/plain, */*",
         "Referer": "https://www.reviewnote.co.kr/",
     }
 
-    if REVIEWNOTE_AUTH.lower().startswith("bearer "):
-        headers["Authorization"] = REVIEWNOTE_AUTH
-    elif "=" in REVIEWNOTE_AUTH:
-        headers["Cookie"] = REVIEWNOTE_AUTH
+    if auth_val.lower().startswith("bearer "):
+        headers["Authorization"] = auth_val
+    elif "=" in auth_val:
+        headers["Cookie"] = auth_val
     else:
-        headers["Authorization"] = f"Bearer {REVIEWNOTE_AUTH}"
+        headers["Authorization"] = f"Bearer {auth_val}"
 
     res = requests.get(REVIEWNOTE_API_URL, headers=headers, timeout=30)
     if res.status_code in (401, 403):
         raise RuntimeError(f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code}): REVIEWNOTE_AUTH 값을 갱신해 주세요.")
     res.raise_for_status()
 
-    data = res.json()
+    try:
+        data = res.json()
+    except Exception:
+        preview = res.text[:200].replace("\n", " ")
+        raise RuntimeError(
+            f"JSON 응답이 아닙니다 (HTTP {res.status_code}, Content-Type: {res.headers.get('Content-Type')}). "
+            f"응답 미리보기: {preview!r}"
+        )
+
     if isinstance(data, list):
         campaigns = data
     elif isinstance(data, dict):
