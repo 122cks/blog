@@ -145,8 +145,7 @@ def main():
         deadline_m = re.search(
             r"(?:마감|등록기간|리뷰기간|작성기간)[^\d]*(\d{1,2}[./-]\d{1,2})", body
         )
-        link_m = re.search(r"https?://[^\s"'<>]+", body)
-
+        link_m = re.search(r'https?://[^\s"<>]+', body)
         if store_name:
             items.append({
                 "targetSheet": "릴스 체험단" if "릴스" in full_text else "블로그 체험단",
