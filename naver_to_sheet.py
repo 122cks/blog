@@ -130,6 +130,10 @@ PLATFORM_RULES = [
     ("체리뷰", "체리뷰"),
 ]
 
+PHONE_REGEX = re.compile(
+    r"(?:010|011|016|017|018|019|02|031|032|033|041|042|043|044|051|052|053|054|055|061|062|063|064|070|050\d)[-\s.)]?\d{3,4}[-\s.]?\d{4}"
+)
+
 
 def decode_mime(value):
     if not value:
@@ -210,6 +214,16 @@ def extract_store_name(subject, body):
     return m.group(1).strip() if m else ""
 
 
+def extract_contact(body):
+    labeled = re.search(r"(?:연락처|전화번호|예약번호|문의처|핸드폰)\s*[:：]?\s*([0-9\-().\s]{9,18})", body)
+    if labeled:
+        m = PHONE_REGEX.search(labeled.group(1))
+        if m:
+            return re.sub(r"\s+", "", m.group(0))
+    m = PHONE_REGEX.search(body)
+    return re.sub(r"\s+", "", m.group(0)) if m else ""
+
+
 def main():
     mail = imaplib.IMAP4_SSL("imap.naver.com", 993)
     mail.login(NAVER_ID, NAVER_PW)
@@ -242,6 +256,7 @@ def main():
             r"(?:마감|등록기간|리뷰기간|작성기간)[^\d]*(\d{1,2}[./-]\d{1,2})", body
         )
         link_m = re.search(r'https?://[^\s"<>]+', body)
+        contact = extract_contact(body)
         if store_name:
             items.append({
                 "targetSheet": "릴스 체험단" if "릴스" in full_text else "블로그 체험단",
@@ -253,6 +268,7 @@ def main():
                 "benefit": "",
                 "note": "체험중",
                 "link": link_m.group(0) if link_m else "",
+                "contact": contact,
             })
 
     mail.logout()
