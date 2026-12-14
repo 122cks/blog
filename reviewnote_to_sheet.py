@@ -9,6 +9,7 @@ REVIEWNOTE_APPLIED_API_URL = os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").st
 REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
 
+MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
 MAX_PAGES = 6
 
@@ -27,6 +28,16 @@ TIME_FIELD_KEYS = [
     "guide",
     "notice",
     "description",
+]
+
+CONTACT_FIELD_KEYS = [
+    "contact",
+    "phone",
+    "tel",
+    "phoneNumber",
+    "reservationPhone",
+    "managerPhone",
+    "storePhone",
 ]
 
 
@@ -50,7 +61,7 @@ def build_headers(auth_raw):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.reviewnote.co.kr/",
+        "Referer": MY_CAMPAIGN_REFERER,
     }
 
     if auth_val.lower().startswith("bearer "):
@@ -192,6 +203,26 @@ def fetch_campaign_detail(cid, headers):
     return {}
 
 
+def extract_contact(obj):
+    if not isinstance(obj, dict):
+        return ""
+    for key in CONTACT_FIELD_KEYS:
+        val = str(obj.get(key) or "").strip()
+        if val:
+            return val
+    # 안내문 안에 전화번호가 적혀 있는 경우 추출
+    for key in ("reservationGuide", "visitGuide", "guide", "notice", "description"):
+        val = str(obj.get(key) or "")
+        if val:
+            m = re.search(
+                r"(?:010|011|016|017|018|019|02|031|032|033|041|042|043|044|051|052|053|054|055|061|062|063|064|070|050\d)[-\s.)]?\d{3,4}[-\s.]?\d{4}",
+                val,
+            )
+            if m:
+                return re.sub(r"\s+", "", m.group(0))
+    return ""
+
+
 def extract_available_time(obj):
     if not isinstance(obj, dict):
         return ""
@@ -208,7 +239,6 @@ def extract_available_time(obj):
             text = re.sub(r"\s+", " ", text).strip()
             if not text:
                 continue
-            # 긴 안내문인 경우 시간/요일 관련 문장만 추출
             if key in ("guide", "visitGuide", "reservationGuide", "notice", "description"):
                 matches = re.findall(
                     r"[^.。\n]*(?:오전|오후|\d{1,2}\s*시|\d{1,2}:\d{2}|월~|평일|주말|방문\s*가능|예약\s*가능)[^.。\n]*",
@@ -237,7 +267,7 @@ def build_applied_candidate_urls(base_url):
     decoded = unquote(base_url)
     candidates = []
 
-    status_pattern = re.compile(r"SELECTED|SELECT|APPROVED")
+    status_pattern = re.compile(r"SELECTED|SELECT|APPROVED|ALL", re.IGNORECASE)
     if status_pattern.search(decoded):
         for target_status in ("APPLY", "APPLIED", "WAIT", "PENDING", "READY"):
             replaced_raw = status_pattern.sub(target_status, base_url)
@@ -325,10 +355,12 @@ def main():
         target_sheet = "릴스 체험단" if channel in ("INSTAGRAM", "REELS", "CLIP", "SHORTS") else "블로그 체험단"
 
         avail_time = extract_available_time(c)
+        contact = extract_contact(c)
         detail = {}
-        if cid and not avail_time:
+        if cid and (not avail_time or not contact):
             detail = fetch_campaign_detail(cid, headers)
-            avail_time = extract_available_time(detail)
+            avail_time = avail_time or extract_available_time(detail)
+            contact = contact or extract_contact(detail)
 
         items.append({
             "targetSheet": target_sheet,
@@ -340,6 +372,7 @@ def main():
             "benefit": (c.get("offer") or detail.get("offer") or "").strip(),
             "note": "체험중",
             "link": link,
+            "contact": contact,
         })
 
     # 2. 신청한 캠페인 수집 -> 신청내역 시트용 (최대 50건)
@@ -358,17 +391,17 @@ def main():
         possible_days = (c.get("possibleDays") or "").strip()
         possible_time = extract_available_time(c)
         impossible_days = (c.get("impossibleDays") or "").strip()
-        contact = (c.get("contact") or "").strip()
+        contact = extract_contact(c)
         offer = (c.get("offer") or "").strip()
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
 
-        if cid and not possible_time:
+        if cid and (not possible_time or not contact):
             detail = fetch_campaign_detail(cid, headers)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
-            possible_time = extract_available_time(detail)
+            possible_time = possible_time or extract_available_time(detail)
             impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
-            contact = contact or (detail.get("contact") or "").strip()
+            contact = contact or extract_contact(detail)
             offer = offer or (detail.get("offer") or "").strip()
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
