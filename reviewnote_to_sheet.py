@@ -1,13 +1,33 @@
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 import requests
 
 REVIEWNOTE_API_URL = os.environ.get("REVIEWNOTE_API_URL", "").strip()
 REVIEWNOTE_APPLIED_API_URL = os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").strip()
 REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
+
+TARGET_COUNT = 50
+MAX_PAGES = 6
+
+TIME_FIELD_KEYS = [
+    "scheduleInformation",
+    "possibleTime",
+    "visitTime",
+    "availableTime",
+    "businessHours",
+    "openTime",
+    "useTime",
+    "reservationTime",
+    "timeGuide",
+    "visitGuide",
+    "reservationGuide",
+    "guide",
+    "notice",
+    "description",
+]
 
 
 def format_date(iso_str):
@@ -75,19 +95,139 @@ def fetch_json(url, headers):
         )
 
 
+def update_query_params(url, updates):
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    for k, v in updates.items():
+        params[k] = str(v)
+    new_query = urlencode(params, doseq=True)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
+    parts = urlsplit(base_url)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+
+    size_key = None
+    for k in ("limit", "size", "perPage", "per_page", "count"):
+        if k in params:
+            size_key = k
+            break
+
+    first_url = update_query_params(base_url, {size_key: target_count}) if size_key else base_url
+
+    collected = []
+    seen_ids = set()
+
+    def add_unique(campaigns):
+        added = 0
+        for c in campaigns:
+            if not isinstance(c, dict):
+                continue
+            cid = c.get("id") or c.get("title")
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            collected.append(c)
+            added += 1
+        return added
+
+    first_data = fetch_json(first_url, headers)
+    first_batch = extract_campaigns(first_data)
+    add_unique(first_batch)
+
+    if len(collected) >= target_count or not first_batch:
+        return collected[:target_count]
+
+    page_key = next((k for k in ("page", "pageNum", "pageNumber") if k in params), None)
+    offset_key = next((k for k in ("offset", "skip") if k in params), None)
+
+    batch_size = len(first_batch)
+    start_page = int(params[page_key]) if (page_key and params[page_key].isdigit()) else 0
+    start_offset = int(params[offset_key]) if (offset_key and params[offset_key].isdigit()) else 0
+
+    for step in range(1, MAX_PAGES):
+        if len(collected) >= target_count:
+            break
+
+        if page_key:
+            next_url = update_query_params(first_url, {page_key: start_page + step})
+        elif offset_key:
+            next_url = update_query_params(first_url, {offset_key: start_offset + step * batch_size})
+        else:
+            next_url = update_query_params(first_url, {"page": step})
+
+        try:
+            data = fetch_json(next_url, headers)
+            batch = extract_campaigns(data)
+        except Exception:
+            break
+
+        if not batch:
+            break
+
+        if add_unique(batch) == 0:
+            break
+
+    return collected[:target_count]
+
+
 def fetch_campaign_detail(cid, headers):
     if not cid:
         return {}
-    try:
-        url = f"https://www.reviewnote.co.kr/api/campaign?id={cid}"
-        res = requests.get(url, headers=headers, timeout=15)
-        if res.status_code == 200:
-            data = res.json()
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
+    for url in (
+        f"https://www.reviewnote.co.kr/api/campaign?id={cid}",
+        f"https://www.reviewnote.co.kr/api/campaigns/{cid}",
+    ):
+        try:
+            res = requests.get(url, headers=headers, timeout=15)
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, dict):
+                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                    if isinstance(inner, dict):
+                        return inner
+        except Exception:
+            continue
     return {}
+
+
+def extract_available_time(obj):
+    if not isinstance(obj, dict):
+        return ""
+
+    days = str(obj.get("possibleDays") or "").strip()
+    impossible = str(obj.get("impossibleDays") or "").strip()
+
+    for key in TIME_FIELD_KEYS:
+        val = obj.get(key)
+        if isinstance(val, list):
+            val = ", ".join(str(x).strip() for x in val if str(x).strip())
+        if isinstance(val, str):
+            text = re.sub(r"<[^>]+>", " ", val)
+            text = re.sub(r"\s+", " ", text).strip()
+            if not text:
+                continue
+            # 긴 안내문인 경우 시간/요일 관련 문장만 추출
+            if key in ("guide", "visitGuide", "reservationGuide", "notice", "description"):
+                matches = re.findall(
+                    r"[^.。\n]*(?:오전|오후|\d{1,2}\s*시|\d{1,2}:\d{2}|월~|평일|주말|방문\s*가능|예약\s*가능)[^.。\n]*",
+                    text,
+                )
+                if matches:
+                    text = " / ".join(m.strip() for m in matches[:2])
+                else:
+                    continue
+            combined = text
+            if days and days not in combined:
+                combined = f"{days} {combined}".strip()
+            if impossible:
+                combined = f"{combined} (불가: {impossible})"
+            return combined[:120]
+
+    if days:
+        return f"{days} (불가: {impossible})" if impossible else days
+    return ""
 
 
 def build_applied_candidate_urls(base_url):
@@ -97,7 +237,6 @@ def build_applied_candidate_urls(base_url):
     decoded = unquote(base_url)
     candidates = []
 
-    # 기존 URL의 SELECT / SELECTED / APPROVED 상태값을 신청 상태값 후보로 자동 치환
     status_pattern = re.compile(r"SELECTED|SELECT|APPROVED")
     if status_pattern.search(decoded):
         for target_status in ("APPLY", "APPLIED", "WAIT", "PENDING", "READY"):
@@ -147,8 +286,7 @@ def fetch_applied_campaigns(headers):
     candidate_urls = build_applied_candidate_urls(REVIEWNOTE_API_URL)
     for url in candidate_urls:
         try:
-            data = fetch_json(url, headers)
-            campaigns = extract_campaigns(data)
+            campaigns = fetch_campaigns_paginated(url, headers, TARGET_COUNT)
             if campaigns:
                 print(f"신청내역 API 자동 매칭 성공 ({len(campaigns)}건)")
                 return campaigns
@@ -164,9 +302,8 @@ def main():
 
     headers = build_headers(REVIEWNOTE_AUTH)
 
-    # 1. 선정된 캠페인 수집 (기존 로직 유지)
-    selected_data = fetch_json(REVIEWNOTE_API_URL, headers)
-    selected_campaigns = extract_campaigns(selected_data)
+    # 1. 선정된 캠페인 수집 (최대 50건)
+    selected_campaigns = fetch_campaigns_paginated(REVIEWNOTE_API_URL, headers, TARGET_COUNT)
 
     items = []
     for c in selected_campaigns:
@@ -187,19 +324,25 @@ def main():
         channel = (c.get("channel") or "").upper()
         target_sheet = "릴스 체험단" if channel in ("INSTAGRAM", "REELS", "CLIP", "SHORTS") else "블로그 체험단"
 
+        avail_time = extract_available_time(c)
+        detail = {}
+        if cid and not avail_time:
+            detail = fetch_campaign_detail(cid, headers)
+            avail_time = extract_available_time(detail)
+
         items.append({
             "targetSheet": target_sheet,
             "platform": "리뷰노트",
             "region": parse_region(c),
             "storeName": store_name,
             "deadline": format_date(c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
-            "availableTime": (c.get("scheduleInformation") or c.get("possibleTime") or "").strip(),
-            "benefit": (c.get("offer") or "").strip(),
+            "availableTime": avail_time,
+            "benefit": (c.get("offer") or detail.get("offer") or "").strip(),
             "note": "체험중",
             "link": link,
         })
 
-    # 2. 신청한 캠페인 수집 -> 신청내역 시트용
+    # 2. 신청한 캠페인 수집 -> 신청내역 시트용 (최대 50건)
     applied_campaigns = fetch_applied_campaigns(headers)
     applied_items = []
 
@@ -213,19 +356,18 @@ def main():
 
         cid = c.get("id")
         possible_days = (c.get("possibleDays") or "").strip()
-        possible_time = (c.get("possibleTime") or c.get("scheduleInformation") or "").strip()
+        possible_time = extract_available_time(c)
         impossible_days = (c.get("impossibleDays") or "").strip()
         contact = (c.get("contact") or "").strip()
         offer = (c.get("offer") or "").strip()
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
 
-        # 목록 응답에 시간/요일 정보가 없으면 상세 API로 보강
-        if cid and not possible_days and not possible_time:
+        if cid and not possible_time:
             detail = fetch_campaign_detail(cid, headers)
-            possible_days = (detail.get("possibleDays") or "").strip()
-            possible_time = (detail.get("possibleTime") or detail.get("scheduleInformation") or "").strip()
-            impossible_days = (detail.get("impossibleDays") or "").strip()
+            possible_days = possible_days or (detail.get("possibleDays") or "").strip()
+            possible_time = extract_available_time(detail)
+            impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
             contact = contact or (detail.get("contact") or "").strip()
             offer = offer or (detail.get("offer") or "").strip()
             apply_end = apply_end or detail.get("applyEndAt")
