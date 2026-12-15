@@ -16,13 +16,13 @@ WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
-MAX_PAGES = 4
+MAX_PAGES = 3
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
-# 429 속도 제한 방지 설정
-MAX_DETAIL_CALLS = 5
-DETAIL_REQUEST_DELAY = 2.2
-MAX_429_RETRIES = 2
+# 상세 내역 조회 허용 횟수 및 간격 (429 감지 시 즉시 추가 상세 조회 생략)
+DEFAULT_MAX_DETAIL_CALLS = int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "15").strip() or "15")
+DETAIL_REQUEST_DELAY = 1.5
+LIST_PAGE_DELAY = 0.6
 
 TIME_FIELD_KEYS = [
     "scheduleInformation",
@@ -158,12 +158,15 @@ def normalize_campaign_record(raw):
     return raw
 
 
-def fetch_json(url, headers):
-    res = requests.get(url, headers=headers, timeout=15)
+def fetch_json(session, url):
+    res = session.get(url, timeout=15)
     if res.status_code in (401, 403):
         raise RuntimeError(
             f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code}): REVIEWNOTE_AUTH 값을 갱신해 주세요."
         )
+    if res.status_code == 429:
+        print(f"목록 API 429 제한 감지({url}) -> 추가 목록 조회 생략", flush=True)
+        return {}
     res.raise_for_status()
     try:
         return res.json()
@@ -184,7 +187,7 @@ def update_query_params(url, updates):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
 
-def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
+def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT):
     parts = urlsplit(base_url)
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
 
@@ -213,7 +216,7 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
             added += 1
         return added
 
-    first_data = fetch_json(first_url, headers)
+    first_data = fetch_json(session, first_url)
     first_batch = extract_campaigns(first_data)
     add_unique(first_batch)
 
@@ -239,8 +242,8 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
             next_url = update_query_params(first_url, {"page": start_page + step})
 
         try:
-            time.sleep(0.8)
-            data = fetch_json(next_url, headers)
+            time.sleep(LIST_PAGE_DELAY)
+            data = fetch_json(session, next_url)
             batch = extract_campaigns(data)
         except Exception:
             break
@@ -254,42 +257,23 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
     return collected[:target_count]
 
 
-def parse_retry_after_seconds(res, fallback_sec):
-    header_val = (res.headers.get("Retry-After") or "").strip()
-    if header_val.isdigit():
-        return min(max(int(header_val), 1), 30)
-    return fallback_sec
-
-
-def fetch_campaign_detail_safe(cid, headers):
+def fetch_campaign_detail_once(session, cid):
     if not cid:
         return {}, "no-id"
 
     url = f"https://www.reviewnote.co.kr/api/campaign?id={cid}"
     time.sleep(DETAIL_REQUEST_DELAY)
-
-    for retry_idx in range(MAX_429_RETRIES + 1):
-        try:
-            res = requests.get(url, headers=headers, timeout=12)
-            if res.status_code == 200:
-                data = res.json()
-                if isinstance(data, dict):
-                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                    if isinstance(inner, dict) and inner:
-                        return inner, "200"
-                return {}, "200-empty"
-            if res.status_code == 429:
-                if retry_idx < MAX_429_RETRIES:
-                    wait_sec = parse_retry_after_seconds(res, 12 * (retry_idx + 1))
-                    print(f"429 감지(id={cid}) -> {wait_sec}초 대기 후 재시도({retry_idx + 1}/{MAX_429_RETRIES})", flush=True)
-                    time.sleep(wait_sec)
-                    continue
-                return {}, "429"
-            return {}, str(res.status_code)
-        except Exception as exc:
-            return {}, f"ERR({type(exc).__name__})"
-
-    return {}, "429"
+    try:
+        res = session.get(url, timeout=12)
+        if res.status_code == 200:
+            data = res.json()
+            if isinstance(data, dict):
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                if isinstance(inner, dict) and inner:
+                    return inner, "200"
+        return {}, str(res.status_code)
+    except Exception as exc:
+        return {}, f"ERR({type(exc).__name__})"
 
 
 def extract_contact(obj):
@@ -464,21 +448,168 @@ def main():
         print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
         return
 
-    headers = build_headers(REVIEWNOTE_AUTH)
+    session = requests.Session()
+    session.headers.update(build_headers(REVIEWNOTE_AUTH))
 
     print("1. 선정 캠페인 목록 조회 중...", flush=True)
-    selected_campaigns = fetch_campaigns_paginated(REVIEWNOTE_API_URL, headers, TARGET_COUNT)
+    selected_campaigns = fetch_campaigns_paginated(session, REVIEWNOTE_API_URL, TARGET_COUNT)
 
     items = []
     detail_cache = {}
     detail_calls = 0
     rate_limited = False
-    first_detail_status = ""
-    debug_printed = False
 
     def get_detail(cid):
-        nonlocal detail_calls, rate_limited, first_detail_status
-        if not cid:
+        nonlocal detail_calls, rate_limited
+        if not cid or DEFAULT_MAX_DETAIL_CALLS <= 0:
             return {}
         if cid in detail_cache:
-            return detail_cache[cid
+            return detail_cache[cid]
+        if rate_limited:
+            return {}
+        if detail_calls >= DEFAULT_MAX_DETAIL_CALLS:
+            return {}
+
+        detail_calls += 1
+        detail_obj, st = fetch_campaign_detail_once(session, cid)
+        if st == "429":
+            rate_limited = True
+            print(f"상세 API 429 제한 감지(id={cid}) -> 추가 상세 조회 생략", flush=True)
+            return {}
+        detail_cache[cid] = detail_obj
+        return detail_obj
+
+    for c in selected_campaigns:
+        if not isinstance(c, dict):
+            continue
+
+        applies = c.get("applies")
+        if isinstance(applies, list) and applies:
+            if not any(isinstance(a, dict) and a.get("status") == "APPROVED" for a in applies):
+                continue
+
+        store_name = (c.get("title") or "").strip()
+        if not store_name:
+            continue
+
+        cid = c.get("id")
+        link = f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else ""
+        channel = (c.get("channel") or "").upper()
+        target_sheet = "릴스 체험단" if channel in ("INSTAGRAM", "REELS", "CLIP", "SHORTS") else "블로그 체험단"
+
+        avail_time = extract_available_time(c)
+        contact = extract_contact(c)
+        detail = {}
+        if cid and (not avail_time or not contact):
+            detail = get_detail(cid)
+            avail_time = avail_time or extract_available_time(detail)
+            contact = contact or extract_contact(detail)
+
+        items.append({
+            "targetSheet": target_sheet,
+            "platform": "리뷰노트",
+            "region": parse_region(c),
+            "storeName": store_name,
+            "deadline": format_date(c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
+            "availableTime": avail_time,
+            "benefit": (c.get("offer") or detail.get("offer") or "").strip(),
+            "note": "체험중",
+            "link": link,
+            "contact": contact,
+        })
+
+    print("2. 신청내역 목록 조회 중...", flush=True)
+    applied_raw = fetch_campaigns_paginated(session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT)
+
+    merged_campaigns = []
+    seen_cids = set()
+
+    for c in list(applied_raw) + list(selected_campaigns):
+        if not isinstance(c, dict):
+            continue
+        cid = c.get("id") or c.get("title")
+        if not cid or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        merged_campaigns.append(c)
+
+    applied_items = []
+    removed_applied_ids = []
+
+    for c in merged_campaigns:
+        store_name = (c.get("title") or "").strip()
+        if not store_name:
+            continue
+
+        cid = c.get("id")
+        status_label = map_status_label(c)
+        if status_label in EXCLUDED_APPLIED_STATUSES:
+            if cid:
+                removed_applied_ids.append(str(cid))
+            continue
+
+        possible_days = (c.get("possibleDays") or "").strip()
+        possible_time = extract_available_time(c)
+        impossible_days = (c.get("impossibleDays") or "").strip()
+        contact = extract_contact(c)
+        offer = (c.get("offer") or "").strip()
+        apply_end = c.get("applyEndAt")
+        review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
+        business_guide = extract_business_guide(c)
+        keywords = extract_keywords(c, None, business_guide)
+
+        detail = {}
+        if cid and (not possible_time or not contact or not business_guide):
+            detail = get_detail(cid)
+            possible_days = possible_days or (detail.get("possibleDays") or "").strip()
+            possible_time = possible_time or extract_available_time(detail)
+            impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
+            contact = contact or extract_contact(detail)
+            offer = offer or (detail.get("offer") or "").strip()
+            apply_end = apply_end or detail.get("applyEndAt")
+            review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
+            business_guide = extract_business_guide(c, detail)
+            if not keywords:
+                keywords = extract_keywords(c, detail, business_guide)
+
+        applied_items.append({
+            "platform": "리뷰노트",
+            "status": status_label,
+            "region": parse_region(c),
+            "storeName": store_name,
+            "benefit": offer,
+            "possibleDays": possible_days,
+            "possibleTime": possible_time,
+            "impossibleDays": impossible_days,
+            "applyEndAt": format_date(apply_end),
+            "reviewEndAt": format_date(review_end),
+            "contact": contact,
+            "link": f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else "",
+            "campaignId": str(cid) if cid else "",
+            "businessGuide": business_guide,
+            "keywords": keywords,
+        })
+
+    if not items and not applied_items and not removed_applied_ids:
+        print("리뷰노트 추출 항목 없음", flush=True)
+        return
+
+    print(
+        f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 제외대상 {len(removed_applied_ids)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...",
+        flush=True,
+    )
+    hook_res = session.post(
+        WEBHOOK_URL,
+        json={
+            "items": items,
+            "appliedItems": applied_items,
+            "removedAppliedIds": removed_applied_ids,
+        },
+        timeout=30,
+    )
+    hook_res.raise_for_status()
+    print("시트 반영 결과:", hook_res.text, flush=True)
+
+
+if __name__ == "__main__":
+    main()
