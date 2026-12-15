@@ -1,4 +1,5 @@
 import html
+import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -255,17 +256,38 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
     return collected[:target_count]
 
 
+def find_richest_campaign_dict(obj, cid):
+    best = {}
+
+    def walk(node):
+        nonlocal best
+        if isinstance(node, dict):
+            if str(node.get("id", "")) == str(cid) and len(node) > len(best):
+                best = node
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(obj)
+    return best
+
+
 def fetch_campaign_detail(cid, headers):
     if not cid:
         return {}
+
+    # 1) API 엔드포인트 시도
     for url in (
+        f"https://www.reviewnote.co.kr/api/v1/campaigns/{cid}",
         f"https://www.reviewnote.co.kr/api/v2/campaigns/{cid}",
         f"https://www.reviewnote.co.kr/api/campaign?id={cid}",
         f"https://www.reviewnote.co.kr/api/campaigns/{cid}",
     ):
         try:
             res = requests.get(url, headers=headers, timeout=15)
-            if res.status_code == 200:
+            if res.status_code == 200 and "json" in res.headers.get("Content-Type", "").lower():
                 data = res.json()
                 if isinstance(data, dict):
                     inner = data.get("data") if isinstance(data.get("data"), dict) else data
@@ -273,6 +295,26 @@ def fetch_campaign_detail(cid, headers):
                         return inner
         except Exception:
             continue
+
+    # 2) 캠페인 상세 페이지(__NEXT_DATA__)에서 직접 추출
+    try:
+        page_headers = dict(headers)
+        page_headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        res = requests.get(
+            f"https://www.reviewnote.co.kr/campaigns/{cid}",
+            headers=page_headers,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            m = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', res.text, re.S)
+            if m:
+                next_data = json.loads(m.group(1))
+                found = find_richest_campaign_dict(next_data, cid)
+                if found:
+                    return found
+    except Exception:
+        pass
+
     return {}
 
 
@@ -283,7 +325,7 @@ def extract_contact(obj):
         val = str(obj.get(key) or "").strip()
         if val:
             return val
-    for key in ("reservationGuide", "visitGuide", "guide", "notice", "description"):
+    for key in ("reservationGuide", "visitGuide", "guide", "notice", "description", "mission"):
         val = str(obj.get(key) or "")
         if val:
             m = re.search(
@@ -408,10 +450,12 @@ def extract_keywords(obj, detail=None, guide_text=""):
 
 
 def map_status_label(campaign):
-    raw_status = str(campaign.get("_applyStatus") or campaign.get("status") or "").upper()
+    raw_status = str(campaign.get("_applyStatus") or "").upper()
     applies = campaign.get("applies")
     if not raw_status and isinstance(applies, list) and applies and isinstance(applies[0], dict):
         raw_status = str(applies[0].get("status") or "").upper()
+    if not raw_status:
+        raw_status = str(campaign.get("status") or "").upper()
 
     mapping = {
         "APPROVED": "선정(체험중)",
@@ -429,8 +473,9 @@ def map_status_label(campaign):
         "FAIL": "미선정",
         "CANCELED": "취소",
         "CANCEL": "취소",
+        "PROGRESS": "",
     }
-    return mapping.get(raw_status, raw_status or "신청중")
+    return mapping.get(raw_status, "")
 
 
 def parse_region(c):
@@ -500,12 +545,19 @@ def main():
             "contact": contact,
         })
 
-    # 2. 신청한 캠페인 수집 (등록완료, 취소, 미선정 제외 및 기존 행 자동 삭제 대상 전달)
-    applied_raw = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
+    # 2. 신청한 캠페인 수집 (myCampaigns 탭 우선 -> 간략 목록 보조)
+    applied_raw = []
+    for tab in ("select", "apply", "all"):
+        tab_url = update_query_params(REVIEWNOTE_APPLIED_API_URL, {"tab": tab, "page": 1})
+        try:
+            applied_raw.extend(fetch_campaigns_paginated(tab_url, headers, TARGET_COUNT))
+        except Exception:
+            continue
+
     merged_campaigns = []
     seen_cids = set()
 
-    for c in list(selected_campaigns) + list(applied_raw):
+    for c in list(applied_raw) + list(selected_campaigns):
         if not isinstance(c, dict):
             continue
         cid = c.get("id") or c.get("title")
@@ -553,9 +605,8 @@ def main():
             keywords = extract_keywords(c, detail, business_guide)
 
         if not debug_printed:
-            print("디버그 - 목록 키:", sorted(c.keys()))
-            if detail:
-                print("디버그 - 상세 키:", sorted(detail.keys()))
+            print("디버그 - 상세 키:", sorted(detail.keys()) if detail else "없음")
+            print(f"디버그 - 가이드 길이: {len(business_guide)} / 키워드: {keywords[:80]!r}")
             debug_printed = True
 
         applied_items.append({
