@@ -16,7 +16,7 @@ WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
 MAX_PAGES = 6
-EXCLUDED_APPLIED_STATUSES = {"등록완료"}
+EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 TIME_FIELD_KEYS = [
     "scheduleInformation",
@@ -500,7 +500,7 @@ def main():
             "contact": contact,
         })
 
-    # 2. 신청한 캠페인 수집 (등록완료 제외)
+    # 2. 신청한 캠페인 수집 (등록완료, 취소, 미선정 제외 및 기존 행 자동 삭제 대상 전달)
     applied_raw = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
     merged_campaigns = []
     seen_cids = set()
@@ -515,17 +515,20 @@ def main():
         merged_campaigns.append(c)
 
     applied_items = []
+    removed_applied_ids = []
 
     for c in merged_campaigns:
         store_name = (c.get("title") or "").strip()
         if not store_name:
             continue
 
+        cid = c.get("id")
         status_label = map_status_label(c)
         if status_label in EXCLUDED_APPLIED_STATUSES:
+            if cid:
+                removed_applied_ids.append(str(cid))
             continue
 
-        cid = c.get("id")
         possible_days = (c.get("possibleDays") or "").strip()
         possible_time = extract_available_time(c)
         impossible_days = (c.get("impossibleDays") or "").strip()
@@ -573,14 +576,20 @@ def main():
             "keywords": keywords,
         })
 
-    if not items and not applied_items:
+    if not items and not applied_items and not removed_applied_ids:
         print("리뷰노트 추출 항목 없음")
         return
 
-    print(f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 추출됨. 시트 웹훅 전송 중...")
+    print(
+        f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 제외대상 {len(removed_applied_ids)}건. 시트 웹훅 전송 중..."
+    )
     hook_res = requests.post(
         WEBHOOK_URL,
-        json={"items": items, "appliedItems": applied_items},
+        json={
+            "items": items,
+            "appliedItems": applied_items,
+            "removedAppliedIds": removed_applied_ids,
+        },
         timeout=30,
     )
     hook_res.raise_for_status()
