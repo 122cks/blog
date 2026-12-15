@@ -20,6 +20,8 @@ TARGET_COUNT = 50
 MAX_PAGES = 3
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
+# 오늘(2026-12-15)까지만 상세 조회 생략, 2026-12-16 이후부터 자동 재개
+SKIP_DETAIL_ON_OR_BEFORE = "2026-12-15"
 DEFAULT_MAX_DETAIL_CALLS = int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "15").strip() or "15")
 DETAIL_REQUEST_DELAY = 1.8
 LIST_PAGE_DELAY = 0.7
@@ -80,6 +82,11 @@ CONTACT_FIELD_KEYS = [
     "managerPhone",
     "storePhone",
 ]
+
+
+def get_kst_today_str():
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    return kst_now.strftime("%Y-%m-%d")
 
 
 def format_date(iso_str):
@@ -179,7 +186,6 @@ def fetch_json(session, url):
 
 
 def fetch_profile_active_ids(session, profile_url):
-    """프로필 페이지에서 진행중 캠페인 ID를 보조적으로 추출합니다(429 발생 시 조용히 건너뜀)."""
     if not profile_url:
         return set()
     time.sleep(0.8)
@@ -472,17 +478,24 @@ def main():
         print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
         return
 
+    today_kst = get_kst_today_str()
+    skip_detail_today = today_kst <= SKIP_DETAIL_ON_OR_BEFORE
+    if skip_detail_today:
+        print(f"오늘({today_kst})은 상세 조회 생략 -> 기본 목록 데이터만 반영", flush=True)
+
     session = requests.Session()
     session.headers.update(build_headers(REVIEWNOTE_AUTH))
 
     print("1. 선정 캠페인 목록 조회 중...", flush=True)
     selected_campaigns = fetch_campaigns_paginated(session, REVIEWNOTE_API_URL, TARGET_COUNT)
-    profile_active_ids = fetch_profile_active_ids(session, REVIEWNOTE_PROFILE_URL)
+    profile_active_ids = (
+        set() if skip_detail_today else fetch_profile_active_ids(session, REVIEWNOTE_PROFILE_URL)
+    )
 
     items = []
     detail_cache = {}
     detail_calls = 0
-    rate_limited = False
+    rate_limited = skip_detail_today
 
     def get_detail(cid):
         nonlocal detail_calls, rate_limited
@@ -523,7 +536,7 @@ def main():
         avail_time = extract_available_time(c)
         contact = extract_contact(c)
         detail = {}
-        if cid and (not avail_time or not contact):
+        if cid and not rate_limited and (not avail_time or not contact):
             detail = get_detail(cid)
             avail_time = avail_time or extract_available_time(detail)
             contact = contact or extract_contact(detail)
@@ -582,7 +595,7 @@ def main():
         keywords = extract_keywords(c, None, business_guide)
 
         detail = {}
-        if cid and (not possible_time or not contact or not business_guide):
+        if cid and not rate_limited and (not possible_time or not contact or not business_guide):
             detail = get_detail(cid)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
             possible_time = possible_time or extract_available_time(detail)
