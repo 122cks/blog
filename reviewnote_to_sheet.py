@@ -1,11 +1,14 @@
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 REVIEWNOTE_API_URL = os.environ.get("REVIEWNOTE_API_URL", "").strip()
-REVIEWNOTE_APPLIED_API_URL = os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").strip()
+DEFAULT_APPLIED_API_URL = "https://www.reviewnote.co.kr/api/v2/applies/myCampaigns?tab=all&page=1"
+REVIEWNOTE_APPLIED_API_URL = (
+    os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").strip() or DEFAULT_APPLIED_API_URL
+)
 REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
 
@@ -78,15 +81,29 @@ def extract_campaigns(data):
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        return (
-            data.get("objects")
-            or data.get("items")
-            or data.get("data")
-            or data.get("campaigns")
-            or data.get("list")
-            or []
-        )
+        for key in ("objects", "items", "campaigns", "list", "applies", "rows"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return val
+        inner = data.get("data")
+        if isinstance(inner, list):
+            return inner
+        if isinstance(inner, dict):
+            return extract_campaigns(inner)
     return []
+
+
+def normalize_campaign_record(raw):
+    if not isinstance(raw, dict):
+        return {}
+    if isinstance(raw.get("campaign"), dict):
+        merged = dict(raw["campaign"])
+        if raw.get("status") and not merged.get("_applyStatus"):
+            merged["_applyStatus"] = raw.get("status")
+        if raw.get("createdAt") and not merged.get("_appliedAt"):
+            merged["_appliedAt"] = raw.get("createdAt")
+        return merged
+    return raw
 
 
 def fetch_json(url, headers):
@@ -130,10 +147,11 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
     collected = []
     seen_ids = set()
 
-    def add_unique(campaigns):
+    def add_unique(raw_list):
         added = 0
-        for c in campaigns:
-            if not isinstance(c, dict):
+        for raw in raw_list:
+            c = normalize_campaign_record(raw)
+            if not c:
                 continue
             cid = c.get("id") or c.get("title")
             if cid in seen_ids:
@@ -154,7 +172,7 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
     offset_key = next((k for k in ("offset", "skip") if k in params), None)
 
     batch_size = len(first_batch)
-    start_page = int(params[page_key]) if (page_key and params[page_key].isdigit()) else 0
+    start_page = int(params[page_key]) if (page_key and params[page_key].isdigit()) else 1
     start_offset = int(params[offset_key]) if (offset_key and params[offset_key].isdigit()) else 0
 
     for step in range(1, MAX_PAGES):
@@ -166,7 +184,7 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
         elif offset_key:
             next_url = update_query_params(first_url, {offset_key: start_offset + step * batch_size})
         else:
-            next_url = update_query_params(first_url, {"page": step})
+            next_url = update_query_params(first_url, {"page": start_page + step})
 
         try:
             data = fetch_json(next_url, headers)
@@ -259,38 +277,19 @@ def extract_available_time(obj):
     return ""
 
 
-def build_applied_candidate_urls(base_url):
-    if REVIEWNOTE_APPLIED_API_URL:
-        return [REVIEWNOTE_APPLIED_API_URL]
-
-    decoded = unquote(base_url)
-    candidates = []
-
-    status_pattern = re.compile(r"SELECTED|SELECT|APPROVED|ALL", re.IGNORECASE)
-    if status_pattern.search(decoded):
-        for target_status in ("APPLY", "APPLIED", "WAIT", "PENDING", "READY", "REQUEST", "PROGRESS"):
-            replaced_raw = status_pattern.sub(target_status, base_url)
-            if replaced_raw != base_url and replaced_raw not in candidates:
-                candidates.append(replaced_raw)
-
-            replaced_decoded = status_pattern.sub(target_status, decoded)
-            re_encoded = quote(replaced_decoded, safe=":/?&=%[]{},\"'")
-            if re_encoded != base_url and re_encoded not in candidates:
-                candidates.append(re_encoded)
-
-    return candidates
-
-
 def map_status_label(campaign):
+    raw_status = str(campaign.get("_applyStatus") or campaign.get("status") or "").upper()
     applies = campaign.get("applies")
-    raw_status = ""
-    if isinstance(applies, list) and applies and isinstance(applies[0], dict):
+    if not raw_status and isinstance(applies, list) and applies and isinstance(applies[0], dict):
         raw_status = str(applies[0].get("status") or "").upper()
 
     mapping = {
         "APPROVED": "선정",
         "SELECTED": "선정",
         "SELECT": "선정",
+        "REVIEW": "선정(리뷰등록)",
+        "COMPLETE": "등록완료",
+        "COMPLETED": "등록완료",
         "APPLY": "신청중",
         "APPLIED": "신청중",
         "WAIT": "신청중",
@@ -311,19 +310,6 @@ def parse_region(c):
     return f"{city} {sido_name}".strip()
 
 
-def fetch_applied_campaigns(headers):
-    candidate_urls = build_applied_candidate_urls(REVIEWNOTE_API_URL)
-    for url in candidate_urls:
-        try:
-            campaigns = fetch_campaigns_paginated(url, headers, TARGET_COUNT)
-            if campaigns:
-                print(f"신청내역 API 자동 매칭 성공 ({len(campaigns)}건)")
-                return campaigns
-        except Exception:
-            continue
-    return []
-
-
 def main():
     if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH:
         print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.")
@@ -331,7 +317,7 @@ def main():
 
     headers = build_headers(REVIEWNOTE_AUTH)
 
-    # 1. 선정된 캠페인 수집 (최대 50건)
+    # 1. 선정된 캠페인 수집 (블로그 체험단 / 릴스 체험단 시트용)
     selected_campaigns = fetch_campaigns_paginated(REVIEWNOTE_API_URL, headers, TARGET_COUNT)
 
     items = []
@@ -374,8 +360,8 @@ def main():
             "contact": contact,
         })
 
-    # 2. 신청한 캠페인 수집 -> 신청내역 시트용 (최대 50건)
-    applied_campaigns = fetch_applied_campaigns(headers)
+    # 2. 신청한 캠페인 전체 수집 (신청내역 시트용 - myCampaigns v2 API)
+    applied_campaigns = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
     applied_items = []
 
     for c in applied_campaigns:
