@@ -274,29 +274,82 @@ def find_richest_campaign_dict(obj, cid):
     return best
 
 
-def fetch_campaign_detail(cid, headers):
+def extract_dict_from_next_f(html_text, cid):
+    chunks = re.findall(
+        r'self\.__next_f\.push\(\[\s*1\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)',
+        html_text,
+    )
+    if not chunks:
+        return {}
+
+    decoded_parts = []
+    for raw in chunks:
+        try:
+            decoded_parts.append(json.loads(raw))
+        except Exception:
+            continue
+    combined = "".join(decoded_parts)
+    if not combined:
+        return {}
+
+    decoder = json.JSONDecoder()
+    best = {}
+
+    for anchor in (f'"id":{cid}', f'"id":"{cid}"', '"scheduleInformation":', '"mission":'):
+        start_idx = 0
+        while True:
+            pos = combined.find(anchor, start_idx)
+            if pos == -1:
+                break
+            start_idx = pos + len(anchor)
+            brace_pos = pos
+            for _ in range(15):
+                brace_pos = combined.rfind("{", 0, brace_pos)
+                if brace_pos == -1:
+                    break
+                try:
+                    obj, _ = decoder.raw_decode(combined, brace_pos)
+                    if isinstance(obj, dict) and len(obj) > len(best):
+                        if str(obj.get("id", "")) == str(cid) or any(
+                            k in obj for k in ("scheduleInformation", "mission", "possibleDays", "keywords")
+                        ):
+                            best = obj
+                            break
+                except Exception:
+                    continue
+    return best
+
+
+def fetch_campaign_detail(cid, headers, debug_log=None):
     if not cid:
         return {}
 
     # 1) API 엔드포인트 시도
     for url in (
-        f"https://www.reviewnote.co.kr/api/v1/campaigns/{cid}",
         f"https://www.reviewnote.co.kr/api/v2/campaigns/{cid}",
-        f"https://www.reviewnote.co.kr/api/campaign?id={cid}",
+        f"https://www.reviewnote.co.kr/api/v1/campaigns/{cid}",
         f"https://www.reviewnote.co.kr/api/campaigns/{cid}",
+        f"https://www.reviewnote.co.kr/api/campaign?id={cid}",
     ):
         try:
             res = requests.get(url, headers=headers, timeout=15)
-            if res.status_code == 200 and "json" in res.headers.get("Content-Type", "").lower():
-                data = res.json()
+            if debug_log is not None:
+                debug_log.append(f"{url.split('reviewnote.co.kr')[-1]}={res.status_code}")
+            if res.status_code == 200:
+                try:
+                    data = res.json()
+                except Exception:
+                    data = None
                 if isinstance(data, dict):
                     inner = data.get("data") if isinstance(data.get("data"), dict) else data
                     if isinstance(inner, dict) and inner:
                         return inner
-        except Exception:
+        except Exception as exc:
+            if debug_log is not None:
+                debug_log.append(f"{url.split('reviewnote.co.kr')[-1]}=ERR({type(exc).__name__})")
             continue
 
-    # 2) 캠페인 상세 페이지(__NEXT_DATA__)에서 직접 추출
+    # 2) 캠페인 상세 페이지 HTML (__NEXT_DATA__ 또는 App Router __next_f)에서 추출
     try:
         page_headers = dict(headers)
         page_headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -305,6 +358,10 @@ def fetch_campaign_detail(cid, headers):
             headers=page_headers,
             timeout=15,
         )
+        if debug_log is not None:
+            has_nd = "__NEXT_DATA__" in res.text
+            has_nf = "__next_f" in res.text
+            debug_log.append(f"html={res.status_code}(nd={has_nd},nf={has_nf})")
         if res.status_code == 200:
             m = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', res.text, re.S)
             if m:
@@ -312,8 +369,12 @@ def fetch_campaign_detail(cid, headers):
                 found = find_richest_campaign_dict(next_data, cid)
                 if found:
                     return found
-    except Exception:
-        pass
+            found_nf = extract_dict_from_next_f(res.text, cid)
+            if found_nf:
+                return found_nf
+    except Exception as exc:
+        if debug_log is not None:
+            debug_log.append(f"html=ERR({type(exc).__name__})")
 
     return {}
 
@@ -497,13 +558,14 @@ def main():
 
     items = []
     detail_cache = {}
+    detail_debug = []
     debug_printed = False
 
-    def get_detail(cid):
+    def get_detail(cid, log_target=None):
         if not cid:
             return {}
         if cid not in detail_cache:
-            detail_cache[cid] = fetch_campaign_detail(cid, headers)
+            detail_cache[cid] = fetch_campaign_detail(cid, headers, log_target)
         return detail_cache[cid]
 
     for c in selected_campaigns:
@@ -528,7 +590,7 @@ def main():
         contact = extract_contact(c)
         detail = {}
         if cid and (not avail_time or not contact):
-            detail = get_detail(cid)
+            detail = get_detail(cid, detail_debug if not detail_debug else None)
             avail_time = avail_time or extract_available_time(detail)
             contact = contact or extract_contact(detail)
 
@@ -547,12 +609,19 @@ def main():
 
     # 2. 신청한 캠페인 수집 (myCampaigns 탭 우선 -> 간략 목록 보조)
     applied_raw = []
+    tab_counts = []
     for tab in ("select", "apply", "all"):
         tab_url = update_query_params(REVIEWNOTE_APPLIED_API_URL, {"tab": tab, "page": 1})
         try:
-            applied_raw.extend(fetch_campaigns_paginated(tab_url, headers, TARGET_COUNT))
-        except Exception:
-            continue
+            batch = fetch_campaigns_paginated(tab_url, headers, TARGET_COUNT)
+            tab_counts.append(f"{tab}={len(batch)}")
+            applied_raw.extend(batch)
+        except Exception as exc:
+            tab_counts.append(f"{tab}=ERR({type(exc).__name__})")
+
+    print("디버그 - myCampaigns 탭:", ", ".join(tab_counts))
+    if applied_raw and isinstance(applied_raw[0], dict):
+        print("디버그 - myCampaigns 키:", sorted(applied_raw[0].keys()))
 
     merged_campaigns = []
     seen_cids = set()
@@ -593,7 +662,7 @@ def main():
 
         detail = {}
         if cid and (not possible_time or not contact or not business_guide or not keywords):
-            detail = get_detail(cid)
+            detail = get_detail(cid, detail_debug if not detail_debug else None)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
             possible_time = possible_time or extract_available_time(detail)
             impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
@@ -605,6 +674,7 @@ def main():
             keywords = extract_keywords(c, detail, business_guide)
 
         if not debug_printed:
+            print("디버그 - 상세 조회 결과:", " | ".join(detail_debug) if detail_debug else "캐시사용")
             print("디버그 - 상세 키:", sorted(detail.keys()) if detail else "없음")
             print(f"디버그 - 가이드 길이: {len(business_guide)} / 키워드: {keywords[:80]!r}")
             debug_printed = True
