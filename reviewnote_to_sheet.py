@@ -154,7 +154,7 @@ def normalize_campaign_record(raw):
 
 
 def fetch_json(url, headers):
-    res = requests.get(url, headers=headers, timeout=30)
+    res = requests.get(url, headers=headers, timeout=15)
     if res.status_code in (401, 403):
         raise RuntimeError(
             f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code}): REVIEWNOTE_AUTH 값을 갱신해 주세요."
@@ -234,7 +234,7 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
             next_url = update_query_params(first_url, {"page": start_page + step})
 
         try:
-            time.sleep(0.5)
+            time.sleep(0.3)
             data = fetch_json(next_url, headers)
             batch = extract_campaigns(data)
         except Exception:
@@ -249,33 +249,23 @@ def fetch_campaigns_paginated(base_url, headers, target_count=TARGET_COUNT):
     return collected[:target_count]
 
 
-def fetch_campaign_detail(cid, headers):
+def fetch_campaign_detail_once(cid, headers):
     if not cid:
         return {}, "no-id"
 
     url = f"https://www.reviewnote.co.kr/api/campaign?id={cid}"
-    last_status = "none"
-
-    for attempt in range(4):
-        time.sleep(1.5 if attempt == 0 else (3.0 * attempt))
-        try:
-            res = requests.get(url, headers=headers, timeout=15)
-            last_status = str(res.status_code)
-            if res.status_code == 200:
-                data = res.json()
-                if isinstance(data, dict):
-                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                    if isinstance(inner, dict) and inner:
-                        return inner, "200"
-            elif res.status_code == 429:
-                continue
-            else:
-                break
-        except Exception as exc:
-            last_status = f"ERR({type(exc).__name__})"
-            continue
-
-    return {}, last_status
+    time.sleep(0.6)
+    try:
+        res = requests.get(url, headers=headers, timeout=10)
+        if res.status_code == 200:
+            data = res.json()
+            if isinstance(data, dict):
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                if isinstance(inner, dict) and inner:
+                    return inner, "200"
+        return {}, str(res.status_code)
+    except Exception as exc:
+        return {}, f"ERR({type(exc).__name__})"
 
 
 def extract_contact(obj):
@@ -380,233 +370,3 @@ def extract_keywords(obj, detail=None, guide_text=""):
             if isinstance(val, list):
                 for entry in val:
                     if isinstance(entry, dict):
-                        add_token(entry.get("name") or entry.get("keyword") or entry.get("text") or "")
-                    else:
-                        add_token(str(entry))
-            elif isinstance(val, dict):
-                for v in val.values():
-                    add_token(str(v))
-            else:
-                add_token(str(val))
-
-    if not tokens and guide_text:
-        hashtags = re.findall(r"#([가-힣a-zA-Z0-9_]+)", guide_text)
-        for tag in hashtags:
-            add_token(tag)
-
-        for m in re.finditer(
-            r"(?:필수\s*키워드|메인\s*키워드|제목\s*키워드|주\s*키워드|사용\s*키워드|키워드\s*정보)[^\n:：]*[:：]?\s*([^\n]+)",
-            guide_text,
-        ):
-            cand = m.group(1).strip()
-            if cand and not cand.startswith("("):
-                add_token(cand)
-
-        bracket_m = re.search(r"\[([가-힣a-zA-Z0-9\s,/]+맛집[^\]]*)\]", guide_text)
-        if bracket_m:
-            add_token(bracket_m.group(1))
-
-    return ", ".join(tokens)[:300]
-
-
-def map_status_label(campaign):
-    raw_status = str(campaign.get("_applyStatus") or "").upper()
-    applies = campaign.get("applies")
-    if not raw_status and isinstance(applies, list) and applies and isinstance(applies[0], dict):
-        raw_status = str(applies[0].get("status") or "").upper()
-    if not raw_status:
-        raw_status = str(campaign.get("status") or "").upper()
-
-    mapping = {
-        "APPROVED": "선정(체험중)",
-        "SELECTED": "선정(체험중)",
-        "SELECT": "선정(체험중)",
-        "REVIEW": "선정(리뷰등록)",
-        "COMPLETE": "등록완료",
-        "COMPLETED": "등록완료",
-        "APPLY": "신청중",
-        "APPLIED": "신청중",
-        "WAIT": "신청중",
-        "PENDING": "신청중",
-        "READY": "신청중",
-        "REJECTED": "미선정",
-        "FAIL": "미선정",
-        "CANCELED": "취소",
-        "CANCEL": "취소",
-        "PROGRESS": "",
-    }
-    return mapping.get(raw_status, "")
-
-
-def parse_region(c):
-    city = (c.get("city") or "").strip()
-    sido_obj = c.get("sido")
-    sido_name = (sido_obj.get("name") or "").strip() if isinstance(sido_obj, dict) else ""
-    return f"{city} {sido_name}".strip()
-
-
-def main():
-    if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH:
-        print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.")
-        return
-
-    headers = build_headers(REVIEWNOTE_AUTH)
-
-    # 1. 선정된 캠페인 수집 (블로그 체험단 / 릴스 체험단 시트용)
-    selected_campaigns = fetch_campaigns_paginated(REVIEWNOTE_API_URL, headers, TARGET_COUNT)
-
-    items = []
-    detail_cache = {}
-    first_detail_status = ""
-    debug_printed = False
-
-    def get_detail(cid):
-        nonlocal first_detail_status
-        if not cid:
-            return {}
-        if cid in detail_cache:
-            return detail_cache[cid]
-        detail_obj, st = fetch_campaign_detail(cid, headers)
-        if not first_detail_status:
-            first_detail_status = f"id={cid} -> HTTP {st}"
-        if detail_obj:
-            detail_cache[cid] = detail_obj
-        return detail_obj
-
-    for c in selected_campaigns:
-        if not isinstance(c, dict):
-            continue
-
-        applies = c.get("applies")
-        if isinstance(applies, list) and applies:
-            if not any(isinstance(a, dict) and a.get("status") == "APPROVED" for a in applies):
-                continue
-
-        store_name = (c.get("title") or "").strip()
-        if not store_name:
-            continue
-
-        cid = c.get("id")
-        link = f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else ""
-        channel = (c.get("channel") or "").upper()
-        target_sheet = "릴스 체험단" if channel in ("INSTAGRAM", "REELS", "CLIP", "SHORTS") else "블로그 체험단"
-
-        avail_time = extract_available_time(c)
-        contact = extract_contact(c)
-        detail = {}
-        if cid and (not avail_time or not contact):
-            detail = get_detail(cid)
-            avail_time = avail_time or extract_available_time(detail)
-            contact = contact or extract_contact(detail)
-
-        items.append({
-            "targetSheet": target_sheet,
-            "platform": "리뷰노트",
-            "region": parse_region(c),
-            "storeName": store_name,
-            "deadline": format_date(c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
-            "availableTime": avail_time,
-            "benefit": (c.get("offer") or detail.get("offer") or "").strip(),
-            "note": "체험중",
-            "link": link,
-            "contact": contact,
-        })
-
-    # 2. 신청한 캠페인 수집 (myCampaigns 1회 조회 + 선정 목록 병합)
-    applied_raw = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
-
-    merged_campaigns = []
-    seen_cids = set()
-
-    for c in list(applied_raw) + list(selected_campaigns):
-        if not isinstance(c, dict):
-            continue
-        cid = c.get("id") or c.get("title")
-        if not cid or cid in seen_cids:
-            continue
-        seen_cids.add(cid)
-        merged_campaigns.append(c)
-
-    applied_items = []
-    removed_applied_ids = []
-
-    for c in merged_campaigns:
-        store_name = (c.get("title") or "").strip()
-        if not store_name:
-            continue
-
-        cid = c.get("id")
-        status_label = map_status_label(c)
-        if status_label in EXCLUDED_APPLIED_STATUSES:
-            if cid:
-                removed_applied_ids.append(str(cid))
-            continue
-
-        possible_days = (c.get("possibleDays") or "").strip()
-        possible_time = extract_available_time(c)
-        impossible_days = (c.get("impossibleDays") or "").strip()
-        contact = extract_contact(c)
-        offer = (c.get("offer") or "").strip()
-        apply_end = c.get("applyEndAt")
-        review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
-        business_guide = extract_business_guide(c)
-        keywords = extract_keywords(c, None, business_guide)
-
-        detail = {}
-        if cid and (not possible_time or not contact or not business_guide or not keywords):
-            detail = get_detail(cid)
-            possible_days = possible_days or (detail.get("possibleDays") or "").strip()
-            possible_time = possible_time or extract_available_time(detail)
-            impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
-            contact = contact or extract_contact(detail)
-            offer = offer or (detail.get("offer") or "").strip()
-            apply_end = apply_end or detail.get("applyEndAt")
-            review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
-            business_guide = extract_business_guide(c, detail)
-            keywords = extract_keywords(c, detail, business_guide)
-
-        if not debug_printed:
-            print("디버그 - 첫 상세 응답:", first_detail_status or "조회안함")
-            print(f"디버그 - 가이드 길이: {len(business_guide)} / 키워드: {keywords[:80]!r}")
-            debug_printed = True
-
-        applied_items.append({
-            "platform": "리뷰노트",
-            "status": status_label,
-            "region": parse_region(c),
-            "storeName": store_name,
-            "benefit": offer,
-            "possibleDays": possible_days,
-            "possibleTime": possible_time,
-            "impossibleDays": impossible_days,
-            "applyEndAt": format_date(apply_end),
-            "reviewEndAt": format_date(review_end),
-            "contact": contact,
-            "link": f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else "",
-            "campaignId": str(cid) if cid else "",
-            "businessGuide": business_guide,
-            "keywords": keywords,
-        })
-
-    if not items and not applied_items and not removed_applied_ids:
-        print("리뷰노트 추출 항목 없음")
-        return
-
-    print(
-        f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 제외대상 {len(removed_applied_ids)}건. 시트 웹훅 전송 중..."
-    )
-    hook_res = requests.post(
-        WEBHOOK_URL,
-        json={
-            "items": items,
-            "appliedItems": applied_items,
-            "removedAppliedIds": removed_applied_ids,
-        },
-        timeout=30,
-    )
-    hook_res.raise_for_status()
-    print("시트 반영 결과:", hook_res.text)
-
-
-if __name__ == "__main__":
-    main()
