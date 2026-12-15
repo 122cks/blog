@@ -49,6 +49,20 @@ GUIDE_FIELD_KEYS = [
     "description",
 ]
 
+KEYWORD_FIELD_KEYS = [
+    "keywords",
+    "keyword",
+    "searchKeywords",
+    "searchKeyword",
+    "hashTags",
+    "hashtags",
+    "tags",
+    "tag",
+    "sponsorKeywords",
+    "titleKeywords",
+    "bodyKeywords",
+]
+
 CONTACT_FIELD_KEYS = [
     "contact",
     "phone",
@@ -329,6 +343,42 @@ def extract_business_guide(obj, detail=None):
     return "\n\n".join(parts)[:500]
 
 
+def extract_keywords(obj, detail=None):
+    tokens = []
+    seen = set()
+
+    def add_token(val):
+        text = clean_text(val)
+        if not text:
+            return
+        for part in re.split(r"[,/\n]+", text):
+            item = part.strip().lstrip("#").strip()
+            if item and item not in seen:
+                seen.add(item)
+                tokens.append(item)
+
+    for source in (obj, detail or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in KEYWORD_FIELD_KEYS:
+            val = source.get(key)
+            if not val:
+                continue
+            if isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, dict):
+                        add_token(entry.get("name") or entry.get("keyword") or entry.get("text") or "")
+                    else:
+                        add_token(str(entry))
+            elif isinstance(val, dict):
+                for v in val.values():
+                    add_token(str(v))
+            else:
+                add_token(str(val))
+
+    return ", ".join(tokens)[:300]
+
+
 def map_status_label(campaign):
     raw_status = str(campaign.get("_applyStatus") or campaign.get("status") or "").upper()
     applies = campaign.get("applies")
@@ -433,9 +483,10 @@ def main():
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
         business_guide = extract_business_guide(c)
+        keywords = extract_keywords(c)
 
         detail = {}
-        if cid and (not possible_time or not contact or not business_guide):
+        if cid and (not possible_time or not contact or not business_guide or not keywords):
             detail = fetch_campaign_detail(cid, headers)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
             possible_time = possible_time or extract_available_time(detail)
@@ -445,6 +496,7 @@ def main():
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
             business_guide = extract_business_guide(c, detail)
+            keywords = extract_keywords(c, detail)
 
         applied_items.append({
             "platform": "리뷰노트",
@@ -461,6 +513,7 @@ def main():
             "link": f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else "",
             "campaignId": str(cid) if cid else "",
             "businessGuide": business_guide,
+            "keywords": keywords,
         })
 
     if not items and not applied_items:
