@@ -1,3 +1,4 @@
+import html
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,21 @@ TIME_FIELD_KEYS = [
     "description",
 ]
 
+GUIDE_FIELD_KEYS = [
+    "scheduleInformation",
+    "visitGuide",
+    "reservationGuide",
+    "businessHours",
+    "openTime",
+    "useTime",
+    "timeGuide",
+    "notice",
+    "guide",
+    "information",
+    "mission",
+    "description",
+]
+
 CONTACT_FIELD_KEYS = [
     "contact",
     "phone",
@@ -53,6 +69,20 @@ def format_date(iso_str):
         return f"{kst.month}/{kst.day}"
     except Exception:
         return str(iso_str)[:10]
+
+
+def clean_text(raw):
+    if isinstance(raw, list):
+        raw = "\n".join(str(x).strip() for x in raw if str(x).strip())
+    if not isinstance(raw, str):
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+    text = re.sub(r"</p>|</div>|</li>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    return "\n".join(lines).strip()
 
 
 def build_headers(auth_raw):
@@ -277,6 +307,28 @@ def extract_available_time(obj):
     return ""
 
 
+def extract_business_guide(obj, detail=None):
+    parts = []
+    seen = set()
+
+    for source in (obj, detail or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in GUIDE_FIELD_KEYS:
+            cleaned = clean_text(source.get(key))
+            if not cleaned:
+                continue
+            norm = re.sub(r"\s+", "", cleaned)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            parts.append(cleaned)
+
+    if not parts:
+        return ""
+    return "\n\n".join(parts)[:500]
+
+
 def map_status_label(campaign):
     raw_status = str(campaign.get("_applyStatus") or campaign.get("status") or "").upper()
     applies = campaign.get("applies")
@@ -380,8 +432,10 @@ def main():
         offer = (c.get("offer") or "").strip()
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
+        business_guide = extract_business_guide(c)
 
-        if cid and (not possible_time or not contact):
+        detail = {}
+        if cid and (not possible_time or not contact or not business_guide):
             detail = fetch_campaign_detail(cid, headers)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
             possible_time = possible_time or extract_available_time(detail)
@@ -390,6 +444,7 @@ def main():
             offer = offer or (detail.get("offer") or "").strip()
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
+            business_guide = extract_business_guide(c, detail)
 
         applied_items.append({
             "platform": "리뷰노트",
@@ -405,6 +460,7 @@ def main():
             "contact": contact,
             "link": f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else "",
             "campaignId": str(cid) if cid else "",
+            "businessGuide": business_guide,
         })
 
     if not items and not applied_items:
