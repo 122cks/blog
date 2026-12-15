@@ -22,6 +22,7 @@ jobs:
         run: python naver_to_sheet.py
       - name: Sync Reviewnote
         env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           REVIEWNOTE_API_URL: ${{ secrets.REVIEWNOTE_API_URL }}
           REVIEWNOTE_APPLIED_API_URL: ${{ secrets.REVIEWNOTE_APPLIED_API_URL }}
           REVIEWNOTE_PROFILE_URL: ${{ secrets.REVIEWNOTE_PROFILE_URL }}
