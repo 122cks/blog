@@ -20,13 +20,20 @@ WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
-MAX_PAGES = 3
+MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만 (429 방지)
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
-REVIEWNOTE_SCHEDULE_HOURS_KST = {10, 19}
-DEFAULT_MAX_DETAIL_CALLS = int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "15").strip() or "15")
-DETAIL_REQUEST_DELAY = 1.8
-LIST_PAGE_DELAY = 0.7
+# 429 방지: 하루 2번, 10:00과 19:00 정각 실행만 허용한다.
+# GitHub Actions 시작 지연을 감안해 정각부터 10분 이내 시작분만 허용하고,
+# 10:30/19:30 실행은 차단한다.
+REVIEWNOTE_SCHEDULE_TIMES_KST = {(10, 0), (19, 0)}
+REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
+# 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
+DEFAULT_MAX_DETAIL_CALLS = min(
+    int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 5
+)
+DETAIL_REQUEST_DELAY = 5.0
+LIST_PAGE_DELAY = 2.0
 
 TIME_FIELD_KEYS = [
     "scheduleInformation",
@@ -91,12 +98,19 @@ def get_kst_now():
 
 
 def is_reviewnote_schedule_allowed(kst_now):
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-    if event_name != "schedule":
-        return True, "수동/직접 실행"
-    if kst_now.hour not in REVIEWNOTE_SCHEDULE_HOURS_KST:
-        return False, f"KST {kst_now.hour}시(허용 시각: 10시, 19시)"
-    return True, f"KST {kst_now.strftime('%Y-%m-%d')} {kst_now.hour:02d}시 허용"
+    # 수동 실행(workflow_dispatch) 포함 모든 실행에 시간 검사를 적용한다.
+    for hour, minute in REVIEWNOTE_SCHEDULE_TIMES_KST:
+        start = hour * 60 + minute
+        now_minutes = kst_now.hour * 60 + kst_now.minute
+        if start <= now_minutes < start + REVIEWNOTE_SCHEDULE_WINDOW_MINUTES:
+            return True, (
+                f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 허용 "
+                f"({hour:02d}:{minute:02d} 실행)"
+            )
+    return False, (
+        f"KST {kst_now.strftime('%H:%M')}"
+        "(허용 시각: 10:00, 19:00 정각 실행만)"
+    )
 
 
 def format_date(iso_str):
