@@ -24,6 +24,7 @@ jobs:
         env:
           REVIEWNOTE_API_URL: ${{ secrets.REVIEWNOTE_API_URL }}
           REVIEWNOTE_APPLIED_API_URL: ${{ secrets.REVIEWNOTE_APPLIED_API_URL }}
+          REVIEWNOTE_PROFILE_URL: ${{ secrets.REVIEWNOTE_PROFILE_URL }}
           REVIEWNOTE_AUTH: ${{ secrets.REVIEWNOTE_AUTH }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python reviewnote_to_sheet.py
