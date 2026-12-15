@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
+# 리뷰노트 서버 접속 완전 차단 스위치 (제한 해제 후 False로 변경하면 재개)
+REVIEWNOTE_PAUSED = True
+
 REVIEWNOTE_API_URL = os.environ.get("REVIEWNOTE_API_URL", "").strip()
 DEFAULT_APPLIED_API_URL = "https://www.reviewnote.co.kr/api/v2/applies/myCampaigns?tab=all&page=1"
 REVIEWNOTE_APPLIED_API_URL = (
@@ -13,19 +16,14 @@ REVIEWNOTE_APPLIED_API_URL = (
 )
 REVIEWNOTE_PROFILE_URL = os.environ.get("REVIEWNOTE_PROFILE_URL", "").strip()
 REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
-WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
+WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
 MAX_PAGES = 3
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
-# 오늘(2026-12-15) 상세 조회 생략 유지, 2026-12-16 이후부터 재개
-SKIP_DETAIL_ON_OR_BEFORE = "2026-12-15"
-# 리뷰노트 스케줄 실행 시작일 및 허용 시각(KST: 오전 10시, 오후 7시)
-REVIEWNOTE_SCHEDULE_START_DATE = "2026-12-16"
 REVIEWNOTE_SCHEDULE_HOURS_KST = {10, 19}
-
 DEFAULT_MAX_DETAIL_CALLS = int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "15").strip() or "15")
 DETAIL_REQUEST_DELAY = 1.8
 LIST_PAGE_DELAY = 0.7
@@ -92,20 +90,13 @@ def get_kst_now():
     return datetime.now(timezone(timedelta(hours=9)))
 
 
-def get_kst_today_str():
-    return get_kst_now().strftime("%Y-%m-%d")
-
-
 def is_reviewnote_schedule_allowed(kst_now):
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
     if event_name != "schedule":
         return True, "수동/직접 실행"
-    today_str = kst_now.strftime("%Y-%m-%d")
-    if today_str < REVIEWNOTE_SCHEDULE_START_DATE:
-        return False, f"예약 시작일({REVIEWNOTE_SCHEDULE_START_DATE}) 이전"
     if kst_now.hour not in REVIEWNOTE_SCHEDULE_HOURS_KST:
         return False, f"KST {kst_now.hour}시(허용 시각: 10시, 19시)"
-    return True, f"KST {today_str} {kst_now.hour:02d}시 허용"
+    return True, f"KST {kst_now.strftime('%Y-%m-%d')} {kst_now.hour:02d}시 허용"
 
 
 def format_date(iso_str):
@@ -493,34 +484,31 @@ def parse_region(c):
 
 
 def main():
+    if REVIEWNOTE_PAUSED:
+        print("리뷰노트 동기화 일시중지 상태(REVIEWNOTE_PAUSED=True) -> 접속하지 않고 건너뜁니다.", flush=True)
+        return
+
     kst_now = get_kst_now()
     allowed, reason = is_reviewnote_schedule_allowed(kst_now)
     if not allowed:
         print(f"리뷰노트 스케줄 실행 건너뜀 ({reason})", flush=True)
         return
 
-    if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH:
-        print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+    if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH or not WEBHOOK_URL:
+        print("REVIEWNOTE_API_URL, REVIEWNOTE_AUTH 또는 APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
         return
-
-    today_kst = kst_now.strftime("%Y-%m-%d")
-    skip_detail_today = today_kst <= SKIP_DETAIL_ON_OR_BEFORE
-    if skip_detail_today:
-        print(f"오늘({today_kst})은 상세 조회 생략 -> 기본 목록 데이터만 반영", flush=True)
 
     session = requests.Session()
     session.headers.update(build_headers(REVIEWNOTE_AUTH))
 
     print("1. 선정 캠페인 목록 조회 중...", flush=True)
     selected_campaigns = fetch_campaigns_paginated(session, REVIEWNOTE_API_URL, TARGET_COUNT)
-    profile_active_ids = (
-        set() if skip_detail_today else fetch_profile_active_ids(session, REVIEWNOTE_PROFILE_URL)
-    )
+    profile_active_ids = fetch_profile_active_ids(session, REVIEWNOTE_PROFILE_URL)
 
     items = []
     detail_cache = {}
     detail_calls = 0
-    rate_limited = skip_detail_today
+    rate_limited = False
 
     def get_detail(cid):
         nonlocal detail_calls, rate_limited
