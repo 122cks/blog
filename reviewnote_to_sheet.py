@@ -16,6 +16,7 @@ WEBHOOK_URL = os.environ["APPS_SCRIPT_WEBHOOK_URL"]
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 TARGET_COUNT = 50
 MAX_PAGES = 6
+EXCLUDED_APPLIED_STATUSES = {"등록완료"}
 
 TIME_FIELD_KEYS = [
     "scheduleInformation",
@@ -52,15 +53,24 @@ GUIDE_FIELD_KEYS = [
 KEYWORD_FIELD_KEYS = [
     "keywords",
     "keyword",
+    "keyWords",
+    "keyWord",
     "searchKeywords",
     "searchKeyword",
-    "hashTags",
-    "hashtags",
-    "tags",
-    "tag",
-    "sponsorKeywords",
+    "searchKeywordList",
+    "campaignKeywords",
+    "naverKeywords",
+    "blogKeywords",
+    "mainKeywords",
+    "subKeywords",
     "titleKeywords",
     "bodyKeywords",
+    "sponsorKeywords",
+    "hashTags",
+    "hashtags",
+    "hashTag",
+    "tags",
+    "tag",
 ]
 
 CONTACT_FIELD_KEYS = [
@@ -249,6 +259,7 @@ def fetch_campaign_detail(cid, headers):
     if not cid:
         return {}
     for url in (
+        f"https://www.reviewnote.co.kr/api/v2/campaigns/{cid}",
         f"https://www.reviewnote.co.kr/api/campaign?id={cid}",
         f"https://www.reviewnote.co.kr/api/campaigns/{cid}",
     ):
@@ -258,7 +269,7 @@ def fetch_campaign_detail(cid, headers):
                 data = res.json()
                 if isinstance(data, dict):
                     inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                    if isinstance(inner, dict):
+                    if isinstance(inner, dict) and inner:
                         return inner
         except Exception:
             continue
@@ -343,7 +354,7 @@ def extract_business_guide(obj, detail=None):
     return "\n\n".join(parts)[:500]
 
 
-def extract_keywords(obj, detail=None):
+def extract_keywords(obj, detail=None, guide_text=""):
     tokens = []
     seen = set()
 
@@ -353,7 +364,7 @@ def extract_keywords(obj, detail=None):
             return
         for part in re.split(r"[,/\n]+", text):
             item = part.strip().lstrip("#").strip()
-            if item and item not in seen:
+            if item and len(item) <= 40 and item not in seen:
                 seen.add(item)
                 tokens.append(item)
 
@@ -376,6 +387,23 @@ def extract_keywords(obj, detail=None):
             else:
                 add_token(str(val))
 
+    if not tokens and guide_text:
+        hashtags = re.findall(r"#([가-힣a-zA-Z0-9_]+)", guide_text)
+        for tag in hashtags:
+            add_token(tag)
+
+        for m in re.finditer(
+            r"(?:필수\s*키워드|메인\s*키워드|제목\s*키워드|주\s*키워드|사용\s*키워드|키워드\s*정보)[^\n:：]*[:：]?\s*([^\n]+)",
+            guide_text,
+        ):
+            cand = m.group(1).strip()
+            if cand and not cand.startswith("("):
+                add_token(cand)
+
+        bracket_m = re.search(r"\[([가-힣a-zA-Z0-9\s,/]+맛집[^\]]*)\]", guide_text)
+        if bracket_m:
+            add_token(bracket_m.group(1))
+
     return ", ".join(tokens)[:300]
 
 
@@ -386,9 +414,9 @@ def map_status_label(campaign):
         raw_status = str(applies[0].get("status") or "").upper()
 
     mapping = {
-        "APPROVED": "선정",
-        "SELECTED": "선정",
-        "SELECT": "선정",
+        "APPROVED": "선정(체험중)",
+        "SELECTED": "선정(체험중)",
+        "SELECT": "선정(체험중)",
         "REVIEW": "선정(리뷰등록)",
         "COMPLETE": "등록완료",
         "COMPLETED": "등록완료",
@@ -423,6 +451,16 @@ def main():
     selected_campaigns = fetch_campaigns_paginated(REVIEWNOTE_API_URL, headers, TARGET_COUNT)
 
     items = []
+    detail_cache = {}
+    debug_printed = False
+
+    def get_detail(cid):
+        if not cid:
+            return {}
+        if cid not in detail_cache:
+            detail_cache[cid] = fetch_campaign_detail(cid, headers)
+        return detail_cache[cid]
+
     for c in selected_campaigns:
         if not isinstance(c, dict):
             continue
@@ -445,7 +483,7 @@ def main():
         contact = extract_contact(c)
         detail = {}
         if cid and (not avail_time or not contact):
-            detail = fetch_campaign_detail(cid, headers)
+            detail = get_detail(cid)
             avail_time = avail_time or extract_available_time(detail)
             contact = contact or extract_contact(detail)
 
@@ -462,16 +500,29 @@ def main():
             "contact": contact,
         })
 
-    # 2. 신청한 캠페인 전체 수집 (신청내역 시트용 - myCampaigns v2 API)
-    applied_campaigns = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
-    applied_items = []
+    # 2. 신청한 캠페인 수집 (등록완료 제외)
+    applied_raw = fetch_campaigns_paginated(REVIEWNOTE_APPLIED_API_URL, headers, TARGET_COUNT)
+    merged_campaigns = []
+    seen_cids = set()
 
-    for c in applied_campaigns:
+    for c in list(selected_campaigns) + list(applied_raw):
         if not isinstance(c, dict):
             continue
+        cid = c.get("id") or c.get("title")
+        if not cid or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        merged_campaigns.append(c)
 
+    applied_items = []
+
+    for c in merged_campaigns:
         store_name = (c.get("title") or "").strip()
         if not store_name:
+            continue
+
+        status_label = map_status_label(c)
+        if status_label in EXCLUDED_APPLIED_STATUSES:
             continue
 
         cid = c.get("id")
@@ -483,11 +534,11 @@ def main():
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
         business_guide = extract_business_guide(c)
-        keywords = extract_keywords(c)
+        keywords = extract_keywords(c, None, business_guide)
 
         detail = {}
         if cid and (not possible_time or not contact or not business_guide or not keywords):
-            detail = fetch_campaign_detail(cid, headers)
+            detail = get_detail(cid)
             possible_days = possible_days or (detail.get("possibleDays") or "").strip()
             possible_time = possible_time or extract_available_time(detail)
             impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
@@ -496,11 +547,17 @@ def main():
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
             business_guide = extract_business_guide(c, detail)
-            keywords = extract_keywords(c, detail)
+            keywords = extract_keywords(c, detail, business_guide)
+
+        if not debug_printed:
+            print("디버그 - 목록 키:", sorted(c.keys()))
+            if detail:
+                print("디버그 - 상세 키:", sorted(detail.keys()))
+            debug_printed = True
 
         applied_items.append({
             "platform": "리뷰노트",
-            "status": map_status_label(c),
+            "status": status_label,
             "region": parse_region(c),
             "storeName": store_name,
             "benefit": offer,
