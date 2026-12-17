@@ -33,6 +33,8 @@ DEFAULT_MAX_DETAIL_CALLS = min(
     int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 5
 )
 DETAIL_REQUEST_DELAY = 10.0
+# 실패하면 그 회차의 리뷰노트 요청을 전부 멈춘다. 실패한 요청을 반복하지 않는다.
+STOP_REQUESTS = False
 LIST_PAGE_DELAY = 2.0
 
 TIME_FIELD_KEYS = [
@@ -193,13 +195,27 @@ def normalize_campaign_record(raw):
 
 
 def fetch_json(session, url):
-    res = session.get(url, timeout=15)
+    global STOP_REQUESTS
+    if STOP_REQUESTS:
+        print("이전 요청 실패로 이번 회차 리뷰노트 요청을 중단합니다.", flush=True)
+        return {}
+    try:
+        res = session.get(url, timeout=15)
+    except Exception as exc:
+        STOP_REQUESTS = True
+        print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+        return {}
     if res.status_code in (401, 403):
         raise RuntimeError(
             f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code}): REVIEWNOTE_AUTH 값을 갱신해 주세요."
         )
     if res.status_code == 429:
-        print(f"목록 API 429 제한 감지({url}) -> 추가 목록 조회 생략", flush=True)
+        STOP_REQUESTS = True
+        print(f"목록 API 429 제한 감지({url}) -> 이번 회차 추가 요청 중단", flush=True)
+        return {}
+    if res.status_code != 200:
+        STOP_REQUESTS = True
+        print(f"목록 API HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return {}
     res.raise_for_status()
     try:
@@ -213,21 +229,23 @@ def fetch_json(session, url):
 
 
 def fetch_profile_active_ids(session, profile_url):
-    if not profile_url:
+    global STOP_REQUESTS
+    if not profile_url or STOP_REQUESTS:
         return set()
     time.sleep(0.8)
     try:
         res = session.get(profile_url, timeout=15)
-        if res.status_code == 429:
-            print("프로필 조회 429 감지 -> 보조 교차 확인 생략", flush=True)
-            return set()
         if res.status_code != 200:
+            STOP_REQUESTS = True
+            print(f"프로필 조회 HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
             return set()
         ids = set(re.findall(r"/campaigns/(\d+)", res.text))
         if ids:
             print(f"프로필 진행중 캠페인 ID {len(ids)}건 확인", flush=True)
         return ids
-    except Exception:
+    except Exception as exc:
+        STOP_REQUESTS = True
+        print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
         return set()
 
 
@@ -538,9 +556,10 @@ def main():
 
         detail_calls += 1
         detail_obj, st = fetch_campaign_detail_once(session, cid)
-        if st == "429":
+        if st != "200":
             rate_limited = True
-            print(f"상세 API 429 제한 감지(id={cid}) -> 추가 상세 조회 생략", flush=True)
+            globals()["STOP_REQUESTS"] = True
+            print(f"상세 API 실패(id={cid}, 상태={st}) -> 이번 회차 추가 요청 중단", flush=True)
             return {}
         detail_cache[cid] = detail_obj
         return detail_obj
