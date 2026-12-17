@@ -98,7 +98,10 @@ def get_kst_now():
 
 
 def is_reviewnote_schedule_allowed(kst_now):
-    # 수동 실행(workflow_dispatch) 포함 모든 실행에 시간 검사를 적용한다.
+    # 사용자가 명시적으로 강제 실행을 선택한 경우에만 시간 검사를 건너뛴다.
+    if os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1":
+        return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 사용자 강제 실행"
+    # 그 외 수동 실행(workflow_dispatch) 포함 모든 실행에 시간 검사를 적용한다.
     for hour, minute in REVIEWNOTE_SCHEDULE_TIMES_KST:
         start = hour * 60 + minute
         now_minutes = kst_now.hour * 60 + kst_now.minute
