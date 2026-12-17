@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      force_reviewnote:
+        description: '리뷰노트 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
 
 jobs:
   sync:
@@ -23,6 +28,7 @@ jobs:
       - name: Sync Reviewnote
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          REVIEWNOTE_FORCE_RUN: ${{ inputs.force_reviewnote && '1' || '0' }}
           REVIEWNOTE_API_URL: ${{ secrets.REVIEWNOTE_API_URL }}
           REVIEWNOTE_APPLIED_API_URL: ${{ secrets.REVIEWNOTE_APPLIED_API_URL }}
           REVIEWNOTE_PROFILE_URL: ${{ secrets.REVIEWNOTE_PROFILE_URL }}
