@@ -28,9 +28,9 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 10:30/19:30 실행은 차단한다.
 REVIEWNOTE_SCHEDULE_TIMES_KST = {(10, 0), (19, 0)}
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
-# 상세 조회는 최소한으로: 기본 3회, 환경변수로 올려도 3회를 넘지 않는다.
+# 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
 DEFAULT_MAX_DETAIL_CALLS = min(
-    int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "3").strip() or "3"), 3
+    int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 5
 )
 DETAIL_REQUEST_DELAY = 10.0
 LIST_PAGE_DELAY = 2.0
