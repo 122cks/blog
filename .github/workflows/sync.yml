@@ -9,6 +9,10 @@ on:
         description: '리뷰노트 파싱을 시간 검사 없이 지금 실행'
         type: boolean
         default: false
+      force_gangnam:
+        description: '강남맛집 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
 
 jobs:
   sync:
@@ -35,3 +39,8 @@ jobs:
           REVIEWNOTE_AUTH: ${{ secrets.REVIEWNOTE_AUTH }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python reviewnote_to_sheet.py
+      - name: Sync Gangnam
+        env:
+          GANGNAM_FORCE_RUN: ${{ inputs.force_gangnam && '1' || '0' }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python gangnam_to_sheet.py
