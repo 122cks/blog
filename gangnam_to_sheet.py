@@ -51,6 +51,9 @@ def get_kst_now():
 
 
 def is_schedule_allowed(kst_now):
+    # 2026-12-18 사용자 지시: 주말까지 접속 중단, 2026-12-21(월)부터 재개
+    if kst_now.strftime("%Y-%m-%d") < "2026-12-21":
+        return False, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 강남맛집 접속 중단 기간 (2026-12-21 월요일부터 재개)"
     if os.environ.get("GANGNAM_FORCE_RUN", "").strip() == "1":
         return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 사용자 강제 실행"
     for hour, minute in SCHEDULE_TIMES_KST:
