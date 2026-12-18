@@ -244,6 +244,9 @@ def main():
         body = get_body(msg)
         full_text = f"{sender}\n{subject}\n{body}"
 
+        if any(k in subject for k in ("비밀번호 재설정", "비밀번호 찾기", "인증번호", "회원가입", "가입을 환영")):
+            continue
+
         if "선정" not in full_text and "당첨" not in full_text:
             continue
 
