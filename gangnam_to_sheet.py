@@ -31,7 +31,7 @@ _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 
 SCHEDULE_TIMES_KST = {(10, 30), (19, 30)}
-SCHEDULE_WINDOW_MINUTES = 10
+SCHEDULE_WINDOW_MINUTES = 25  # GitHub 스케줄 지연(최대 20분 관측) 흡수
 MAX_DETAIL_CALLS = min(int(os.environ.get("GANGNAM_DETAIL_LIMIT", "5").strip() or "5"), 5)
 DETAIL_REQUEST_DELAY = 10.0
 LIST_PAGE_DELAY = 10.0
@@ -77,7 +77,7 @@ def fetch_html(session, url, label):
         print("이전 요청 실패로 이번 회차 강남맛집 요청을 중단합니다.", flush=True)
         return ""
     try:
-        res = session.get(url, timeout=20)
+        res = session.get(url, timeout=45)
     except Exception as exc:
         STOP_REQUESTS = True
         print(f"{label} 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
@@ -178,6 +178,7 @@ def main():
         for item in parse_campaign_links(page, url):
             candidates.setdefault(item["campaignId"], item)
 
+    print(f"목록에서 캠페인 링크 {len(candidates)}건 추출", flush=True)
     items = []
     detail_calls = 0
     for item in candidates.values():
@@ -232,9 +233,8 @@ def main():
         WEBHOOK_URL,
         json={
             "items": [],
-            "appliedItems": [],
+            "appliedItems": items,  # 신청내역 upsert 키(리뷰노트와 동일). gangnamItems는 웹훅 미처리였음
             "removedAppliedIds": [],
-            "gangnamItems": items,
         },
         timeout=30,
     )
