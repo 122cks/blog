@@ -22,7 +22,7 @@ from urllib.parse import urljoin
 
 import requests
 
-BASE_URL = "https://xn--939au0g4vj8sq.net"
+BASE_URL = "https://gangnam-review.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 # 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
@@ -51,9 +51,6 @@ def get_kst_now():
 
 
 def is_schedule_allowed(kst_now):
-    # 2026-12-18 사용자 지시: 주말까지 접속 중단, 2026-12-21(월)부터 재개
-    if kst_now.strftime("%Y-%m-%d") < "2026-12-21":
-        return False, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 강남맛집 접속 중단 기간 (2026-12-21 월요일부터 재개)"
     if os.environ.get("GANGNAM_FORCE_RUN", "").strip() == "1":
         return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 사용자 강제 실행"
     for hour, minute in SCHEDULE_TIMES_KST:
