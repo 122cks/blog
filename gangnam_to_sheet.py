@@ -26,7 +26,7 @@ BASE_URL = "https://gangnam-review.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 # 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
-DEFAULT_LIST_URLS = [BASE_URL + "/", BASE_URL + "/cp/"]
+DEFAULT_LIST_URLS = [BASE_URL + "/cp/"]
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 
@@ -86,7 +86,7 @@ def fetch_html(session, url, label):
         STOP_REQUESTS = True
         print(f"{label} HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return ""
-    if "비정상적인 접근" in res.text or "서비스 제한" in res.text:
+    if "비정상적인 접근" in res.text:
         STOP_REQUESTS = True
         print(f"{label} 제한 문구 감지 -> 이번 회차 추가 요청 중단", flush=True)
         return ""
@@ -164,7 +164,7 @@ def main():
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "text/html,application/xhtml+xml",
-        "Referer": BASE_URL + "/",
+        "Referer": BASE_URL + "/cp/",
     })
 
     candidates = {}
