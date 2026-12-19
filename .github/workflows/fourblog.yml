@@ -2,17 +2,16 @@ name: Sync Fourblog to Sheet
 
 on:
   schedule:
-    - cron: "45 1,10 * * *"
+    - cron: "45 21 * * 0-4"
+    - cron: "45 6 * * 1-5"
+    - cron: "45 0 * * 6,0"
+    - cron: "45 7 * * 6,0"
   workflow_dispatch:
     inputs:
       force_fourblog:
         description: '포블로그 파싱을 시간 검사 없이 지금 실행'
         type: boolean
         default: false
-  push:
-    paths:
-      - "fourblog_to_sheet.py"
-      - ".github/workflows/fourblog.yml"
 
 jobs:
   sync:
@@ -25,7 +24,7 @@ jobs:
       - run: pip install requests
       - name: Sync Fourblog
         env:
-          FOURBLOG_FORCE_RUN: ${{ (inputs.force_fourblog || github.event_name == 'push') && '1' || '0' }}
+          FOURBLOG_FORCE_RUN: ${{ inputs.force_fourblog && '1' || '0' }}
           FOURBLOG_AUTH: ${{ secrets.FOURBLOG_AUTH }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python fourblog_to_sheet.py | tee fourblog.log
