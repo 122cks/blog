@@ -1,0 +1,30 @@
+name: Sync Reviewplace to Sheet
+
+on:
+  schedule:
+    - cron: "30 17 * * 0-4"
+    - cron: "30 2 * * 1-5"
+    - cron: "30 20 * * 5,6"
+    - cron: "30 3 * * 6,0"
+  workflow_dispatch:
+    inputs:
+      force_reviewplace:
+        description: '리뷰플레이스 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Reviewplace
+        env:
+          REVIEWPLACE_FORCE_RUN: ${{ inputs.force_reviewplace && '1' || '0' }}
+          REVIEWPLACE_AUTH: ${{ secrets.REVIEWPLACE_AUTH }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python reviewplace_to_sheet.py
