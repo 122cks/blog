@@ -302,65 +302,56 @@ def main():
         })
     print(f"신청내역 반영 대상 {len(applied_items)}건", flush=True)
 
-    # 2단계: 지역 검색 최대 4회.
-    # 먼저 /visit 페이지에서 지역 코드(districts=R11_01=서울 강남구 등)
-    # 체계를 추출해 포함 지역 코드로 한 번에 조회한다. 코드 추출에
-    # 실패하면 키워드 검색(/search?q=)으로 대체한다. 코드 확인 요청도
-    # 검색 횟수 상한(4회)에 포함한다.
+    # 2단계: 후보 수집은 JSON API로 한다.
+    # /visit·/search 페이지는 Next.js 클라이언트 렌더링이라 HTML에
+    # 카드가 없다(2026-12-20 확인). 실제 목록 API:
+    # GET /api/v2/campaigns/visit/filter?sort=latest&size=50&channel=NB
+    #   &regions=R11|R31|R23 (시도 코드, /api/v2/common/regions 확인)
+    # channel=NB는 네이버 블로그. 지역·경쟁률 필터는 클라이언트에서 한다.
     candidates = {}
     search_calls = 0
-
-    def collect(cards, label):
+    for sido, label in [("R11", "서울"), ("R31", "경기"), ("R23", "인천")]:
+        if STOP or search_calls >= MAX_SEARCH_CALLS:
+            break
+        search_calls += 1
+        url = (BASE_URL + "/api/v2/campaigns/visit/filter"
+               f"?sort=latest&size=50&channel=NB&regions={sido}")
+        page = fetch(session, url, f"지역 검색 API({label})", allow_404=True)
+        if STOP:
+            break
+        if not page:
+            print(f"지역 검색 API {label}: 응답 없음/404", flush=True)
+            continue
+        try:
+            import json as _json
+            results = _json.loads(page).get("results", [])
+        except Exception:
+            print(f"지역 검색 API {label}: JSON 파싱 실패 "
+                  f"({len(page)}자)", flush=True)
+            continue
         kept = 0
-        for c in cards:
+        for x in results:
+            title = x.get("title", "")
+            tm = re.search(r"\[([^\]]{1,30})\]\s*(.*)", title)
+            region = tm.group(1).strip() if tm else ""
+            name = tm.group(2).strip() if tm else title
+            c = {
+                "campaignId": str(x.get("campaignId", "")),
+                "link": f"{BASE_URL}/campaign/visit/{x.get('campaignId')}",
+                "type": "visit",
+                "region": region,
+                "name": name,
+                "offer": x.get("benefits", ""),
+                "dday": "",
+                "applicants": x.get("appliedCount"),
+                "recruit": x.get("participantCount"),
+                "text": f"{title} {x.get('benefits', '')}",
+            }
             if candidate_ok(c, applied_ids, candidates):
                 candidates[c["campaignId"]] = c
                 kept += 1
-        print(f"{label}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건",
-              flush=True)
-
-    district_codes = []
-    if not STOP and search_calls < MAX_SEARCH_CALLS:
-        search_calls += 1
-        visit_page = fetch(session, BASE_URL + "/visit",
-                           "지역 코드 확인(/visit)", allow_404=True)
-        if visit_page:
-            # 코드-라벨 쌍 추출: "R11_01" 근처 텍스트에서 지역명 찾기
-            for m in re.finditer(r"(R\d{2}_\d{2})", visit_page):
-                # 코드 뒤 80자 안에서만 라벨을 찾는다(이웃 코드 오인 방지).
-                # 라벨이 코드보다 앞에 있는 구조면 추출 실패로 보고
-                # 키워드 검색으로 대체한다.
-                window = clean(visit_page[m.start():m.start() + 80])
-                for label in DISTRICT_LABELS:
-                    if label in window and m.group(1) not in district_codes:
-                        district_codes.append(m.group(1))
-                        print(f"지역 코드 확인: {label}={m.group(1)}",
-                              flush=True)
-            if not district_codes:
-                print("지역 코드 추출 실패(JS 렌더링 추정) -> 키워드 검색으로 대체",
-                      flush=True)
-    if district_codes and not STOP and search_calls < MAX_SEARCH_CALLS:
-        search_calls += 1
-        url = BASE_URL + "/visit?districts=" + ",".join(district_codes)
-        page = fetch(session, url, "지역 검색(districts)", allow_404=True)
-        if page:
-            collect(parse_cards(page), "지역 검색(districts)")
-        elif not STOP:
-            print("districts 조회 404 -> 키워드 검색으로 대체", flush=True)
-            district_codes = []
-    if not district_codes:
-        for kw in SEARCH_KEYWORDS:
-            if STOP or search_calls >= MAX_SEARCH_CALLS:
-                break
-            search_calls += 1
-            url = BASE_URL + SEARCH_URL_TEMPLATE.format(kw=quote(kw))
-            page = fetch(session, url, f"지역 검색({kw})", allow_404=True)
-            if STOP:
-                break
-            if page is None:
-                print(f"지역 검색 {kw}: 404", flush=True)
-                continue
-            collect(parse_cards(page), f"지역 검색 {kw}")
+        print(f"지역 검색 API {label}: 카드 {len(results)}건, "
+              f"기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
     ordered = sorted(candidates.values(),
@@ -370,7 +361,8 @@ def main():
         if detail_calls >= MAX_DETAIL_CALLS or STOP:
             break
         detail_calls += 1
-        detail = fetch(session, c["link"], "상세")
+        detail = fetch(session, BASE_URL + f"/api/v1/campaigns/visit/{c['campaignId']}",
+                       "상세 API", allow_404=True) or ""
         if STOP:
             break
         text = clean(detail)

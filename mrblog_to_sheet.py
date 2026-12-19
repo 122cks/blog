@@ -130,7 +130,8 @@ def card_dict(link, inner):
         m = re.search(pat, inner, re.S)
         return clean(m.group(1)) if m else ""
     icon = re.search(r'sns_icon (\w+)', inner)
-    area = grab(r'class="area">(.*?)</span>')
+    area_m = re.search(r'class="area">(.*?)</span>\s*<strong', inner, re.S)
+    area = clean(area_m.group(1)) if area_m else grab(r'class="area">(.*?)</span>')
     type_token = ""
     for t in EXCLUDE_TYPES:
         if area.startswith(t):
@@ -255,14 +256,40 @@ def main():
         })
     print(f"신청내역 반영 대상 {len(applied_items)}건", flush=True)
 
-    # 2단계: 지역 검색 최대 4회, 후보 수집
+    # 2단계: 메인 목록 1회 + 지역 검색 최대 4회, 후보 수집.
+    # 검색 페이지가 JS 렌더링/마크업 차이로 카드 0건일 수 있어
+    # 공개 메인 목록(카드 추출 확인됨)을 함께 쓴다.
     candidates = {}
+    main_page = fetch(session, BASE_URL + "/", "메인 목록")
+    if not STOP:
+        cards = parse_cards(main_page)
+        kept = 0
+        for c in cards:
+            if c["campaignId"] in applied_ids or c["campaignId"] in candidates:
+                continue
+            if c["channel"] and c["channel"] != "blog":
+                continue
+            if c["type"] in EXCLUDE_TYPES:
+                continue
+            if not region_ok(f"{c['region']} {c['name']}"):
+                continue
+            a, r = c["applicants"], c["recruit"]
+            if not a or not r or (a / r < 5 and a < 300):
+                continue
+            candidates[c["campaignId"]] = c
+            kept += 1
+        print(f"메인 목록: 카드 {len(cards)}건, 기준 통과 신규 {kept}건", flush=True)
     for kw in SEARCH_KEYWORDS:
         url = BASE_URL + "/campaigns/search?query=" + quote(kw)
         page = fetch(session, url, f"지역 검색({kw})")
         if STOP:
             break
         cards = parse_cards(page)
+        if not cards:
+            print(f"지역 검색 {kw} 진단: 페이지 {len(page)}자, "
+                  f"campaign_item {page.count('campaign_item')}개, "
+                  f"상세 링크 {len(re.findall(r'/campaigns/[0-9]+', page))}개 "
+                  "(JS 렌더링/마크업 차이 가능)", flush=True)
         kept = 0
         for c in cards:
             if c["campaignId"] in applied_ids or c["campaignId"] in candidates:
