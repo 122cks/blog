@@ -7,7 +7,10 @@
 parseStatus만 전송하고 중단한다.
 
 - 신청 목록: 메인에서 마이페이지 링크를 발견해 시도하고, 실패하면 후보 경로를 순차 시도한다(로그인 없이 실주소 미확정, 첫 인증 실행에서 확정).
-- 후보 수집: 키워드 검색 /cmp/?stx=검색어 4개(인천·부천·김포·고양; 검색 폼 name=stx 2026-12-20 확인) (검색 최대 4회, 상세 최대 8건, 간격 8초)
+- 후보 수집: 목록 AJAX POST /main/ajax/_ajax.cmpSubList.php
+  (ct1=11 지역 캠페인, channel=blog, stx=인천·부천·김포·고양).
+  /cmp/?stx= 페이지는 카드가 JS로 로드돼 직접 요청 시 0건(2026-12-20 확인).
+  검색 최대 4회, 상세 최대 8건, 간격 8초
 - 후보 기준: 블로그 방문형만(배송·재택·기자단·릴스·클립·인스타·유튜브 제외),
   지역(부천 원미구 제외·인천 연수/송도/강화/미추홀/남동/영종/검단 제외·
   서울 강서/영등포·김포·고양), 경쟁률 5:1 이상 또는 신청 300명 이상.
@@ -40,12 +43,11 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ["/main/mypage.html", "/mypage", "/main/my.html",
-                         "/cmp/my.html", "/my/campaigns"]
-SEARCH_URLS = [("인천", "/cmp/?stx=" + quote("인천")),
-               ("부천", "/cmp/?stx=" + quote("부천")),
-               ("김포", "/cmp/?stx=" + quote("김포")),
-               ("고양", "/cmp/?stx=" + quote("고양"))]
+APPLIED_PATH_CANDIDATES = ["/main/mypage_1.html", "/main/my_campaign.html",
+                         "/main/mypage.html", "/main/campaign.html",
+                         "/main/apply.html", "/main/history.html"]
+SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]
+SEARCH_AJAX_URL = BASE_URL + "/main/ajax/_ajax.cmpSubList.php"
 CARD_LINK_RE = re.compile(r'href="((?:https://[^"/]+)?/cmp/\?id=(\d+)[^"]*)"')
 CARD_CLASS_MARKER = ""
 
@@ -165,7 +167,7 @@ def clean(raw):
     return "\n".join(l for l in lines if l).strip()
 
 
-def fetch(session, url, label, allow_404=False):
+def fetch(session, url, label, allow_404=False, data=None):
     """실패·인증 만료 시 STOP. 타임아웃만 30초 대기 후 1회 재시도."""
     global LAST_REQUEST_AT
     if STOP:
@@ -177,7 +179,16 @@ def fetch(session, url, label, allow_404=False):
     res = None
     for attempt in (1, 2):
         try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            if data is not None:
+                res = session.post(url, data=data, timeout=(15, 90),
+                                   allow_redirects=True,
+                                   headers={"X-Requested-With":
+                                            "XMLHttpRequest",
+                                            "Referer": BASE_URL +
+                                            "/cmp/?ct1=11"})
+            else:
+                res = session.get(url, timeout=(15, 90),
+                                  allow_redirects=True)
             break
         except requests.Timeout as exc:
             if attempt == 1:
@@ -231,9 +242,10 @@ def parse_cards(page):
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         inner = page[m.start():min(end, m.start() + 12000)]
         card = card_dict(urljoin(BASE_URL, m.group(1)), cid, inner)
-        # 같은 캠페인이 캐러셀·목록에 중복되면 신청자수가 있는 쪽을 쓴다.
-        if cid not in by_id or (by_id[cid]["applicants"] is None
-                                and card["applicants"] is not None):
+        # 같은 캠페인이 채널별로 중복되면 신청자수가 큰 쪽을 쓴다.
+        prev = by_id.get(cid)
+        if prev is None or (card["applicants"] or 0) > \
+                (prev["applicants"] or 0):
             by_id[cid] = card
     return list(by_id.values())
 
@@ -339,20 +351,47 @@ def candidate_ok(c, applied_ids, seen_ids):
     return True
 
 
+PUBLIC_MAIN_PATHS = {"/main/login.html", "/main/register.html",
+                     "/main/notification.html", "/main/faq.html",
+                     "/main/question.html", "/main/secret.html",
+                     "/main/sub_1.html"}
+
+
 def discover_applied_path(session, page):
-    """마이페이지/신청 목록 링크를 페이지에서 찾아 후보 앞에 둔다."""
+    """로그인 상태 메인의 링크에서 마이페이지/신청 목록 후보를 찾는다.
+
+    비로그인 메인에는 마이페이지 링크가 없어(2026-12-20 확인) 인증 쿠키로
+    받은 메인에서만 발견된다. 공개 페이지가 아닌 /main/*.html 링크를
+    모두 후보로 보고, my/campaign/apply 계열을 앞에 둔다.
+    """
     found = []
     for href in re.findall(r'href="([^"]+)"', page or ""):
         low = href.lower()
-        if any(k in low for k in ("mypage", "/my/", "/my?", "apply",
-                                  "application", "campaigns")) \
-                and "login" not in low and "logout" not in low \
-                and "sess_destroy" not in low:
-            path = href if href.startswith("/") else "/" + href.split("/", 3)[-1] \
-                if href.startswith("http") else href
+        if any(k in low for k in ("login", "logout", "sess_destroy",
+                                  "register")):
+            continue
+        path = href
+        if path.startswith("http"):
+            path = "/" + path.split("/", 3)[-1] if path.count("/") >= 3 \
+                else "/"
+        path = path.split("#")[0]
+        if not path.startswith("/"):
+            continue
+        if path in PUBLIC_MAIN_PATHS or path.startswith("/cmp/") \
+                or path.startswith("/main/css") \
+                or path.startswith("/main/js") \
+                or path.startswith("/main/notification_view"):
+            continue
+        if any(k in low for k in ("mypage", "/my", "apply", "application",
+                                  "campaign", "history")) \
+                or re.fullmatch(r"/main/[a-z0-9_]+\.html(\?.*)?", path):
             if path not in found:
                 found.append(path)
-    return found[:4]
+    found.sort(key=lambda p: 0 if any(
+        k in p.lower() for k in ("mypage", "my", "apply", "campaign",
+                                 "history")) else 1)
+    print(f"메인에서 발견한 마이페이지 후보 링크: {found[:8]}", flush=True)
+    return found[:6]
 
 
 def main():
@@ -455,12 +494,16 @@ def main():
     # 2단계: 후보 수집 (검색 최대 4회)
     candidates = {}
     search_calls = 0
-    for label, path in SEARCH_URLS:
+    for label in SEARCH_KEYWORDS:
         if STOP or search_calls >= MAX_SEARCH_CALLS:
             break
         search_calls += 1
-        page = fetch(session, urljoin(BASE_URL, path),
-                     f"지역 검색({label})", allow_404=True)
+        page = fetch(session, SEARCH_AJAX_URL,
+                     f"지역 검색({label})", allow_404=True,
+                     data={"ct1": "11", "ct2": "", "channel": "blog",
+                           "sst": "", "stx": label, "page": "0",
+                           "list": "20", "lc": "", "st": "", "sf": "",
+                           "empty": "0"})
         if STOP:
             break
         if not page:
