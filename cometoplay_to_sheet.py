@@ -100,13 +100,19 @@ def fetch(session, url, label, auth_required=False):
     wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
+    started = time.time()
     try:
-        res = session.get(url, timeout=30, allow_redirects=True)
-    except requests.Timeout:
-        stop(f"{label} 요청 타임아웃")
+        # 연결 10초·응답 45초. 타임아웃은 인증 문제가 아니라 서버 응답
+        # 지연으로 구분해 로그에 남긴다(재시도는 하지 않음).
+        res = session.get(url, timeout=(10, 45), allow_redirects=True)
+    except requests.Timeout as exc:
+        stop(f"{label} 요청 타임아웃({type(exc).__name__}, "
+             f"{time.time() - started:.0f}초 경과) -> 인증 문제가 아닌 "
+             "서버 응답 지연으로 구분")
         return ""
     except Exception as exc:
-        stop(f"{label} 요청 실패({type(exc).__name__})")
+        stop(f"{label} 요청 실패({type(exc).__name__}, "
+             f"{time.time() - started:.0f}초 경과)")
         return ""
     LAST_REQUEST_AT = time.time()
     final_path = urlparse(res.url or "").path.lower()
@@ -258,6 +264,14 @@ def main():
     for prefix in ("cookie:", "Cookie:"):
         if cookie.startswith(prefix):
             cookie = cookie[len(prefix):].strip()
+            break
+    if len(cookie) >= 2 and cookie[0] == cookie[-1] and cookie[0] in ("'", '"'):
+        cookie = cookie[1:-1].strip()
+    # 진단: 쿠키 이름만 로그에 남긴다(값은 절대 금지)
+    cookie_names = [p.split("=", 1)[0].strip() for p in cookie.split(";")
+                    if "=" in p]
+    print(f"COMETOPLAY_AUTH 쿠키 이름 {len(cookie_names)}개: "
+          f"{', '.join(cookie_names[:12])}", flush=True)
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -389,6 +403,7 @@ def main():
     if STOP and not applied_items:
         print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
         return
+    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
     hook = session.post(WEBHOOK_URL, json={
         "items": [],
         "appliedItems": applied_items,
