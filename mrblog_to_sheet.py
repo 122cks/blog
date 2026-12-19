@@ -90,10 +90,14 @@ def fetch(session, url, label):
         STOP = True
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
-    if "/login" in final or "네이버 로그인" in res.text[:5000] and "마이페이지" not in res.text:
+    if "/login" in final or ("네이버 로그인" in res.text[:5000]
+                              and "마이페이지" not in res.text):
         STOP = True
-        print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
-              "MRBLOG_AUTH 값을 갱신해 주세요.", flush=True)
+        from urllib.parse import urlparse as _up
+        print(f"{label} 로그인 페이지로 이동(최종 경로 {_up(final).path}) "
+              "-> 인증 실패. 위 쿠키 이름 목록에 세션 쿠키가 없으면 "
+              "일부 복사, 있으면 만료 추정입니다. MRBLOG_AUTH 값을 "
+              "갱신해 주세요. 중단, 재시도 없음", flush=True)
         return ""
     for phrase in RESTRICTION_PHRASES:
         if phrase.lower() in res.text.lower():
@@ -191,6 +195,21 @@ def main():
     for prefix in ("cookie:", "Cookie:"):
         if cookie.startswith(prefix):
             cookie = cookie[len(prefix):].strip()
+            break
+    if len(cookie) >= 2 and cookie[0] == cookie[-1] and cookie[0] in ("'", '"'):
+        cookie = cookie[1:-1].strip()
+    # 진단: 쿠키 이름만 로그에 남긴다(값은 절대 금지).
+    # _ga 등 애널리틱스 쿠키만 있으면 Cookie 줄 일부만 복사한 것이다.
+    cookie_names = [p.split("=", 1)[0].strip() for p in cookie.split(";")
+                    if "=" in p]
+    analytics_only = bool(cookie_names) and all(
+        n.startswith(("_ga", "_gid", "_gat", "_gcl")) for n in cookie_names)
+    print(f"MRBLOG_AUTH 쿠키 이름 {len(cookie_names)}개: "
+          f"{', '.join(cookie_names[:12])}", flush=True)
+    if analytics_only:
+        print("경고: 애널리틱스 쿠키만 있어 로그인 세션 쿠키가 빠진 "
+              "일부 복사로 보입니다. Cookie 줄 전체를 다시 복사해 "
+              "MRBLOG_AUTH를 갱신해 주세요.", flush=True)
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -294,6 +313,7 @@ def main():
     if STOP and not applied_items:
         print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
         return
+    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
     hook = session.post(WEBHOOK_URL, json={
         "items": [],
         "appliedItems": applied_items,
