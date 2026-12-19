@@ -1,0 +1,28 @@
+name: Sync Bqueens Metric to Sheet
+
+on:
+  schedule:
+    - cron: "55 21 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_bqueens:
+        description: '비퀸즈 지표 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Bqueens Metric
+        env:
+          BQUEENS_FORCE_RUN: ${{ inputs.force_bqueens && '1' || '0' }}
+          BQUEENS_AUTH: ${{ secrets.BQUEENS_AUTH }}
+          BQUEENS_METRIC_URL: ${{ vars.BQUEENS_METRIC_URL }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python bqueens_metric_to_sheet.py
