@@ -2,7 +2,10 @@ name: Sync Cometoplay to Sheet
 
 on:
   schedule:
-    - cron: "15 2,11 * * *"
+    - cron: "15 22 * * 0-4"
+    - cron: "15 7 * * 1-5"
+    - cron: "15 1 * * 6,0"
+    - cron: "15 8 * * 6,0"
   workflow_dispatch:
     inputs:
       force_cometoplay:
