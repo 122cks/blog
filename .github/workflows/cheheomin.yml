@@ -2,7 +2,10 @@ name: Sync Cheheomin to Sheet
 
 on:
   schedule:
-    - cron: "0 2,11 * * *"
+    - cron: "0 22 * * 0-4"
+    - cron: "0 7 * * 1-5"
+    - cron: "0 1 * * 6,0"
+    - cron: "0 8 * * 6,0"
   workflow_dispatch:
     inputs:
       force_cheheomin:
