@@ -5,10 +5,11 @@
 Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
 
 동작:
-- 내 신청 목록(마이페이지 > 내 캠페인)을 가져와 신청내역 시트에 반영한다
-  (payload appliedItems, 기존 파서들과 동일). 정확한 경로는 후보를 순서대로
-  확인하되, 로그인 페이지로 이동하면 인증 만료로 보고 즉시 중단한다.
-  404인 후보만 다음 후보로 넘어간다(후보당 1회, 재시도 없음).
+- 내 신청 목록(https://4blog.net/user/campaigns/req/, 2026-12-19 PC 크롬
+  확인: 신청캠페인 51건·진행중 1건)을 가져와 신청내역 시트에 반영한다
+  (payload appliedItems, 기존 파서들과 동일). 마이페이지
+  https://4blog.net/user/campaigns/, 키워드 검색 https://4blog.net/?search=검색어.
+  로그인 페이지로 이동하면 인증 만료로 보고 즉시 중단한다.
 - 지역 목록 최대 4회(인천/부천·강서/목동/양천·구로/영등포·경기북부),
   상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
   목록 카드에는 신청자수가 없어 상세에서 신청/모집 인원을 확인한 뒤
@@ -38,12 +39,11 @@ REQUEST_DELAY = 5.0
 
 # 내 신청 목록 경로 후보 (마이페이지 > 내 캠페인 > 참여중 캠페인)
 APPLIED_PATH_CANDIDATES = [
-    "/mypage/campaigns",
-    "/mypage/myCampaigns",
-    "/my/campaigns",
-    "/mypage/campaign",
+    "/user/campaigns/req/",   # 신청캠페인 (실주소 확인)
+    "/user/campaigns/",       # 마이페이지 (폴백)
 ]
-APPLIED_PAGE_MARKERS = ["내 캠페인", "참여중", "신청한 캠페인", "신청 내역", "마이페이지"]
+APPLIED_PAGE_MARKERS = ["신청캠페인", "진행중", "내 캠페인", "참여중",
+                        "신청한 캠페인", "신청 내역", "마이페이지"]
 
 # 지역 목록 최대 4회: 블로그 채널만
 REGION_LISTS = [
@@ -192,9 +192,9 @@ def type_ok(text):
 
 
 def status_of(text):
-    for label in ["선정", "참여중", "신청중", "미선정", "종료", "완료"]:
+    for label in ["미선정", "선정", "참여중", "진행중", "신청중", "종료", "완료"]:
         if label in text:
-            return "선정(체험중)" if label in ("선정", "참여중") else label
+            return "선정(체험중)" if label in ("선정", "참여중", "진행중") else label
     return "신청중"
 
 
@@ -275,8 +275,14 @@ def main():
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
 
     applied_items = []
+    skipped_history = 0
     for c in applied_cards:
         if not c["name"]:
+            continue
+        # 신청캠페인 목록에는 과거 이력(수십 건)이 섞여 있어 종료·완료·미선정은
+        # 신청내역에 다시 넣지 않는다(후보 제외용 applied_ids에는 전부 포함).
+        if status_of(c["text"]) in ("종료", "완료", "미선정"):
+            skipped_history += 1
             continue
         a, r = c["applicants"], c["recruit"]
         applied_items.append({
@@ -299,7 +305,8 @@ def main():
             "recruit": r,
             "competitionRatio": round(a / r, 1) if a and r else "",
         })
-    print(f"신청내역 반영 대상 {len(applied_items)}건", flush=True)
+    print(f"신청내역 반영 대상 {len(applied_items)}건 "
+          f"(과거 이력 종료·완료·미선정 {skipped_history}건 제외)", flush=True)
 
     # 2단계: 지역 목록 최대 4회, 후보 수집 (신청자수는 상세에서 확인)
     pool = {}
@@ -362,6 +369,7 @@ def main():
     if STOP and not applied_items:
         print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
         return
+    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
     hook = session.post(WEBHOOK_URL, json={
         "items": [],
         "appliedItems": applied_items,
