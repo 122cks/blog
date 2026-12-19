@@ -15,7 +15,7 @@
   체계를 추출해 포함 지역 코드로 한 번에 조회하고, 코드 추출에 실패하면
   키워드 검색 https://cheheomin.com/search?q=검색어 로 대체한다
   (코드 확인 요청도 검색 횟수 상한에 포함).
-  상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
+  상세는 신규 후보만 최대 8건, 요청 간격 최소 8초.
   이미 신청한 캠페인은 후보에서 제외한다.
 - 후보 기준: 방문형만(배송형·재택·기자단 제외), 지역(서울 강서·영등포,
   부천 원미구 제외, 인천 연수·송도·강화·미추홀·남동·영종·검단 제외,
@@ -41,7 +41,7 @@ SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
-REQUEST_DELAY = 5.0
+REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게
 
 # 신청 목록 실주소 (2026-12-19 PC 크롬 확인)
 APPLIED_PATH_CANDIDATES = [
@@ -90,6 +90,19 @@ def clean(raw):
     return "\n".join(l for l in lines if l).strip()
 
 
+def stop_timeout(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
+          "-> 서버 지연으로 이번 회차 중단", flush=True)
+
+
+def stop_fail(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+
+
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음.
     allow_404면 404에서 STOP 없이 None을 반환해 다음 후보를 시도하게 한다."""
@@ -100,12 +113,25 @@ def fetch(session, url, label, allow_404=False):
     wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
-    try:
-        res = session.get(url, timeout=30, allow_redirects=True)
-    except Exception as exc:
-        STOP = True
-        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단, 재시도 없음", flush=True)
-        return ""
+    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃이면 충분히
+    # 쉰 뒤 같은 회차에서 1회만 다시 시도하고, 그래도 안 되면 중단.
+    # 429·제한·캡차는 아래 상태/문구 검사에서 즉시 중단(재시도 없음).
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> "
+                      "서버 지연으로 보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            stop_timeout(label, exc)
+            return ""
+        except Exception as exc:
+            stop_fail(label, exc)
+            return ""
     LAST_REQUEST_AT = time.time()
     final = res.url or ""
     if res.status_code == 404 and allow_404:
