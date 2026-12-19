@@ -16,8 +16,11 @@
 - GANGNAM_AUTH가 없으면 기존처럼 목록만 파싱하고 신청목록 확인불가로 표시한다.
 
 접속 제한 예방(리뷰노트 방식):
-- 하루 2번, 10:30/19:30 KST 실행만 허용(25분 창, GitHub 지연 흡수).
-  리뷰노트(10:00/19:00)와 겹치지 않는다. 수동 검증은 GANGNAM_FORCE_RUN=1.
+- 하루 2번, 평일 06:30/15:30·주말 09:30/16:30 KST 실행만 허용(10분 창).
+  수동 검증은 GANGNAM_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
+  parseStatus로 웹훅에 실어 보낸다(중단 회차 포함). 신청 목록은
+  신청중 탭만이 아니라 선정/체험중 탭 링크까지 같은 요청 상한 안에서
+  대조한다.
 - 목록 페이지 최대 3회, 신청 목록 최대 6회(404 후보 탐색 포함),
   상세 조회 최대 5회, 간격 10초.
 - 목록은 /cp/ 1회 + 지역 키워드 검색(/cp/?stx=인천, /cp/?stx=부천)
@@ -48,12 +51,12 @@ APPLIED_URL_OVERRIDE = os.environ.get("GANGNAM_APPLIED_URL", "").strip()
 # 그누보드 계열 패턴(/bbs/...)과 캠페인 모듈 패턴(/cp/...)을 넓혀 확인하되
 # 신청 목록 요청은 최대 6회, 간격 10초를 지킨다(404만 다음 후보).
 APPLIED_CANDIDATE_PATHS = [
+    "/mypage/index.php",  # 2026-12-20 인증 통과·신청 목록 대조 확인된 실주소
     "/bbs/mypage.php",
     "/cp/mypage.php",
     "/cp/my.php",
     "/mypage/campaigns",
     "/mypage/",
-    "/my/",
 ]
 MAX_APPLIED_CALLS = 6
 OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
@@ -67,13 +70,95 @@ DEFAULT_LIST_URLS = [
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 
-SCHEDULE_TIMES_KST = {(10, 30), (19, 30)}
-SCHEDULE_WINDOW_MINUTES = 25  # GitHub 스케줄 지연(최대 20분 관측) 흡수
+# 실행 창(2026-12-20 재설계): 평일 06:30, 15:30 / 주말 09:30, 16:30 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 30), (15, 30))
+SCHEDULE_WEEKEND_KST = ((9, 30), (16, 30))
+SCHEDULE_WINDOW_MINUTES = 10
 MAX_DETAIL_CALLS = min(int(os.environ.get("GANGNAM_DETAIL_LIMIT", "5").strip() or "5"), 5)
 DETAIL_REQUEST_DELAY = 10.0
 LIST_PAGE_DELAY = 10.0
 
 STOP_REQUESTS = False
+
+PLATFORM_NAME = "강남맛집"
+PARSE_STARTED_AT = ""
+STOP_KIND = ""
+STOP_REASON = ""
+
+
+def mark_stop(kind, reason):
+    """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
+    global STOP_REQUESTS, STOP_KIND, STOP_REASON
+    STOP_REQUESTS = True
+    if not STOP_KIND:
+        STOP_KIND, STOP_REASON = kind, reason
+
+
+def parse_status_payload(status=None, reason="", counts=None):
+    if status is None:
+        status = STOP_KIND or ("stopped" if STOP_REQUESTS else "ok")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "reason": (reason or STOP_REASON)[:300],
+        "startedAt": PARSE_STARTED_AT,
+        "finishedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "forced": os.environ.get("GANGNAM_FORCE_RUN", "").strip() == "1",
+        "counts": counts or {},
+    }
+
+
+def send_webhook(session, applied_items, candidate_items, status=None,
+                 reason="", counts=None, items=None, removed_applied_ids=None):
+    """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
+
+    중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
+    남긴다. 인증 헤더는 웹훅으로 보내지 않는다.
+    """
+    merged_counts = {"applied": len(applied_items),
+                      "candidates": len(candidate_items)}
+    merged_counts.update(counts or {})
+    session.headers.pop("Cookie", None)
+    session.headers.pop("Authorization", None)
+    hook = session.post(WEBHOOK_URL, json={
+        "items": items or [],
+        "appliedItems": applied_items,
+        "candidateItems": candidate_items,
+        "removedAppliedIds": removed_applied_ids or [],
+        "parseStatus": parse_status_payload(status, reason, merged_counts),
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+def candidate_item(c, status="후보", possible_time="", apply_end="",
+                   review_end="", impossible_days="", applied_checked=True):
+    a, r = c.get("applicants"), c.get("recruit")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": c.get("region", ""),
+        "storeName": c.get("name") or c.get("storeName", ""),
+        "benefit": c.get("offer") or c.get("benefit", ""),
+        "possibleDays": c.get("possibleDays", ""),
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": apply_end,
+        "reviewEndAt": review_end,
+        "contact": c.get("contact", ""),
+        "link": c.get("link", ""),
+        "campaignId": str(c.get("campaignId", "")),
+        "businessGuide": c.get("businessGuide", ""),
+        "keywords": c.get("keywords", ""),
+        "applicants": a,
+        "recruit": r,
+        "competitionRatio": round(a / r, 1) if a and r else "",
+        "timeConfirmed": bool(possible_time),
+        "appliedChecked": applied_checked,
+        "source": "parser",
+        "checkedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+    }
+
 
 INCLUDE_REGIONS = ["부천", "인천", "강서", "영등포", "김포", "고양"]
 EXCLUDE_REGIONS = [
@@ -92,12 +177,17 @@ def get_kst_now():
 def is_schedule_allowed(kst_now):
     if os.environ.get("GANGNAM_FORCE_RUN", "").strip() == "1":
         return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 사용자 강제 실행"
-    for hour, minute in SCHEDULE_TIMES_KST:
+    weekend = kst_now.weekday() >= 5
+    times = SCHEDULE_WEEKEND_KST if weekend else SCHEDULE_WEEKDAY_KST
+    label = "주말" if weekend else "평일"
+    for hour, minute in times:
         start = hour * 60 + minute
         now_minutes = kst_now.hour * 60 + kst_now.minute
         if start <= now_minutes < start + SCHEDULE_WINDOW_MINUTES:
-            return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 허용 ({hour:02d}:{minute:02d} 실행)"
-    return False, f"KST {kst_now.strftime('%H:%M')} (허용 시각: 10:30, 19:30 정각 실행만)"
+            return True, (f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 허용 "
+                          f"({label} {hour:02d}:{minute:02d} 실행)")
+    allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+    return False, f"KST {kst_now.strftime('%H:%M')} ({label} 허용: {allowed} 창)"
 
 
 def clean_text(raw):
@@ -126,19 +216,20 @@ def fetch_html(session, url, label):
                       "보고 30초 기다린 뒤 1회만 재시도", flush=True)
                 time.sleep(30)
                 continue
-            STOP_REQUESTS = True
+            mark_stop("timeout", f"{label} 요청 타임아웃 재시도 후에도 실패")
             print(f"{label} 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단", flush=True)
             return ""
         except Exception as exc:
-            STOP_REQUESTS = True
+            mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
             print(f"{label} 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
             return ""
     if res.status_code != 200:
-        STOP_REQUESTS = True
+        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+                  f"{label} HTTP {res.status_code}")
         print(f"{label} HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return ""
     if "비정상적인 접근" in res.text:
-        STOP_REQUESTS = True
+        mark_stop("restricted", f"{label} 제한 문구 감지")
         print(f"{label} 제한 문구 감지 -> 이번 회차 추가 요청 중단", flush=True)
         return ""
     res.encoding = res.apparent_encoding or "utf-8"
@@ -403,6 +494,19 @@ def parse_applied_items(page_html, page_url):
     return items
 
 
+def extract_possible_time(detail_text):
+    """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열)."""
+    for line in (detail_text or "").splitlines():
+        if any(t in line for t in ("체험 가능", "방문 가능", "이용 시간",
+                                   "체험 시간", "예약 가능")) and \
+                re.search(r"\d{1,2}:\d{2}|평일|주말|매일", line):
+            return line.strip()[:80]
+    m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?"
+                  r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})",
+                  detail_text or "")
+    return m.group(1).strip() if m else ""
+
+
 def build_shortlist(candidates, applied_ids):
     """경쟁률 5대1 이상 또는 신청 300명 이상, 배송형·재택·기자단 제외.
 
@@ -428,6 +532,56 @@ def build_shortlist(candidates, applied_ids):
     return shortlist, excluded_applied
 
 
+
+# 신청 목록 탭: 기본 탭(신청중)만 보면 선정 건(예: 바다애참치)이 빠진다.
+# 페이지 안 실제 탭 링크(선정/체험중/진행중 우선)만 같은 요청 상한
+# (MAX_APPLIED_CALLS) 안에서 추가로 확인한다. 주소 추측은 하지 않는다.
+APPLIED_TAB_KEYWORDS = [
+    ("선정", "선정(체험중)"),
+    ("체험중", "선정(체험중)"),
+    ("진행중", "선정(체험중)"),
+    ("진행 중", "선정(체험중)"),
+    ("리뷰등록", "선정(체험중)"),
+    ("신청중", "신청중"),
+    ("신청한 캠페인", "신청중"),
+    ("나의 캠페인", ""),
+]
+
+
+def applied_tab_links(page_html, page_url, seen_urls):
+    """신청 목록 페이지의 탭 링크를 (우선순위, 상태라벨, URL)로 반환."""
+    anchors = re.findall(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        page_html or "", re.I | re.S)
+    found = []
+    for href, inner in anchors:
+        label = clean_text(inner)
+        if not label or len(label) > 30:
+            continue
+        for prio, (keyword, status) in enumerate(APPLIED_TAB_KEYWORDS):
+            if keyword not in label:
+                continue
+            target = urljoin(page_url, html.unescape(href))
+            if is_login_target(target) or "logout" in target.lower():
+                break
+            if not target.startswith(BASE_URL):
+                break
+            if target.rstrip("/") == page_url.rstrip("/"):
+                break
+            if target in seen_urls:
+                break
+            found.append((prio, status, target, label))
+            break
+    found.sort(key=lambda x: x[0])
+    out, used = [], set()
+    for prio, status, target, label in found:
+        if target in used:
+            continue
+        used.add(target)
+        out.append((status, target, label))
+    return out
+
+
 def fetch_applied(session, urls):
     """신청 목록 페이지를 최대 MAX_APPLIED_CALLS회까지 시도한다.
 
@@ -435,12 +589,19 @@ def fetch_applied(session, urls):
     "not_found"(경로 후보 전부 404·홈 이동) / "stopped"(제한 징조로 중단).
     로그인·옛 주소 이동은 따라가지 않는다. 404만 다음 후보로 넘어가고,
     타임아웃·429·403·제한 문구는 STOP_REQUESTS를 세워 그 회차를 멈춘다.
+    인증이 통한 페이지에서는 선정/체험중 탭 링크를 같은 상한 안에서
+    추가로 확인해 신청중 탭에 없는 선정 건까지 합친다.
     """
-    global STOP_REQUESTS
     calls = 0
-    queue = list(urls)
+    queue = [(url, "") for url in urls]  # (URL, 탭 상태 라벨)
+    seen_urls = set()
+    collected = {}
+    auth_ok = False
     while queue and calls < MAX_APPLIED_CALLS:
-        url = queue.pop(0)
+        url, tab_status = queue.pop(0)
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
         if calls:
             time.sleep(LIST_PAGE_DELAY)
         calls += 1
@@ -455,15 +616,15 @@ def fetch_applied(session, urls):
                           "보고 30초 기다린 뒤 1회만 재시도", flush=True)
                     time.sleep(30)
                     continue
-                STOP_REQUESTS = True
+                mark_stop("timeout", "신청 목록 요청 타임아웃 재시도 후에도 실패")
                 print("신청 목록 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단",
                       flush=True)
-                return "stopped", []
+                return ("stopped", list(collected.values()))
             except Exception as exc:
-                STOP_REQUESTS = True
+                mark_stop("error", f"신청 목록 요청 실패({type(exc).__name__})")
                 print(f"신청 목록 요청 실패({type(exc).__name__}) -> 이번 회차 중단",
                       flush=True)
-                return "stopped", []
+                return ("stopped", list(collected.values()))
         location = res.headers.get("Location", "")
         if res.status_code in (301, 302, 303, 307, 308):
             target = urljoin(url, location) if location else ""
@@ -473,9 +634,12 @@ def fetch_applied(session, urls):
                 print("신청 목록이 로그인/옛 주소로 이동 -> 인증 실패로 보고 "
                       "따라가지 않습니다. GANGNAM_AUTH 갱신이 필요할 수 있습니다.",
                       flush=True)
-                return "auth_failed", []
+                return ("auth_failed", list(collected.values())) if not auth_ok \
+                    else ("ok", list(collected.values()))
             if target and target != url:
-                queue.insert(0, target)
+                queue.insert(0, (target, tab_status))
+                continue
+            if auth_ok:
                 continue
             return "not_found", []
         if res.status_code == 404:
@@ -483,33 +647,54 @@ def fetch_applied(session, urls):
                   flush=True)
             continue
         if res.status_code != 200:
-            STOP_REQUESTS = True
+            mark_stop("restricted" if res.status_code in (403, 429) else "error",
+                      f"신청 목록 HTTP {res.status_code}")
             print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
                   "-> 이번 회차 중단, 재시도 없음", flush=True)
-            return "stopped", []
+            return "stopped", list(collected.values())
         res.encoding = res.apparent_encoding or "utf-8"
         page = res.text
         if "비정상적인 접근" in page:
-            STOP_REQUESTS = True
+            mark_stop("restricted", "신청 목록 제한 문구 감지")
             print("신청 목록 제한 문구 감지 -> 이번 회차 중단, 재시도 없음",
                   flush=True)
-            return "stopped", []
+            return "stopped", list(collected.values())
         if is_login_page(page):
             print(f"신청 목록 시도 {calls}: {url} -> 로그인 폼 표시, 인증 실패. "
                   "GANGNAM_AUTH 갱신이 필요할 수 있습니다.", flush=True)
-            return "auth_failed", []
+            return ("auth_failed", list(collected.values())) if not auth_ok \
+                else ("ok", list(collected.values()))
         items = parse_applied_items(page, url)
-        if items or has_applied_mark(page):
+        if items or has_applied_mark(page) or auth_ok:
+            auth_ok = True
+            for item in items:
+                # 선정/체험중 탭에서 온 건은 카드 표기가 약해도 선정으로 본다.
+                if tab_status and item["status"] in ("신청중", "진행중"):
+                    item["status"] = tab_status
+                prev = collected.get(item["campaignId"])
+                if prev is None or item["status"] == "선정(체험중)":
+                    collected[item["campaignId"]] = item
             print(f"신청 목록 시도 {calls}: {url} -> 인증 통과, "
-                  f"신청 캠페인 {len(items)}건 추출", flush=True)
-            return "ok", items
+                  f"이 페이지 캠페인 {len(items)}건, 누적 {len(collected)}건"
+                  f"{' (탭: ' + tab_status + ')' if tab_status else ''}",
+                  flush=True)
+            # 선정/체험중 탭 링크를 상한 안에서 추가로 확인한다.
+            for status, target, label in applied_tab_links(page, url, seen_urls):
+                if target not in [u for u, _ in queue]:
+                    queue.append((target, status))
+                    print(f"신청 목록 탭 링크 발견: '{label}' -> {target} "
+                          "(상한 안에서 확인)", flush=True)
+            continue
         print(f"신청 목록 시도 {calls}: {url} -> HTTP 200이나 나의 캠페인 표시·"
               "캠페인 카드 없음, 다음 후보 확인", flush=True)
-    return "not_found", []
-
+    if auth_ok:
+        return "ok", list(collected.values())
+    return "not_found", list(collected.values())
 
 def main():
+    global PARSE_STARTED_AT
     kst_now = get_kst_now()
+    PARSE_STARTED_AT = kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = is_schedule_allowed(kst_now)
     if not allowed:
         print(f"강남맛집 스케줄 실행 건너뜀 ({reason})", flush=True)
@@ -580,6 +765,9 @@ def main():
         elif auth_state == "auth_failed":
             print("인증 실패: 목록 파싱은 유지하고 후보를 신청목록 확인불가로 "
                   "표시합니다.", flush=True)
+        elif auth_state == "stopped":
+            print("신청 목록 확인 중 중단 신호: 목록 파싱은 유지하고 후보를 "
+                  "신청목록 확인불가로 표시합니다.", flush=True)
         elif auth_state == "not_found":
             print("신청 목록 경로를 찾지 못함: 목록 파싱은 유지하고 후보를 "
                   "신청목록 확인불가로 표시합니다. 실제 나의 캠페인 주소를 "
@@ -639,7 +827,7 @@ def main():
             "storeName": title_of(text),
             "benefit": "",
             "possibleDays": "",
-            "possibleTime": "",
+            "possibleTime": extract_possible_time(detail_text),
             "impossibleDays": "",
             "applyEndAt": extract_deadline(full_text, ["신청 마감", "모집 마감", "마감"]),
             "reviewEndAt": extract_deadline(full_text, ["리뷰 마감", "후기 마감"]),
@@ -653,37 +841,24 @@ def main():
             "competitionRatio": ratio,
         })
 
-    # 신청 목록(실제 신청 건)과 후보를 합쳐 appliedItems로 보낸다.
-    # 같은 캠페인이 양쪽에 있으면 실제 신청 건의 상태를 우선한다.
-    merged = {}
-    for item in items:
-        merged[item["campaignId"]] = item
-    for item in applied_items:
-        merged[item["campaignId"]] = item
-    send_items = list(merged.values())
-
-    if STOP_REQUESTS and not send_items:
-        print("요청 실패로 이번 회차 강남맛집 파싱을 중단합니다. 재시도하지 않습니다.", flush=True)
-        return
-    if not send_items:
-        print("강남맛집 조건 맞는 캠페인 없음", flush=True)
-        return
-
-    print(f"강남맛집 전송 {len(send_items)}건 (신청 {len(applied_items)}건·"
-          f"후보 {len(items)}건, 상세조회 {detail_calls}회, "
-          f"인증 상태={auth_state}). 시트 웹훅 전송 중...", flush=True)
-    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
-    hook_res = session.post(
-        WEBHOOK_URL,
-        json={
-            "items": [],
-            "appliedItems": send_items,  # 신청내역 upsert 키(리뷰노트와 동일)
-            "removedAppliedIds": [],
-        },
-        timeout=30,
-    )
-    hook_res.raise_for_status()
-    print("시트 반영 결과:", hook_res.text, flush=True)
+    # 후보는 appliedItems(신청내역)에 섞지 않고 candidateItems로 분리한다.
+    candidate_items = [
+        candidate_item(
+            {"campaignId": it["campaignId"], "link": it["link"],
+             "region": it["region"], "name": it["storeName"],
+             "offer": it["benefit"], "applicants": it["applicants"],
+             "recruit": it["recruit"]},
+            status=it["status"], possible_time=it["possibleTime"],
+            apply_end=it["applyEndAt"], review_end=it["reviewEndAt"],
+            applied_checked=(auth_state == "ok"))
+        for it in items]
+    print(f"강남맛집 전송 신청 {len(applied_items)}건·후보 {len(candidate_items)}건 "
+          f"(상세조회 {detail_calls}회, 인증 상태={auth_state}). "
+          "시트 웹훅 전송 중...", flush=True)
+    # 후보 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
+    send_webhook(session, applied_items, candidate_items,
+                 counts={"detailCalls": detail_calls,
+                         "authState": auth_state})
 
 
 if __name__ == "__main__":

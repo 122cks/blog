@@ -23,10 +23,12 @@ TARGET_COUNT = 50
 MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만 (429 방지)
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
-# 429 방지: 하루 2번, 10:00과 19:00 정각 실행만 허용한다.
-# GitHub Actions 시작 지연을 감안해 정각부터 10분 이내 시작분만 허용하고,
-# 10:30/19:30 실행은 차단한다.
-REVIEWNOTE_SCHEDULE_TIMES_KST = {(10, 0), (19, 0)}
+# 429 방지: 하루 2번만 허용한다(2026-12-20 재설계).
+# 평일 06:00/15:00, 주말 09:00/16:00 KST부터 10분 창만 허용한다.
+# 후보 수집은 이 파서 범위 밖(선정/신청내역 동기화 전용)이라
+# candidateItems는 빈 목록으로 보내고, 실행 상태는 parseStatus로 남긴다.
+REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((6, 0), (15, 0))
+REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((9, 0), (16, 0))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
 # 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
 DEFAULT_MAX_DETAIL_CALLS = min(
@@ -35,6 +37,86 @@ DEFAULT_MAX_DETAIL_CALLS = min(
 DETAIL_REQUEST_DELAY = 10.0
 # 실패하면 그 회차의 리뷰노트 요청을 전부 멈춘다. 실패한 요청을 반복하지 않는다.
 STOP_REQUESTS = False
+
+PLATFORM_NAME = "리뷰노트"
+PARSE_STARTED_AT = ""
+STOP_KIND = ""
+STOP_REASON = ""
+
+
+def mark_stop(kind, reason):
+    """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
+    global STOP_REQUESTS, STOP_KIND, STOP_REASON
+    STOP_REQUESTS = True
+    if not STOP_KIND:
+        STOP_KIND, STOP_REASON = kind, reason
+
+
+def parse_status_payload(status=None, reason="", counts=None):
+    if status is None:
+        status = STOP_KIND or ("stopped" if STOP_REQUESTS else "ok")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "reason": (reason or STOP_REASON)[:300],
+        "startedAt": PARSE_STARTED_AT,
+        "finishedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "forced": os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1",
+        "counts": counts or {},
+    }
+
+
+def send_webhook(session, applied_items, candidate_items, status=None,
+                 reason="", counts=None, items=None, removed_applied_ids=None):
+    """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
+
+    중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
+    남긴다. 인증 헤더는 웹훅으로 보내지 않는다.
+    """
+    merged_counts = {"applied": len(applied_items),
+                      "candidates": len(candidate_items)}
+    merged_counts.update(counts or {})
+    session.headers.pop("Cookie", None)
+    session.headers.pop("Authorization", None)
+    hook = session.post(WEBHOOK_URL, json={
+        "items": items or [],
+        "appliedItems": applied_items,
+        "candidateItems": candidate_items,
+        "removedAppliedIds": removed_applied_ids or [],
+        "parseStatus": parse_status_payload(status, reason, merged_counts),
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+def candidate_item(c, status="후보", possible_time="", apply_end="",
+                   review_end="", impossible_days="", applied_checked=True):
+    a, r = c.get("applicants"), c.get("recruit")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": c.get("region", ""),
+        "storeName": c.get("name") or c.get("storeName", ""),
+        "benefit": c.get("offer") or c.get("benefit", ""),
+        "possibleDays": c.get("possibleDays", ""),
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": apply_end,
+        "reviewEndAt": review_end,
+        "contact": c.get("contact", ""),
+        "link": c.get("link", ""),
+        "campaignId": str(c.get("campaignId", "")),
+        "businessGuide": c.get("businessGuide", ""),
+        "keywords": c.get("keywords", ""),
+        "applicants": a,
+        "recruit": r,
+        "competitionRatio": round(a / r, 1) if a and r else "",
+        "timeConfirmed": bool(possible_time),
+        "appliedChecked": applied_checked,
+        "source": "parser",
+        "checkedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+    }
+
 LIST_PAGE_DELAY = 2.0
 
 TIME_FIELD_KEYS = [
@@ -104,17 +186,22 @@ def is_reviewnote_schedule_allowed(kst_now):
     if os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1":
         return True, f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 사용자 강제 실행"
     # 그 외 수동 실행(workflow_dispatch) 포함 모든 실행에 시간 검사를 적용한다.
-    for hour, minute in REVIEWNOTE_SCHEDULE_TIMES_KST:
+    weekend = kst_now.weekday() >= 5
+    times = (REVIEWNOTE_SCHEDULE_WEEKEND_KST if weekend
+             else REVIEWNOTE_SCHEDULE_WEEKDAY_KST)
+    label = "주말" if weekend else "평일"
+    for hour, minute in times:
         start = hour * 60 + minute
         now_minutes = kst_now.hour * 60 + kst_now.minute
         if start <= now_minutes < start + REVIEWNOTE_SCHEDULE_WINDOW_MINUTES:
             return True, (
                 f"KST {kst_now.strftime('%Y-%m-%d %H:%M')} 허용 "
-                f"({hour:02d}:{minute:02d} 실행)"
+                f"({label} {hour:02d}:{minute:02d} 실행)"
             )
+    allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
     return False, (
         f"KST {kst_now.strftime('%H:%M')}"
-        "(허용 시각: 10:00, 19:00 정각 실행만)"
+        f"({label} 허용: {allowed} 창)"
     )
 
 
@@ -195,59 +282,81 @@ def normalize_campaign_record(raw):
 
 
 def fetch_json(session, url):
-    global STOP_REQUESTS
     if STOP_REQUESTS:
         print("이전 요청 실패로 이번 회차 리뷰노트 요청을 중단합니다.", flush=True)
         return {}
-    try:
-        res = session.get(url, timeout=15)
-    except Exception as exc:
-        STOP_REQUESTS = True
-        print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
-        return {}
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90))
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"목록 API 요청 타임아웃({type(exc).__name__}) -> "
+                      "30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            mark_stop("timeout", f"목록 API 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
+            print("목록 API 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단", flush=True)
+            return {}
+        except Exception as exc:
+            mark_stop("error", f"목록 API 요청 실패({type(exc).__name__})")
+            print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+            return {}
     if res.status_code in (401, 403):
-        raise RuntimeError(
-            f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code}): REVIEWNOTE_AUTH 값을 갱신해 주세요."
-        )
+        mark_stop("auth_expired",
+                  f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code})")
+        print(f"목록 API 인증 오류 HTTP {res.status_code} -> 이번 회차 중단. "
+              "REVIEWNOTE_AUTH 값을 갱신해 주세요.", flush=True)
+        return {}
     if res.status_code == 429:
-        STOP_REQUESTS = True
-        print(f"목록 API 429 제한 감지({url}) -> 이번 회차 추가 요청 중단", flush=True)
+        mark_stop("restricted", "목록 API 429 제한 감지")
+        print("목록 API 429 제한 감지 -> 이번 회차 추가 요청 중단", flush=True)
         return {}
     if res.status_code != 200:
-        STOP_REQUESTS = True
+        mark_stop("error", f"목록 API HTTP {res.status_code}")
         print(f"목록 API HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return {}
-    res.raise_for_status()
     try:
         return res.json()
     except Exception:
-        preview = res.text[:200].replace("\n", " ")
-        raise RuntimeError(
-            f"JSON 응답이 아닙니다 (HTTP {res.status_code}, Content-Type: {res.headers.get('Content-Type')}). "
-            f"응답 미리보기: {preview!r}"
-        )
-
+        mark_stop("error", f"JSON 응답이 아닙니다 (HTTP {res.status_code})")
+        print(f"JSON 응답이 아닙니다 (HTTP {res.status_code}, "
+              f"Content-Type: {res.headers.get('Content-Type')}) -> 중단",
+              flush=True)
+        return {}
 
 def fetch_profile_active_ids(session, profile_url):
-    global STOP_REQUESTS
     if not profile_url or STOP_REQUESTS:
         return set()
     time.sleep(0.8)
-    try:
-        res = session.get(profile_url, timeout=15)
-        if res.status_code != 200:
-            STOP_REQUESTS = True
-            print(f"프로필 조회 HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(profile_url, timeout=(15, 90))
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"프로필 조회 타임아웃({type(exc).__name__}) -> "
+                      "30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            mark_stop("timeout", f"프로필 조회 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
+            print("프로필 조회 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
             return set()
-        ids = set(re.findall(r"/campaigns/(\d+)", res.text))
-        if ids:
-            print(f"프로필 진행중 캠페인 ID {len(ids)}건 확인", flush=True)
-        return ids
-    except Exception as exc:
-        STOP_REQUESTS = True
-        print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+        except Exception as exc:
+            mark_stop("error", f"프로필 조회 실패({type(exc).__name__})")
+            print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+            return set()
+    if res.status_code != 200:
+        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+                  f"프로필 조회 HTTP {res.status_code}")
+        print(f"프로필 조회 HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return set()
-
+    ids = set(re.findall(r"/campaigns/(\d+)", res.text))
+    if ids:
+        print(f"프로필 진행중 캠페인 ID {len(ids)}건 확인", flush=True)
+    return ids
 
 def update_query_params(url, updates):
     parts = urlsplit(url)
@@ -334,17 +443,29 @@ def fetch_campaign_detail_once(session, cid):
 
     url = f"https://www.reviewnote.co.kr/api/campaign?id={cid}"
     time.sleep(DETAIL_REQUEST_DELAY)
-    try:
-        res = session.get(url, timeout=12)
-        if res.status_code == 200:
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90))
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"상세 API 타임아웃(id={cid}, {type(exc).__name__}) -> "
+                      "30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            return {}, f"TIMEOUT({type(exc).__name__})"
+        except Exception as exc:
+            return {}, f"ERR({type(exc).__name__})"
+    if res.status_code == 200:
+        try:
             data = res.json()
-            if isinstance(data, dict):
-                inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                if isinstance(inner, dict) and inner:
-                    return inner, "200"
-        return {}, str(res.status_code)
-    except Exception as exc:
-        return {}, f"ERR({type(exc).__name__})"
+        except Exception:
+            return {}, "BADJSON"
+        if isinstance(data, dict):
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            if isinstance(inner, dict) and inner:
+                return inner, "200"
+    return {}, str(res.status_code)
 
 
 def extract_contact(obj):
@@ -523,14 +644,21 @@ def main():
         print("리뷰노트 동기화 일시중지 상태(REVIEWNOTE_PAUSED=True) -> 접속하지 않고 건너뜁니다.", flush=True)
         return
 
+    global PARSE_STARTED_AT
     kst_now = get_kst_now()
+    PARSE_STARTED_AT = kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = is_reviewnote_schedule_allowed(kst_now)
     if not allowed:
         print(f"리뷰노트 스케줄 실행 건너뜀 ({reason})", flush=True)
         return
 
-    if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH or not WEBHOOK_URL:
-        print("REVIEWNOTE_API_URL, REVIEWNOTE_AUTH 또는 APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+    if not WEBHOOK_URL:
+        print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    if not REVIEWNOTE_API_URL or not REVIEWNOTE_AUTH:
+        print("REVIEWNOTE_API_URL 또는 REVIEWNOTE_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+        send_webhook(requests.Session(), [], [], status="config_missing",
+                     reason="REVIEWNOTE_API_URL/REVIEWNOTE_AUTH 미설정")
         return
 
     session = requests.Session()
@@ -558,7 +686,10 @@ def main():
         detail_obj, st = fetch_campaign_detail_once(session, cid)
         if st != "200":
             rate_limited = True
-            globals()["STOP_REQUESTS"] = True
+            kind = ("restricted" if st in ("403", "429")
+                    else "timeout" if st.startswith("TIMEOUT")
+                    else "auth_expired" if st == "401" else "error")
+            mark_stop(kind, f"상세 API 실패(id={cid}, 상태={st})")
             print(f"상세 API 실패(id={cid}, 상태={st}) -> 이번 회차 추가 요청 중단", flush=True)
             return {}
         detail_cache[cid] = detail_obj
@@ -675,25 +806,17 @@ def main():
             "keywords": keywords,
         })
 
-    if not items and not applied_items and not removed_applied_ids:
-        print("리뷰노트 추출 항목 없음", flush=True)
-        return
-
     print(
         f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 제외대상 {len(removed_applied_ids)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...",
         flush=True,
     )
-    hook_res = session.post(
-        WEBHOOK_URL,
-        json={
-            "items": items,
-            "appliedItems": applied_items,
-            "removedAppliedIds": removed_applied_ids,
-        },
-        timeout=30,
-    )
-    hook_res.raise_for_status()
-    print("시트 반영 결과:", hook_res.text, flush=True)
+    # 추출 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
+    # candidateItems는 이 파서 범위 밖이라 빈 목록이다.
+    send_webhook(session, applied_items, [], items=items,
+                 removed_applied_ids=removed_applied_ids,
+                 counts={"detailCalls": detail_calls,
+                         "selected": len(items),
+                         "removed": len(removed_applied_ids)})
 
 
 if __name__ == "__main__":

@@ -20,7 +20,9 @@
 - 후보 기준: 방문형만(배송형·재택·기자단 제외), 지역(서울 강서·영등포,
   부천 원미구 제외, 인천 연수·송도·강화·미추홀·남동·영종·검단 제외,
   김포, 고양), 경쟁률 5:1 이상 또는 신청 300명 이상.
-- 실행 창: 11:00·20:00 KST부터 10분. 수동 검증은 CHEHEOMIN_FORCE_RUN=1.
+- 실행 창: 평일 07:00·16:00 / 주말 10:00·17:00 KST부터 10분.
+  수동 검증은 CHEHEOMIN_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
+  parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 실패·제한 신호 시 그 회차 중단, 재시도 없음.
 """
 import html
@@ -36,7 +38,9 @@ BASE_URL = "https://cheheomin.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("CHEHEOMIN_AUTH", "").strip()
 
-SCHEDULE_TIMES_KST = {(11, 0), (20, 0)}
+# 실행 창(2026-12-20 재설계): 평일 07:00, 16:00 / 주말 10:00, 17:00 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((7, 0), (16, 0))
+SCHEDULE_WEEKEND_KST = ((10, 0), (17, 0))
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_SEARCH_CALLS = 4
@@ -66,6 +70,86 @@ RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안�
 STOP = False
 LAST_REQUEST_AT = 0.0
 
+PLATFORM_NAME = "체험인"
+PARSE_STARTED_AT = ""
+STOP_KIND = ""
+STOP_REASON = ""
+
+
+def mark_stop(kind, reason):
+    """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
+    global STOP, STOP_KIND, STOP_REASON
+    STOP = True
+    if not STOP_KIND:
+        STOP_KIND, STOP_REASON = kind, reason
+
+
+def parse_status_payload(status=None, reason="", counts=None):
+    if status is None:
+        status = STOP_KIND or ("stopped" if STOP else "ok")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "reason": (reason or STOP_REASON)[:300],
+        "startedAt": PARSE_STARTED_AT,
+        "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "forced": os.environ.get("CHEHEOMIN_FORCE_RUN", "").strip() == "1",
+        "counts": counts or {},
+    }
+
+
+def send_webhook(session, applied_items, candidate_items, status=None,
+                 reason="", counts=None, items=None, removed_applied_ids=None):
+    """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
+
+    중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
+    남긴다. 인증 헤더는 웹훅으로 보내지 않는다.
+    """
+    merged_counts = {"applied": len(applied_items),
+                      "candidates": len(candidate_items)}
+    merged_counts.update(counts or {})
+    session.headers.pop("Cookie", None)
+    session.headers.pop("Authorization", None)
+    hook = session.post(WEBHOOK_URL, json={
+        "items": items or [],
+        "appliedItems": applied_items,
+        "candidateItems": candidate_items,
+        "removedAppliedIds": removed_applied_ids or [],
+        "parseStatus": parse_status_payload(status, reason, merged_counts),
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+def candidate_item(c, status="후보", possible_time="", apply_end="",
+                   review_end="", impossible_days="", applied_checked=True):
+    a, r = c.get("applicants"), c.get("recruit")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": c.get("region", ""),
+        "storeName": c.get("name") or c.get("storeName", ""),
+        "benefit": c.get("offer") or c.get("benefit", ""),
+        "possibleDays": c.get("possibleDays", ""),
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": apply_end,
+        "reviewEndAt": review_end,
+        "contact": c.get("contact", ""),
+        "link": c.get("link", ""),
+        "campaignId": str(c.get("campaignId", "")),
+        "businessGuide": c.get("businessGuide", ""),
+        "keywords": c.get("keywords", ""),
+        "applicants": a,
+        "recruit": r,
+        "competitionRatio": round(a / r, 1) if a and r else "",
+        "timeConfirmed": bool(possible_time),
+        "appliedChecked": applied_checked,
+        "source": "parser",
+        "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+    }
+
+
 
 def kst_now():
     return datetime.now(timezone(timedelta(hours=9)))
@@ -74,11 +158,15 @@ def kst_now():
 def schedule_allowed(now):
     if os.environ.get("CHEHEOMIN_FORCE_RUN", "").strip() == "1":
         return True, f"KST {now:%Y-%m-%d %H:%M} 강제 실행(수동 검증)"
+    weekend = now.weekday() >= 5
+    times = SCHEDULE_WEEKEND_KST if weekend else SCHEDULE_WEEKDAY_KST
+    label = "주말" if weekend else "평일"
     mins = now.hour * 60 + now.minute
-    for h, m in SCHEDULE_TIMES_KST:
+    for h, m in times:
         if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
-            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({h:02d}:{m:02d} 실행)"
-    return False, f"KST {now:%H:%M} (허용: 11:00, 20:00 창)"
+            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({label} {h:02d}:{m:02d} 실행)"
+    allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+    return False, f"KST {now:%H:%M} ({label} 허용: {allowed} 창)"
 
 
 def clean(raw):
@@ -91,15 +179,13 @@ def clean(raw):
 
 
 def stop_timeout(label, exc):
-    global STOP
-    STOP = True
+    mark_stop("timeout", f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
     print(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
           "-> 서버 지연으로 이번 회차 중단", flush=True)
 
 
 def stop_fail(label, exc):
-    global STOP
-    STOP = True
+    mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
     print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
 
 
@@ -138,17 +224,18 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
     if res.status_code != 200:
-        STOP = True
+        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+                  f"{label} HTTP {res.status_code}")
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     if "/login" in final or "/signin" in final or "auth/login" in final:
-        STOP = True
+        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               "CHEHEOMIN_AUTH 값을 갱신해 주세요.", flush=True)
         return ""
     for phrase in RESTRICTION_PHRASES:
         if phrase.lower() in res.text.lower():
-            STOP = True
+            mark_stop("restricted", f"{label} 제한/캡차 문구('{phrase}')")
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음", flush=True)
             return ""
     res.encoding = res.apparent_encoding or "utf-8"
@@ -237,6 +324,108 @@ def status_of(text):
     return "신청중"
 
 
+
+TIME_KEY_HINTS = ("visittime", "availabletime", "operationtime", "businesstime",
+                  "businesshours", "scheduleinformation", "useTime".lower(),
+                  "reservationtime", "possibletime", "experiencetime",
+                  "visitguide", "reservationguide", "timeguide", "opentime",
+                  "openinghours", "worktime", "availabledays", "possibledays")
+TIME_RANGE_RE = re.compile(
+    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)(?:\s*[~\-·,/]\s*"
+    r"(?:월|화|수|목|금|토|일))?\s*)?"
+    r"(오전|오후)?\s*(\d{1,2})[:시]\s*(\d{2})?\s*분?\s*[~\-–—]\s*"
+    r"(오전|오후)?\s*(\d{1,2})[:시]\s*(\d{2})?\s*분?")
+
+
+def _time_range_text(text):
+    """요일 유무·오전오후·'11시~21시' 표기까지 시간 범위를 찾는다."""
+    if not text:
+        return ""
+    m = TIME_RANGE_RE.search(str(text))
+    if not m:
+        return ""
+    day = m.group(1) or ""
+    def hm(ampm, h, minute):
+        h = int(h)
+        if ampm == "오후" and h < 12:
+            h += 12
+        if ampm == "오전" and h == 12:
+            h = 0
+        return f"{h:02d}:{int(minute or 0):02d}"
+    rng = f"{hm(m.group(2), m.group(3), m.group(4))}~{hm(m.group(5), m.group(6), m.group(7))}"
+    return f"{day} {rng}".strip()
+
+
+def _walk_values(obj, key_hint=""):
+    """JSON을 재귀 순회해 (키, 문자열값) 쌍을 낸다."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk_values(v, str(k))
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_values(v, key_hint)
+    elif isinstance(obj, (str, int, float)):
+        yield key_hint, str(obj)
+
+
+def extract_experience_time(obj, raw_text=""):
+    """상세 API JSON에서 체험시간 추출.
+
+    기존 정규식은 '요일+HH:MM~HH:MM'이 한 줄에 있을 때만 잡아 전부
+    미확인였다. 이제 (1) 시간 계열 키 값, (2) 체험/방문/운영/예약
+    문맥의 문자열, (3) 원문 전체 순으로 시간 범위를 찾고, 요일만
+    있는 값은 범위와 합친다. 날짜(마감)만 있는 값은 제외한다.
+    """
+    pairs = list(_walk_values(obj)) if obj else []
+    day_hint = ""
+    for key, val in pairs:
+        lk = key.lower().replace("_", "").replace("-", "")
+        if any(h in lk for h in ("possibledays", "availabledays", "visitdays")):
+            if val.strip() and not day_hint:
+                day_hint = val.strip()[:30]
+    # 1) 시간 계열 키
+    for key, val in pairs:
+        lk = key.lower().replace("_", "").replace("-", "")
+        if any(h in lk for h in TIME_KEY_HINTS):
+            found = _time_range_text(val)
+            if found:
+                if day_hint and not re.match(r"[월화수목금토일매평주]", found):
+                    return f"{day_hint} {found}"
+                return found
+            # 키 자체가 시간 안내인데 범위가 없으면 원문(예: '평일만 가능') 보존
+            if val.strip() and any(t in val for t in ("평일", "주말", "매일", "요일")) \
+                    and len(val.strip()) <= 60:
+                return val.strip()
+    # 2) 문맥 문자열 (가이드·안내 계열 값 안의 시간 범위)
+    for key, val in pairs:
+        if any(t in val for t in ("체험", "방문", "운영", "예약", "이용")):
+            for line in re.split(r"[\n.]", val):
+                if any(t in line for t in ("체험", "방문", "운영", "예약", "이용")):
+                    found = _time_range_text(line)
+                    if found:
+                        return found
+    # 3) 원문 전체 (JSON 이스케이프·HTML 정리본)
+    for text in (raw_text, clean(raw_text)):
+        for line in str(text).splitlines():
+            if any(t in line for t in ("체험", "방문", "운영", "예약", "이용",
+                                       "time", "Time", "hour", "Hour")):
+                found = _time_range_text(line)
+                if found:
+                    return found
+    return day_hint
+
+
+def extract_json_deadline(obj, key_hints):
+    """상세/목록 JSON의 날짜 계열 키에서 M/D 추출."""
+    for key, val in _walk_values(obj or {}):
+        lk = key.lower().replace("_", "").replace("-", "")
+        if any(h in lk for h in key_hints):
+            m = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", val)
+            if m:
+                return f"{int(m.group(2))}/{int(m.group(3))}"
+    return ""
+
+
 def candidate_ok(c, applied_ids, seen_ids):
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return False
@@ -253,16 +442,20 @@ def candidate_ok(c, applied_ids, seen_ids):
 
 
 def main():
+    global PARSE_STARTED_AT
     now = kst_now()
+    PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
     if not allowed:
         print(f"체험인 스케줄 실행 건너뜀 ({reason})", flush=True)
         return
-    if not AUTH_RAW:
-        print("CHEHEOMIN_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
-        return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    if not AUTH_RAW:
+        print("CHEHEOMIN_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+        send_webhook(requests.Session(), [], [], status="config_missing",
+                     reason="CHEHEOMIN_AUTH 미설정")
         return
     cookie = AUTH_RAW
     for prefix in ("cookie:", "Cookie:"):
@@ -289,10 +482,14 @@ def main():
             break
     if STOP:
         print("체험인 인증/접속 실패로 이번 회차 중단합니다. 재시도하지 않습니다.", flush=True)
+        send_webhook(session, [], [], counts={"detailCalls": 0})
         return
     if page is None:
         print("신청 목록 경로 후보가 모두 404 -> 중단, 재시도 없음. "
               "실제 마이페이지 경로 확인이 필요합니다.", flush=True)
+        send_webhook(session, [], [], status="not_found",
+                     reason="신청 목록 경로 후보가 모두 404",
+                     counts={"detailCalls": 0})
         return
     applied_cards = parse_cards(page)
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
@@ -372,6 +569,11 @@ def main():
                 "applicants": x.get("appliedCount"),
                 "recruit": x.get("participantCount"),
                 "text": f"{title} {x.get('benefits', '')}",
+                "experience_time": extract_experience_time(x),
+                "apply_end": extract_json_deadline(
+                    x, ("applyend", "recruitend", "applicationend", "enddate")),
+                "review_end": extract_json_deadline(
+                    x, ("reviewend", "reviewdeadline")),
             }
             if candidate_ok(c, applied_ids, candidates):
                 candidates[c["campaignId"]] = c
@@ -392,11 +594,30 @@ def main():
         if STOP:
             break
         text = clean(detail)
-        c["experience_time"] = ""
-        m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
-        if m:
-            c["experience_time"] = m.group(1).strip()
-        c["review_deadline"] = extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+        detail_obj = {}
+        try:
+            import json as _json
+            parsed = _json.loads(detail)
+            if isinstance(parsed, dict):
+                detail_obj = parsed.get("data") if isinstance(
+                    parsed.get("data"), dict) else parsed
+        except Exception:
+            detail_obj = {}
+        c["experience_time"] = (
+            extract_experience_time(detail_obj, detail)
+            or c.get("experience_time", ""))
+        if not c["experience_time"] and detail_obj:
+            # 값은 남기지 않고 키 이름만 남겨 다음 개선 근거로 쓴다.
+            print(f"상세 시간 미확인 id={c['campaignId']} "
+                  f"상세키={','.join(sorted(detail_obj.keys())[:30])}",
+                  flush=True)
+        c["apply_end"] = c.get("apply_end") or extract_json_deadline(
+            detail_obj, ("applyend", "recruitend", "applicationend", "enddate")) \
+            or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
+        c["review_deadline"] = (
+            extract_json_deadline(detail_obj, ("reviewend", "reviewdeadline"))
+            or c.get("review_end")
+            or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"]))
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{c['applicants'] / c['recruit']:.1f}대1 "
@@ -409,17 +630,15 @@ def main():
               f"모집 {c['recruit']}명 {c['applicants'] / c['recruit']:.1f}대1 {c['link']}",
               flush=True)
 
-    if STOP and not applied_items:
-        print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
-        return
-    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
-    hook = session.post(WEBHOOK_URL, json={
-        "items": [],
-        "appliedItems": applied_items,
-        "removedAppliedIds": [],
-    }, timeout=30)
-    hook.raise_for_status()
-    print("시트 반영 결과:", hook.text[:500], flush=True)
+    candidate_items = [
+        candidate_item(
+            c, possible_time=c.get("experience_time", ""),
+            apply_end=c.get("apply_end", ""),
+            review_end=c.get("review_deadline", "") or c.get("review_end", ""))
+        for c in ordered]
+    send_webhook(session, applied_items, candidate_items,
+                 counts={"detailCalls": detail_calls,
+                         "searchCalls": search_calls})
 
 
 if __name__ == "__main__":

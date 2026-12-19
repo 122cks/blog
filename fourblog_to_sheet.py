@@ -15,8 +15,9 @@ Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
   목록 카드에는 신청자수가 없어 상세에서 신청/모집 인원을 확인한 뒤
   경쟁률 5:1 이상 또는 신청 300명 이상인 방문형 블로그 캠페인만 후보로 남긴다.
   이미 신청한 캠페인은 후보에서 제외한다.
-- 실행 창: 10:45·19:45 KST부터 10분(리뷰노트 10:00·19:00, 미블 10:15·19:15,
-  강남맛집 10:30·19:30과 겹치지 않음). 수동 검증은 FOURBLOG_FORCE_RUN=1.
+- 실행 창: 평일 06:45·15:45 / 주말 09:45·16:45 KST부터 10분.
+  수동 검증은 FOURBLOG_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
+  parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 인증 만료·실패·제한 신호 시 그 회차 중단, 재시도 없음.
 """
 import html
@@ -32,7 +33,9 @@ BASE_URL = "https://4blog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("FOURBLOG_AUTH", "").strip()
 
-SCHEDULE_TIMES_KST = {(10, 45), (19, 45)}
+# 실행 창(2026-12-20 재설계): 평일 06:45, 15:45 / 주말 09:45, 16:45 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 45), (15, 45))
+SCHEDULE_WEEKEND_KST = ((9, 45), (16, 45))
 SCHEDULE_WINDOW_MINUTES = 10
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게
@@ -66,6 +69,86 @@ RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안�
 STOP = False
 LAST_REQUEST_AT = 0.0
 
+PLATFORM_NAME = "포블로그"
+PARSE_STARTED_AT = ""
+STOP_KIND = ""
+STOP_REASON = ""
+
+
+def mark_stop(kind, reason):
+    """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
+    global STOP, STOP_KIND, STOP_REASON
+    STOP = True
+    if not STOP_KIND:
+        STOP_KIND, STOP_REASON = kind, reason
+
+
+def parse_status_payload(status=None, reason="", counts=None):
+    if status is None:
+        status = STOP_KIND or ("stopped" if STOP else "ok")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "reason": (reason or STOP_REASON)[:300],
+        "startedAt": PARSE_STARTED_AT,
+        "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "forced": os.environ.get("FOURBLOG_FORCE_RUN", "").strip() == "1",
+        "counts": counts or {},
+    }
+
+
+def send_webhook(session, applied_items, candidate_items, status=None,
+                 reason="", counts=None, items=None, removed_applied_ids=None):
+    """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
+
+    중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
+    남긴다. 인증 헤더는 웹훅으로 보내지 않는다.
+    """
+    merged_counts = {"applied": len(applied_items),
+                      "candidates": len(candidate_items)}
+    merged_counts.update(counts or {})
+    session.headers.pop("Cookie", None)
+    session.headers.pop("Authorization", None)
+    hook = session.post(WEBHOOK_URL, json={
+        "items": items or [],
+        "appliedItems": applied_items,
+        "candidateItems": candidate_items,
+        "removedAppliedIds": removed_applied_ids or [],
+        "parseStatus": parse_status_payload(status, reason, merged_counts),
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+def candidate_item(c, status="후보", possible_time="", apply_end="",
+                   review_end="", impossible_days="", applied_checked=True):
+    a, r = c.get("applicants"), c.get("recruit")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": c.get("region", ""),
+        "storeName": c.get("name") or c.get("storeName", ""),
+        "benefit": c.get("offer") or c.get("benefit", ""),
+        "possibleDays": c.get("possibleDays", ""),
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": apply_end,
+        "reviewEndAt": review_end,
+        "contact": c.get("contact", ""),
+        "link": c.get("link", ""),
+        "campaignId": str(c.get("campaignId", "")),
+        "businessGuide": c.get("businessGuide", ""),
+        "keywords": c.get("keywords", ""),
+        "applicants": a,
+        "recruit": r,
+        "competitionRatio": round(a / r, 1) if a and r else "",
+        "timeConfirmed": bool(possible_time),
+        "appliedChecked": applied_checked,
+        "source": "parser",
+        "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+    }
+
+
 
 def kst_now():
     return datetime.now(timezone(timedelta(hours=9)))
@@ -74,11 +157,15 @@ def kst_now():
 def schedule_allowed(now):
     if os.environ.get("FOURBLOG_FORCE_RUN", "").strip() == "1":
         return True, f"KST {now:%Y-%m-%d %H:%M} 강제 실행(수동 검증)"
+    weekend = now.weekday() >= 5
+    times = SCHEDULE_WEEKEND_KST if weekend else SCHEDULE_WEEKDAY_KST
+    label = "주말" if weekend else "평일"
     mins = now.hour * 60 + now.minute
-    for h, m in SCHEDULE_TIMES_KST:
+    for h, m in times:
         if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
-            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({h:02d}:{m:02d} 실행)"
-    return False, f"KST {now:%H:%M} (허용: 10:45, 19:45 창)"
+            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({label} {h:02d}:{m:02d} 실행)"
+    allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+    return False, f"KST {now:%H:%M} ({label} 허용: {allowed} 창)"
 
 
 def clean(raw):
@@ -97,15 +184,13 @@ def is_login_page(final_url, text):
 
 
 def stop_timeout(label, exc):
-    global STOP
-    STOP = True
+    mark_stop("timeout", f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
     print(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
           "-> 서버 지연으로 이번 회차 중단", flush=True)
 
 
 def stop_fail(label, exc):
-    global STOP
-    STOP = True
+    mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
     print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
 
 
@@ -143,18 +228,19 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} HTTP 404 -> 다음 경로 후보로", flush=True)
         return None
     if res.status_code != 200:
-        STOP = True
+        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+                  f"{label} HTTP {res.status_code}")
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     res.encoding = res.apparent_encoding or "utf-8"
     if is_login_page(res.url or "", res.text):
-        STOP = True
+        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               "FOURBLOG_AUTH 값을 갱신해 주세요.", flush=True)
         return ""
     for phrase in RESTRICTION_PHRASES:
         if phrase.lower() in res.text.lower():
-            STOP = True
+            mark_stop("restricted", f"{label} 제한/캡차 문구('{phrase}')")
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음", flush=True)
             return ""
     return res.text
@@ -267,16 +353,20 @@ def fetch_applied(session):
 
 
 def main():
+    global PARSE_STARTED_AT
     now = kst_now()
+    PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
     if not allowed:
         print(f"포블로그 스케줄 실행 건너뜀 ({reason})", flush=True)
         return
-    if not AUTH_RAW:
-        print("FOURBLOG_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
-        return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    if not AUTH_RAW:
+        print("FOURBLOG_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+        send_webhook(requests.Session(), [], [], status="config_missing",
+                     reason="FOURBLOG_AUTH 미설정")
         return
     cookie = AUTH_RAW
     for prefix in ("cookie:", "Cookie:"):
@@ -296,6 +386,10 @@ def main():
     if applied_cards is None:
         print("포블로그 인증/신청 목록 확인 실패로 이번 회차 중단합니다. "
               "재시도하지 않습니다.", flush=True)
+        send_webhook(session, [], [],
+                     status=None if STOP else "not_found",
+                     reason="" if STOP else "신청 목록 경로를 찾지 못함",
+                     counts={"detailCalls": 0})
         return
     applied_ids = {c["campaignId"] for c in applied_cards}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
@@ -392,17 +486,15 @@ def main():
               f"체험시간={c.get('possibleTime') or '미확인'} {c['link']}",
               flush=True)
 
-    if STOP and not applied_items:
-        print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
-        return
-    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
-    hook = session.post(WEBHOOK_URL, json={
-        "items": [],
-        "appliedItems": applied_items,
-        "removedAppliedIds": [],
-    }, timeout=30)
-    hook.raise_for_status()
-    print("시트 반영 결과:", hook.text[:500], flush=True)
+    candidate_items = [
+        candidate_item(
+            c, possible_time=c.get("possibleTime", ""),
+            apply_end=c.get("applyEndAt", ""),
+            review_end=c.get("reviewEndAt", ""),
+            impossible_days=c.get("impossibleDays", ""))
+        for c in candidates]
+    send_webhook(session, applied_items, candidate_items,
+                 counts={"detailCalls": detail_calls})
 
 
 if __name__ == "__main__":

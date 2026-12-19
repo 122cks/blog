@@ -15,7 +15,9 @@
 - 후보 기준: 서울 강서·영등포, 부천(원미구 제외), 인천(연수·송도·
   강화·미추홀·남동·영종·검단 제외), 김포, 고양. 경쟁률 5:1 이상
   또는 신청 300명 이상, 방문형만(배송형·재택·기자단 제외).
-- 실행 창: 11:15·20:15 KST부터 10분. 수동 검증은 COMETOPLAY_FORCE_RUN=1.
+- 실행 창: 평일 07:15·16:15 / 주말 10:15·17:15 KST부터 10분.
+  수동 검증은 COMETOPLAY_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
+  parseStatus로 웹훅에 실어 보낸다(연결 타임아웃 등 중단 회차 포함).
 - 인증 실패·요청 실패·제한 문구 시 그 회차 중단, 재시도 없음.
   실패 원인은 HTTP 상태/타임아웃/로그인 이동/로그인 폼/제한 문구로
   구분해 로그에 남긴다(비밀값은 남기지 않음).
@@ -34,7 +36,9 @@ APPLIED_URL = BASE_URL + "/review_wait_list.php"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("COMETOPLAY_AUTH", "").strip()
 
-SCHEDULE_TIMES_KST = {(11, 15), (20, 15)}
+# 실행 창(2026-12-20 재설계): 평일 07:15, 16:15 / 주말 10:15, 17:15 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((7, 15), (16, 15))
+SCHEDULE_WEEKEND_KST = ((10, 15), (17, 15))
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8
@@ -56,8 +60,87 @@ LOGIN_MARKERS = ['type="password"', "type='password'", "로그인 해주세요",
                  "로그인이 필요", "회원 로그인"]
 
 STOP = False
-STOP_REASON = ""
 LAST_REQUEST_AT = 0.0
+
+PLATFORM_NAME = "놀러와체험단"
+PARSE_STARTED_AT = ""
+STOP_KIND = ""
+STOP_REASON = ""
+
+
+def mark_stop(kind, reason):
+    """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
+    global STOP, STOP_KIND, STOP_REASON
+    STOP = True
+    if not STOP_KIND:
+        STOP_KIND, STOP_REASON = kind, reason
+
+
+def parse_status_payload(status=None, reason="", counts=None):
+    if status is None:
+        status = STOP_KIND or ("stopped" if STOP else "ok")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "reason": (reason or STOP_REASON)[:300],
+        "startedAt": PARSE_STARTED_AT,
+        "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "forced": os.environ.get("COMETOPLAY_FORCE_RUN", "").strip() == "1",
+        "counts": counts or {},
+    }
+
+
+def send_webhook(session, applied_items, candidate_items, status=None,
+                 reason="", counts=None, items=None, removed_applied_ids=None):
+    """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
+
+    중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
+    남긴다. 인증 헤더는 웹훅으로 보내지 않는다.
+    """
+    merged_counts = {"applied": len(applied_items),
+                      "candidates": len(candidate_items)}
+    merged_counts.update(counts or {})
+    session.headers.pop("Cookie", None)
+    session.headers.pop("Authorization", None)
+    hook = session.post(WEBHOOK_URL, json={
+        "items": items or [],
+        "appliedItems": applied_items,
+        "candidateItems": candidate_items,
+        "removedAppliedIds": removed_applied_ids or [],
+        "parseStatus": parse_status_payload(status, reason, merged_counts),
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+def candidate_item(c, status="후보", possible_time="", apply_end="",
+                   review_end="", impossible_days="", applied_checked=True):
+    a, r = c.get("applicants"), c.get("recruit")
+    return {
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": c.get("region", ""),
+        "storeName": c.get("name") or c.get("storeName", ""),
+        "benefit": c.get("offer") or c.get("benefit", ""),
+        "possibleDays": c.get("possibleDays", ""),
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": apply_end,
+        "reviewEndAt": review_end,
+        "contact": c.get("contact", ""),
+        "link": c.get("link", ""),
+        "campaignId": str(c.get("campaignId", "")),
+        "businessGuide": c.get("businessGuide", ""),
+        "keywords": c.get("keywords", ""),
+        "applicants": a,
+        "recruit": r,
+        "competitionRatio": round(a / r, 1) if a and r else "",
+        "timeConfirmed": bool(possible_time),
+        "appliedChecked": applied_checked,
+        "source": "parser",
+        "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+    }
+
 
 
 def kst_now():
@@ -67,11 +150,15 @@ def kst_now():
 def schedule_allowed(now):
     if os.environ.get("COMETOPLAY_FORCE_RUN", "").strip() == "1":
         return True, f"KST {now:%Y-%m-%d %H:%M} 강제 실행(수동 검증)"
+    weekend = now.weekday() >= 5
+    times = SCHEDULE_WEEKEND_KST if weekend else SCHEDULE_WEEKDAY_KST
+    label = "주말" if weekend else "평일"
     mins = now.hour * 60 + now.minute
-    for h, m in SCHEDULE_TIMES_KST:
+    for h, m in times:
         if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
-            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({h:02d}:{m:02d} 실행)"
-    return False, f"KST {now:%H:%M} (허용: 11:15, 20:15 창)"
+            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({label} {h:02d}:{m:02d} 실행)"
+    allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+    return False, f"KST {now:%H:%M} ({label} 허용: {allowed} 창)"
 
 
 def clean(raw):
@@ -85,19 +172,18 @@ def clean(raw):
     return "\n".join(l for l in lines if l).strip()
 
 
-def stop(reason):
-    global STOP, STOP_REASON
-    STOP, STOP_REASON = True, reason
+def stop(reason, kind="stopped"):
+    mark_stop(kind, reason)
     print(reason + " -> 이번 회차 중단, 재시도 없음", flush=True)
 
 
 def stop_timeout(label, exc):
     stop(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
-         "-> 서버 지연으로 구분")
+         "-> 서버 지연으로 구분", kind="timeout")
 
 
 def stop_fail(label, exc):
-    stop(f"{label} 요청 실패({type(exc).__name__})")
+    stop(f"{label} 요청 실패({type(exc).__name__})", kind="error")
 
 
 def fetch(session, url, label, auth_required=False):
@@ -132,28 +218,29 @@ def fetch(session, url, label, auth_required=False):
     LAST_REQUEST_AT = time.time()
     final_path = urlparse(res.url or "").path.lower()
     if res.status_code != 200:
-        stop(f"{label} HTTP {res.status_code}")
+        stop(f"{label} HTTP {res.status_code}",
+             kind="restricted" if res.status_code in (403, 429) else "error")
         return ""
     res.encoding = res.apparent_encoding or "utf-8"
     page = res.text
     for phrase in RESTRICTION_PHRASES:
         if phrase.lower() in page.lower():
-            stop(f"{label} 제한/캡차 문구('{phrase}')")
+            stop(f"{label} 제한/캡차 문구('{phrase}')", kind="restricted")
             return ""
     if "login" in final_path:
         stop(f"{label} 로그인 페이지로 이동({final_path}) -> 인증 만료 추정. "
-             "COMETOPLAY_AUTH 값을 갱신해 주세요.")
+             "COMETOPLAY_AUTH 값을 갱신해 주세요.", kind="auth_expired")
         return ""
     if auth_required:
         has_login_form = any(m in page for m in LOGIN_MARKERS)
         has_auth_ok = any(m in page for m in AUTH_OK_MARKERS)
         if has_login_form and not has_auth_ok:
             stop(f"{label} 로그인 폼만 보임 -> 인증 만료 추정. "
-                 "COMETOPLAY_AUTH 값을 갱신해 주세요.")
+                 "COMETOPLAY_AUTH 값을 갱신해 주세요.", kind="auth_expired")
             return ""
         if not has_auth_ok:
             stop(f"{label} 로그인 상태 신호(로그아웃/마이페이지 등) 없음 "
-                 "-> 인증 또는 페이지 구조 확인 필요")
+                 "-> 인증 또는 페이지 구조 확인 필요", kind="auth_expired")
             return ""
     return page
 
@@ -264,16 +351,20 @@ def discover_search_url(session):
 
 
 def main():
+    global PARSE_STARTED_AT
     now = kst_now()
+    PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
     if not allowed:
         print(f"놀러와 스케줄 실행 건너뜀 ({reason})", flush=True)
         return
-    if not AUTH_RAW:
-        print("COMETOPLAY_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
-        return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    if not AUTH_RAW:
+        print("COMETOPLAY_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+        send_webhook(requests.Session(), [], [], status="config_missing",
+                     reason="COMETOPLAY_AUTH 미설정")
         return
     cookie = AUTH_RAW
     for prefix in ("cookie:", "Cookie:"):
@@ -300,8 +391,10 @@ def main():
     # 1단계: 내 신청 목록 (인증 검증 겸용)
     page = fetch(session, APPLIED_URL, "신청 목록", auth_required=True)
     if STOP:
+        # 연결 타임아웃 등 실행 위치 문제도 parseStatus로 남긴다.
         print("놀러와 인증/접속 실패로 이번 회차 중단합니다. "
               "재시도하지 않습니다.", flush=True)
+        send_webhook(session, [], [], counts={"detailCalls": 0})
         return
     print("인증 확인: 신청 목록 페이지 로그인 상태 신호 확인됨", flush=True)
     applied_cards = parse_cards(page)
@@ -415,17 +508,14 @@ def main():
               f"리뷰마감 {c['review_end'] or '미확인'} {c['link']}",
               flush=True)
 
-    if STOP and not applied_items:
-        print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
-        return
-    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
-    hook = session.post(WEBHOOK_URL, json={
-        "items": [],
-        "appliedItems": applied_items,
-        "removedAppliedIds": [],
-    }, timeout=30)
-    hook.raise_for_status()
-    print("시트 반영 결과:", hook.text[:500], flush=True)
+    candidate_items = [
+        candidate_item(
+            c, possible_time=c.get("experience_time", ""),
+            apply_end=c.get("apply_end", ""),
+            review_end=c.get("review_end", ""))
+        for c in final]
+    send_webhook(session, applied_items, candidate_items,
+                 counts={"detailCalls": detail_calls})
 
 
 if __name__ == "__main__":
