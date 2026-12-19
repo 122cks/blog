@@ -31,6 +31,11 @@
   이상 후보를 먼저 추리고, 상세 페이지 주소에서 지역을 확인한다.
   상세 주소에서 확인이 안 돼도 제외 지역이 아니고 지역 검색에서
   나온 후보면 검색 지역으로 포함한다(사유 로그에 남김).
+- 상세에서는 업체명(p.tit)·제공(p.sub_tit)·체험 가능 요일/시간
+  (가이드라인)·신청 마감(캠페인 신청기간 끝)·리뷰 마감(리뷰 등록기간
+  끝)·연락처(가이드라인·방문 및 예약 안 전화번호만)·키워드를 추출한다.
+  목록 카드 제목·제공도 확보해 상세 추출 실패 시 폴백으로 쓴다.
+  페이지에 없는 값은 비워 둔다(2026-12-20, 후보 행이 전부 비어 있던 문제).
 - 타임아웃·429·403·제한 문구면 그 회차 요청을 전부 멈추고 재시도하지 않는다.
 자격증명은 코드에 넣지 않는다. 웹훅 URL·인증값은 환경변수로만 받는다.
 """
@@ -197,7 +202,12 @@ def is_schedule_allowed(kst_now):
 
 
 def clean_text(raw):
-    text = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
+    # script/style/주석 본문이 업체명·마감·지역 추출에 섞이지 않게 먼저 제거한다.
+    # (제공내역처럼 주석 안에만 있는 블록은 extract_detail_fields가 따로 본다.)
+    text = re.sub(r"<!--.*?-->", " ", raw or "", flags=re.S)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text,
+                  flags=re.I | re.S)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
     text = re.sub(r"</p>|</div>|</li>|</tr>", "\n", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
@@ -314,6 +324,21 @@ _DETAIL_LINK_RE = re.compile(
 )
 
 
+def _class_text(page_html, class_name):
+    """class가 정확히 일치하는 첫 요소의 텍스트(목록·상세 공통 tit/sub_tit)."""
+    m = re.search(
+        r'<\w+\b[^>]*class=["\'][^"\']*\b' + re.escape(class_name) +
+        r'\b[^"\']*["\'][^>]*>(.*?)</\w+>',
+        page_html or "", re.I | re.S)
+    return clean_text(m.group(1)) if m else ""
+
+
+def store_name_of(title):
+    """'[경기 김포] 여울지숲속캠핑장' -> '여울지숲속캠핑장'."""
+    name = re.sub(r"^\[[^\]]{1,30}\]\s*", "", (title or "").strip())
+    return name.strip()[:80]
+
+
 def parse_campaign_links(page_html, page_url):
     """상세 링크(/cp/?id=숫자) 기준으로 캠페인 후보 추출.
 
@@ -337,6 +362,11 @@ def parse_campaign_links(page_html, page_url):
             "campaignId": cid,
             "link": urljoin(page_url, html.unescape(href)),
             "cardText": clean_text(block),
+            # 목록 카드 제목(dt.tit "[지역] 업체명")·제공(dd.sub_tit)을
+            # 카드 단계에서 확보한다. 상세 추출 실패 시에도 업체명·제공이
+            # 비지 않게 하는 1차 출처다(2026-12-20).
+            "cardTitle": _class_text(block, "tit"),
+            "cardBenefit": _class_text(block, "sub_tit"),
         }
     if found:
         return list(found.values())
@@ -441,15 +471,21 @@ def address_region(detail_text):
 
 
 def title_of(card_text):
-    for line in card_text.splitlines():
-        line = line.strip()
-        if len(line) < 2:
-            continue
-        if line in ("방문형", "배송형") or re.fullmatch(r"D[-+]\d+", line):
+    lines = [line.strip() for line in (card_text or "").splitlines()
+             if len(line.strip()) >= 2]
+    # 카드 제목은 보통 "[지역] 업체명" 한 줄이다. 라벨 줄(Blog·방문형·
+    # 마감임박 등)이 먼저 와도 제목 줄을 우선한다.
+    for line in lines:
+        if re.match(r"^\[[^\]]{1,30}\]\s*\S", line):
+            return store_name_of(line)
+    for line in lines:
+        if line in ("방문형", "배송형", "Blog", "blog") or \
+                re.fullmatch(r"D[-+]\d+", line) or \
+                re.fullmatch(r"\d+일 남음|오늘마감|마감임박.*", line):
             continue
         if "신청" in line and "모집" in line:
             continue
-        return line[:80]
+        return store_name_of(line)
     return ""
 
 
@@ -479,8 +515,8 @@ def parse_applied_items(page_html, page_url):
             "platform": "강남맛집",
             "status": status_of_applied(text),
             "region": region,
-            "storeName": title_of(text),
-            "benefit": "",
+            "storeName": store_name_of(card.get("cardTitle", "")) or title_of(text),
+            "benefit": card.get("cardBenefit", ""),
             "possibleDays": "",
             "possibleTime": "",
             "impossibleDays": "",
@@ -500,6 +536,29 @@ def parse_applied_items(page_html, page_url):
     return items
 
 
+def _section_text(detail_html, label):
+    """상세 <dt>라벨</dt><dd>값</dd> 구조에서 라벨의 dd 텍스트를 가져온다.
+
+    확인된 라벨(2026-12-20 상세 3건): 키워드, 가이드라인, 방문 및 예약,
+    캠페인 신청기간, 리뷰어 발표, 리뷰 등록기간, 캠페인 결과발표.
+    제공내역 dt/dd는 HTML 주석 안에 있어 clean_text로는 사라지므로
+    원본 HTML에서 그대로 찾는다(주석 제거를 하지 않는다).
+    """
+    m = re.search(
+        r"<dt[^>]*>\s*" + re.escape(label) + r"\s*</dt>\s*<dd[^>]*>(.*?)</dd>",
+        detail_html or "", re.I | re.S)
+    return clean_text(m.group(1)) if m else ""
+
+
+def _period_end(period_text):
+    """'12.15 ~ 12.21' -> '12/21', '12.22' -> '12/22' (기간의 끝 날짜)."""
+    dates = re.findall(r"(\d{1,2})[./](\d{1,2})", period_text or "")
+    if not dates:
+        return ""
+    month, day = dates[-1]
+    return f"{int(month)}/{int(day)}"
+
+
 def extract_possible_time(detail_text):
     """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열)."""
     for line in (detail_text or "").splitlines():
@@ -511,6 +570,82 @@ def extract_possible_time(detail_text):
                   r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})",
                   detail_text or "")
     return m.group(1).strip() if m else ""
+
+
+# 가이드라인에서 체험 가능 요일만 적힌 경우(예: "★ 월 - 목 체험 가능합니다",
+# "평일 체험가능하신분들만")를 요일 정보로 뽑는다. 시계 시간이 없어도
+# 사용자가 판단할 수 있게 possibleTime에 그대로 실어 보낸다.
+_DAY_RANGE_RE = re.compile(
+    r"([월화수목금토일])\s*[-~]\s*([월화수목금토일])\s*(?:요일)?\s*"
+    r"(?:체험|방문|이용)")
+_DAY_LIST_RE = re.compile(
+    r"((?:[월화수목금토일](?:요일)?[·,/ ]*){2,7}?)\s*(?:체험|방문|이용)\s*가능")
+_PHONE_RE = re.compile(r"\b(0\d{1,2})[- ](\d{3,4})[- ](\d{4})\b")
+
+
+def extract_detail_fields(detail_html, card=None):
+    """상세 페이지에서 업체명·제공·체험 요일/시간·마감·연락처 등 추출.
+
+    구조(2026-12-20 상세 id 2389207·2390281·2388944 확인):
+    p.tit "[지역] 업체명", p.sub_tit 제공 내역, dt/dd 섹션
+    (키워드·가이드라인·방문 및 예약·캠페인 신청기간·리뷰 등록기간).
+    목록 카드 제목·제공(cardTitle/cardBenefit)이 있으면 폴백으로 쓴다.
+    연락처는 가이드라인·방문 및 예약 섹션 안의 전화번호만 인정한다
+    (페이지 하단 플랫폼 대표번호를 업체 연락처로 오인하지 않기 위해).
+    값이 페이지에 없으면 빈 문자열로 두고 지어내지 않는다.
+    """
+    card = card or {}
+    detail_text = clean_text(detail_html)
+    title = _class_text(detail_html, "tit") or card.get("cardTitle", "")
+    benefit = _class_text(detail_html, "sub_tit") or card.get("cardBenefit", "")
+    if not benefit:
+        benefit = _section_text(detail_html, "제공내역").splitlines()[0] \
+            if _section_text(detail_html, "제공내역") else ""
+    guide = _section_text(detail_html, "가이드라인")
+    visit = _section_text(detail_html, "방문 및 예약")
+    keywords = _section_text(detail_html, "키워드").splitlines()
+    keywords = keywords[0] if keywords else ""
+
+    possible_time = extract_possible_time(guide) or \
+        extract_possible_time(detail_text)
+    possible_days = ""
+    impossible_days = ""
+    m = _DAY_RANGE_RE.search(guide)
+    if m:
+        possible_days = f"{m.group(1)}~{m.group(2)}"
+    else:
+        m = _DAY_LIST_RE.search(guide)
+        if m:
+            possible_days = re.sub(r"\s+", "", m.group(1)).strip("·,/")
+    if not possible_days and re.search(r"평일\s*(?:만\s*)?(?:체험|방문)", guide):
+        possible_days = "평일"
+    if not possible_days and re.search(r"주말\s*(?:만\s*)?(?:체험|방문)", guide):
+        possible_days = "주말"
+    m = re.search(r"([월화수목금토일](?:요일)?(?:[·,/ ]*[월화수목금토일](?:요일)?)*)"
+                  r"\s*(?:은|는)?\s*(?:체험|방문)?\s*불가", guide)
+    if m:
+        impossible_days = re.sub(r"\s+", "", m.group(1)).strip("·,/")
+    if not possible_time and possible_days:
+        possible_time = f"{possible_days} 체험 가능"
+
+    contact = ""
+    m = _PHONE_RE.search(guide + "\n" + visit)
+    if m:
+        contact = "-".join(m.groups())
+
+    return {
+        "storeName": store_name_of(title) or title_of(card.get("cardText", "")),
+        "benefit": benefit.strip()[:200],
+        "possibleDays": possible_days,
+        "possibleTime": possible_time,
+        "impossibleDays": impossible_days,
+        "applyEndAt": _period_end(_section_text(detail_html, "캠페인 신청기간")),
+        "reviewEndAt": _period_end(_section_text(detail_html, "리뷰 등록기간")),
+        "contact": contact,
+        "keywords": keywords[:200],
+        "businessGuide": guide[:1000],
+        "visitInfo": visit[:300],
+    }
 
 
 def build_shortlist(candidates, applied_ids):
@@ -867,23 +1002,35 @@ def main():
         if not region:
             continue
         full_text = text + "\n" + detail_text
+        fields = extract_detail_fields(detail_html, item)
+        print(
+            f"  업체명={fields['storeName'] or '확인불가'} "
+            f"제공={fields['benefit'] or '확인불가'} "
+            f"체험={fields['possibleTime'] or '확인불가'} "
+            f"신청마감={fields['applyEndAt'] or '확인불가'} "
+            f"리뷰마감={fields['reviewEndAt'] or '확인불가'} "
+            f"연락처={fields['contact'] or '확인불가'}",
+            flush=True,
+        )
 
         items.append({
             "platform": "강남맛집",
             "status": candidate_status,
             "region": region,
-            "storeName": title_of(text),
-            "benefit": "",
-            "possibleDays": "",
-            "possibleTime": extract_possible_time(detail_text),
-            "impossibleDays": "",
-            "applyEndAt": extract_deadline(full_text, ["신청 마감", "모집 마감", "마감"]),
-            "reviewEndAt": extract_deadline(full_text, ["리뷰 마감", "후기 마감"]),
-            "contact": "",
+            "storeName": fields["storeName"],
+            "benefit": fields["benefit"],
+            "possibleDays": fields["possibleDays"],
+            "possibleTime": fields["possibleTime"],
+            "impossibleDays": fields["impossibleDays"],
+            "applyEndAt": fields["applyEndAt"] or extract_deadline(
+                full_text, ["신청 마감", "모집 마감", "마감"]),
+            "reviewEndAt": fields["reviewEndAt"] or extract_deadline(
+                full_text, ["리뷰 마감", "후기 마감"]),
+            "contact": fields["contact"],
             "link": item["link"],
             "campaignId": item["campaignId"],
-            "businessGuide": "",
-            "keywords": "",
+            "businessGuide": fields["businessGuide"],
+            "keywords": fields["keywords"],
             "applicants": applicants,
             "recruit": recruit,
             "competitionRatio": ratio,
@@ -895,9 +1042,14 @@ def main():
             {"campaignId": it["campaignId"], "link": it["link"],
              "region": it["region"], "name": it["storeName"],
              "offer": it["benefit"], "applicants": it["applicants"],
-             "recruit": it["recruit"]},
+             "recruit": it["recruit"],
+             "possibleDays": it["possibleDays"],
+             "contact": it["contact"],
+             "businessGuide": it["businessGuide"],
+             "keywords": it["keywords"]},
             status=it["status"], possible_time=it["possibleTime"],
             apply_end=it["applyEndAt"], review_end=it["reviewEndAt"],
+            impossible_days=it["impossibleDays"],
             applied_checked=(auth_state == "ok"))
         for it in items]
     print(f"강남맛집 전송 신청 {len(applied_items)}건·후보 {len(candidate_items)}건 "
