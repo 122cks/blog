@@ -107,14 +107,15 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "status": status,
         "region": c.get("region", ""),
         "storeName": c.get("name") or c.get("storeName", ""),
-        "benefit": c.get("offer") or c.get("benefit", ""),
+        "benefit": (c.get("offer") or c.get("benefit", "")).split("\n")[0].strip(),
         "possibleDays": c.get("possibleDays", ""),
         "possibleTime": possible_time,
         "impossibleDays": impossible_days,
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
         "contact": c.get("contact", ""),
-        "link": c.get("link", ""),
+        "link": c.get("link") or (f"{BASE_URL}/campaigns/{c['campaignId']}"
+                                  if c.get("campaignId") else ""),
         "campaignId": str(c.get("campaignId", "")),
         "businessGuide": c.get("businessGuide", ""),
         "keywords": c.get("keywords", ""),
@@ -148,7 +149,10 @@ def schedule_allowed(now):
 
 
 def clean(raw):
-    txt = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
+    raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw or "",
+                  flags=re.S | re.I)
+    raw = re.sub(r"<!--.*?-->", " ", raw, flags=re.S)
+    txt = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
     txt = re.sub(r"</p>|</div>|</li>|</tr>", "\n", txt, flags=re.I)
     txt = re.sub(r"<[^>]+>", " ", txt)
     lines = [re.sub(r"[ \t]+", " ", l).strip()
@@ -282,6 +286,74 @@ def extract_deadline(text, keywords):
         if m:
             return f"{int(m.group(1))}/{int(m.group(2))}"
     return ""
+
+DATE_PAT = r"(?:(\d{4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?"
+
+
+def _fmt_date(m):
+    return f"{int(m.group(2))}/{int(m.group(3))}"
+
+
+def extract_period_end(text, keywords):
+    """'신청기간 2026.12.15 ~ 12.21' 같은 기간 표기에서 끝 날짜를 뽑는다."""
+    for kw in keywords:
+        for m in re.finditer(re.escape(kw), text):
+            seg = text[m.start():m.start() + 80].split("\n")[0]
+            dates = list(re.finditer(DATE_PAT, seg))
+            if dates:
+                return _fmt_date(dates[-1])
+    return extract_deadline(text, keywords)
+
+
+def dday_to_date(dday):
+    """카드 D-Day 표기('D-Day', 'D-3', '3일 남음')를 신청 마감일로 바꾼다."""
+    t = (dday or "").strip()
+    days = None
+    if re.search(r"D\s*-\s*Day", t, re.I) or "오늘 마감" in t:
+        days = 0
+    else:
+        m = re.search(r"D\s*-\s*(\d+)", t, re.I) or re.search(r"(\d+)\s*일\s*남음", t)
+        if m:
+            days = int(m.group(1))
+    if days is None:
+        return ""
+    d = kst_now() + timedelta(days=days)
+    return f"{d.month}/{d.day}"
+
+
+def extract_offer_detail(text, fallback=""):
+    """상세 '제공내역' 라벨 뒤 내용을 뽑고, 없으면 카드 제공을 쓴다."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if re.search(r"제공\s*(내역|내용|혜택)", line):
+            rest = re.sub(r"^.*제공\s*(내역|내용|혜택)\s*[:：]?", "", line).strip()
+            parts = [rest] if rest else []
+            for nxt in lines[i + 1:i + 4]:
+                if re.search(r"(체험\s*가능|방문\s*가능|신청\s*기간|리뷰|캠페인\s*미션|키워드|예약)", nxt):
+                    break
+                parts.append(nxt)
+            offer = " ".join(parts).strip()
+            if offer:
+                return offer[:200]
+    return (fallback or "").split("\n")[0].strip()
+
+
+def extract_days(text, experience_time=""):
+    """체험 가능/불가 요일을 뽑는다."""
+    impossible = ""
+    m = re.search(r"((?:월|화|수|목|금|토|일)요일|주말|평일|공휴일)\s*(?:체험|방문)?\s*불가", text)
+    if m:
+        impossible = m.group(0).strip()
+    possible = ""
+    src = experience_time or ""
+    m = re.search(r"(매일|평일|주말|월\s*[~\-]\s*[일토금]|월,?\s*화[^\n]{0,15})", src)
+    if m:
+        possible = m.group(1).strip()
+    if not possible:
+        m = re.search(r"((?:월|화|수|목|금|토|일)(?:\s*[,·/]\s*(?:월|화|수|목|금|토|일))*\s*(?:요일)?\s*(?:체험|방문)\s*가능)", text)
+        if m:
+            possible = m.group(1).strip()
+    return possible, impossible
 
 
 def status_of(text):
@@ -436,12 +508,27 @@ def main():
         if STOP:
             break
         text = clean(detail)
-        c["experience_time"] = extract_deadline(
-            text, ["방문 시간", "체험 시간", "이용 시간", "운영 시간"]) or ""
-        m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
-        if m:
-            c["experience_time"] = m.group(1).strip()
-        c["review_deadline"] = extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+        c["offer"] = extract_offer_detail(text, c.get("offer", ""))
+        c["experience_time"] = ""
+        # 체험/방문 가능시간 라벨이 있는 줄을 우선한다(운영시간 오인 방지)
+        for line in text.splitlines():
+            if re.search(r"(체험|방문)\s*가능\s*시간|체험\s*시간|방문\s*시간", line):
+                seg = re.sub(r"^.*?(?:체험|방문)\s*(?:가능\s*)?시간\s*[:：]?", "", line).strip()
+                if re.search(r"\d{1,2}:\d{2}", seg) or re.search(r"(매일|평일|주말|월|화|수|목|금|토|일)", seg):
+                    c["experience_time"] = seg[:80]
+                    break
+        if not c["experience_time"]:
+            m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
+            if m:
+                c["experience_time"] = m.group(1).strip()
+        c["possibleDays"], c["impossibleDays"] = extract_days(
+            text, c["experience_time"])
+        c["apply_deadline"] = extract_period_end(
+            text, ["신청기간", "신청 기간", "모집기간", "모집 기간",
+                   "신청 마감", "모집 마감", "캠페인 신청"])
+        c["review_deadline"] = extract_period_end(
+            text, ["리뷰등록기간", "리뷰 등록 기간", "콘텐츠 등록 기간",
+                   "리뷰기간", "리뷰 기간", "리뷰 마감", "후기 마감"])
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{c['applicants'] / c['recruit']:.1f}대1 "
@@ -457,8 +544,11 @@ def main():
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("experience_time", ""),
-            apply_end=extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"]),
-            review_end=c.get("review_deadline", ""))
+            apply_end=(c.get("apply_deadline")
+                       or extract_deadline(c["text"], ["신청 마감", "모집 마감"])
+                       or dday_to_date(c.get("dday", ""))),
+            review_end=c.get("review_deadline", ""),
+            impossible_days=c.get("impossibleDays", ""))
         for c in ordered]
     # 중단 회차도 후보·상태를 보내 조회 기록에 남긴다(플랫폼 재요청 없음).
     send_webhook(session, applied_items, candidate_items,
