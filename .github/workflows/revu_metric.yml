@@ -1,0 +1,28 @@
+name: Sync Revu Metric to Sheet
+
+on:
+  schedule:
+    - cron: "10 22 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_revu:
+        description: '레뷰 지표 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Revu Metric
+        env:
+          REVU_FORCE_RUN: ${{ inputs.force_revu && '1' || '0' }}
+          REVU_AUTH: ${{ secrets.REVU_AUTH }}
+          REVU_METRIC_URL: ${{ vars.REVU_METRIC_URL }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python revu_metric_to_sheet.py
