@@ -1,0 +1,28 @@
+name: Sync Dinnerqueen to Sheet
+on:
+  schedule:
+    - cron: "0 20 * * 0-4"
+    - cron: "0 5 * * 1-5"
+    - cron: "0 23 * * 5,6"
+    - cron: "0 6 * * 6,0"
+  workflow_dispatch:
+    inputs:
+      force_dinnerqueen:
+        description: '디너의여왕 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Dinnerqueen
+        env:
+          DINNERQUEEN_FORCE_RUN: ${{ inputs.force_dinnerqueen && '1' || '0' }}
+          DINNERQUEEN_AUTH: ${{ secrets.DINNERQUEEN_AUTH }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python dinnerqueen_to_sheet.py
