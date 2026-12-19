@@ -1,0 +1,30 @@
+name: Sync Weu to Sheet
+
+on:
+  schedule:
+    - cron: "30 19 * * 0-4"
+    - cron: "30 4 * * 1-5"
+    - cron: "30 22 * * 5,6"
+    - cron: "30 5 * * 6,0"
+  workflow_dispatch:
+    inputs:
+      force_weu:
+        description: '위유 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Weu
+        env:
+          WEU_FORCE_RUN: ${{ inputs.force_weu && '1' || '0' }}
+          WEU_AUTH: ${{ secrets.WEU_AUTH }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python weu_to_sheet.py
