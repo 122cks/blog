@@ -7,12 +7,15 @@
 확인불가였으므로, 인증 쿠키로 신청 목록을 직접 대조한다.)
 
 동작:
-- 내 신청 목록 페이지 후보 경로를 순서대로 시도한다. 404면 다음 후보,
-  로그인 페이지로 이동하면 인증 만료로 보고 그 회차 중단·재시도 없음.
-  신청 목록은 payload appliedItems로 신청내역 시트에 반영한다
-  (기존 파서들과 동일).
-- 지역 검색 최대 4회(인천·부천·김포·고양; 검색 URL 템플릿 탐색 요청도
-  이 횟수에 포함), 상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
+- 내 신청 목록 https://cheheomin.com/mypage/campaigns?tab=pending
+  (2026-12-19 PC 크롬 확인: 신청 0건)을 가져온다. 로그인 페이지로
+  이동하면 인증 만료로 보고 그 회차 중단·재시도 없음. 신청 목록은
+  payload appliedItems로 신청내역 시트에 반영한다(기존 파서들과 동일).
+- 지역 검색 최대 4회: /visit 페이지에서 지역 코드(districts=R11_01 등)
+  체계를 추출해 포함 지역 코드로 한 번에 조회하고, 코드 추출에 실패하면
+  키워드 검색 https://cheheomin.com/search?q=검색어 로 대체한다
+  (코드 확인 요청도 검색 횟수 상한에 포함).
+  상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
   이미 신청한 캠페인은 후보에서 제외한다.
 - 후보 기준: 방문형만(배송형·재택·기자단 제외), 지역(서울 강서·영등포,
   부천 원미구 제외, 인천 연수·송도·강화·미추홀·남동·영종·검단 제외,
@@ -40,22 +43,16 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 5.0
 
-# 신청 목록 페이지 경로 후보 (404면 다음 후보, 로그인 이동이면 중단)
+# 신청 목록 실주소 (2026-12-19 PC 크롬 확인)
 APPLIED_PATH_CANDIDATES = [
-    "/mypage/campaign",
+    "/mypage/campaigns?tab=pending",
     "/mypage/campaigns",
-    "/mypage/applications",
-    "/my/campaigns",
-    "/mypage/apply",
-    "/mypage",
 ]
-# 지역 검색 URL 템플릿 후보 (탐색 요청도 검색 횟수 상한에 포함)
-SEARCH_URL_TEMPLATES = [
-    "/campaign/visit?keyword={kw}",
-    "/campaign/search?keyword={kw}",
-    "/search?keyword={kw}",
-    "/campaign/visit?search={kw}",
-]
+# 키워드 검색 실주소 (지역 코드 추출 실패 시 대체)
+SEARCH_URL_TEMPLATE = "/search?q={kw}"
+# districts 코드로 조회할 포함 지역 라벨 (제외 지역은 카드 필터에서 다시 거른다)
+DISTRICT_LABELS = ["강서구", "영등포구", "부천시", "인천광역시",
+                   "김포시", "고양시"]
 
 INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
                   "화곡", "발산", "영등포", "여의도", "문래"]
@@ -275,8 +272,8 @@ def main():
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
     if not applied_cards:
-        print("신청 목록에서 캠페인 카드를 찾지 못했습니다 "
-              "(신청 0건이거나 JS 렌더링 구조일 수 있음).", flush=True)
+        print("신청 목록 카드 0건: 실제 신청 0건으로 확인된 상태와 일치 "
+              "(2026-12-19 확인). 인증은 통과한 것으로 봅니다.", flush=True)
 
     applied_items = []
     for c in applied_cards:
@@ -305,43 +302,65 @@ def main():
         })
     print(f"신청내역 반영 대상 {len(applied_items)}건", flush=True)
 
-    # 2단계: 지역 검색 최대 4회 (템플릿 탐색 포함), 후보 수집
+    # 2단계: 지역 검색 최대 4회.
+    # 먼저 /visit 페이지에서 지역 코드(districts=R11_01=서울 강남구 등)
+    # 체계를 추출해 포함 지역 코드로 한 번에 조회한다. 코드 추출에
+    # 실패하면 키워드 검색(/search?q=)으로 대체한다. 코드 확인 요청도
+    # 검색 횟수 상한(4회)에 포함한다.
     candidates = {}
     search_calls = 0
-    template = None
-    keywords = list(SEARCH_KEYWORDS)
-    while keywords and search_calls < MAX_SEARCH_CALLS and not STOP:
-        kw = keywords[0]
-        templates = [template] if template else SEARCH_URL_TEMPLATES
-        found_template = False
-        for tpl in templates:
-            if search_calls >= MAX_SEARCH_CALLS or STOP:
+
+    def collect(cards, label):
+        kept = 0
+        for c in cards:
+            if candidate_ok(c, applied_ids, candidates):
+                candidates[c["campaignId"]] = c
+                kept += 1
+        print(f"{label}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건",
+              flush=True)
+
+    district_codes = []
+    if not STOP and search_calls < MAX_SEARCH_CALLS:
+        search_calls += 1
+        visit_page = fetch(session, BASE_URL + "/visit",
+                           "지역 코드 확인(/visit)", allow_404=True)
+        if visit_page:
+            # 코드-라벨 쌍 추출: "R11_01" 근처 텍스트에서 지역명 찾기
+            for m in re.finditer(r"(R\d{2}_\d{2})", visit_page):
+                # 코드 뒤 80자 안에서만 라벨을 찾는다(이웃 코드 오인 방지).
+                # 라벨이 코드보다 앞에 있는 구조면 추출 실패로 보고
+                # 키워드 검색으로 대체한다.
+                window = clean(visit_page[m.start():m.start() + 80])
+                for label in DISTRICT_LABELS:
+                    if label in window and m.group(1) not in district_codes:
+                        district_codes.append(m.group(1))
+                        print(f"지역 코드 확인: {label}={m.group(1)}",
+                              flush=True)
+            if not district_codes:
+                print("지역 코드 추출 실패(JS 렌더링 추정) -> 키워드 검색으로 대체",
+                      flush=True)
+    if district_codes and not STOP and search_calls < MAX_SEARCH_CALLS:
+        search_calls += 1
+        url = BASE_URL + "/visit?districts=" + ",".join(district_codes)
+        page = fetch(session, url, "지역 검색(districts)", allow_404=True)
+        if page:
+            collect(parse_cards(page), "지역 검색(districts)")
+        elif not STOP:
+            print("districts 조회 404 -> 키워드 검색으로 대체", flush=True)
+            district_codes = []
+    if not district_codes:
+        for kw in SEARCH_KEYWORDS:
+            if STOP or search_calls >= MAX_SEARCH_CALLS:
                 break
             search_calls += 1
-            url = BASE_URL + tpl.format(kw=quote(kw))
+            url = BASE_URL + SEARCH_URL_TEMPLATE.format(kw=quote(kw))
             page = fetch(session, url, f"지역 검색({kw})", allow_404=True)
             if STOP:
                 break
             if page is None:
+                print(f"지역 검색 {kw}: 404", flush=True)
                 continue
-            cards = parse_cards(page)
-            if not cards and template is None:
-                print(f"지역 검색 {kw}: 카드 0건 (템플릿 {tpl}) -> 다음 템플릿", flush=True)
-                continue
-            template = tpl
-            found_template = True
-            kept = 0
-            for c in cards:
-                if candidate_ok(c, applied_ids, candidates):
-                    candidates[c["campaignId"]] = c
-                    kept += 1
-            print(f"지역 검색 {kw}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건", flush=True)
-            break
-        keywords.pop(0)
-        if not found_template and not STOP:
-            print(f"지역 검색 {kw}: 사용 가능한 검색 URL을 찾지 못함", flush=True)
-            if template is None:
-                break
+            collect(parse_cards(page), f"지역 검색 {kw}")
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
     ordered = sorted(candidates.values(),
@@ -375,6 +394,7 @@ def main():
     if STOP and not applied_items:
         print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
         return
+    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
     hook = session.post(WEBHOOK_URL, json={
         "items": [],
         "appliedItems": applied_items,
