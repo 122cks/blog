@@ -11,7 +11,7 @@ Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
   https://4blog.net/user/campaigns/, 키워드 검색 https://4blog.net/?search=검색어.
   로그인 페이지로 이동하면 인증 만료로 보고 즉시 중단한다.
 - 지역 목록 최대 4회(인천/부천·강서/목동/양천·구로/영등포·경기북부),
-  상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
+  상세는 신규 후보만 최대 8건, 요청 간격 최소 8초.
   목록 카드에는 신청자수가 없어 상세에서 신청/모집 인원을 확인한 뒤
   경쟁률 5:1 이상 또는 신청 300명 이상인 방문형 블로그 캠페인만 후보로 남긴다.
   이미 신청한 캠페인은 후보에서 제외한다.
@@ -35,7 +35,7 @@ AUTH_RAW = os.environ.get("FOURBLOG_AUTH", "").strip()
 SCHEDULE_TIMES_KST = {(10, 45), (19, 45)}
 SCHEDULE_WINDOW_MINUTES = 10
 MAX_DETAIL_CALLS = 8
-REQUEST_DELAY = 5.0
+REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게
 
 # 내 신청 목록 경로 후보 (마이페이지 > 내 캠페인 > 참여중 캠페인)
 APPLIED_PATH_CANDIDATES = [
@@ -96,6 +96,19 @@ def is_login_page(final_url, text):
     return 'type="password"' in text and "로그아웃" not in text
 
 
+def stop_timeout(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
+          "-> 서버 지연으로 이번 회차 중단", flush=True)
+
+
+def stop_fail(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+
+
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음.
     allow_404면 404에서 STOP 없이 None 반환(경로 후보 탐색용)."""
@@ -106,12 +119,25 @@ def fetch(session, url, label, allow_404=False):
     wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
-    try:
-        res = session.get(url, timeout=30, allow_redirects=True)
-    except Exception as exc:
-        STOP = True
-        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단, 재시도 없음", flush=True)
-        return ""
+    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃이면 충분히
+    # 쉰 뒤 같은 회차에서 1회만 다시 시도하고, 그래도 안 되면 중단.
+    # 429·제한·캡차는 아래 상태/문구 검사에서 즉시 중단(재시도 없음).
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> "
+                      "서버 지연으로 보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            stop_timeout(label, exc)
+            return ""
+        except Exception as exc:
+            stop_fail(label, exc)
+            return ""
     LAST_REQUEST_AT = time.time()
     if res.status_code == 404 and allow_404:
         print(f"{label} HTTP 404 -> 다음 경로 후보로", flush=True)
