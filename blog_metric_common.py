@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""블로그 지수 지표 수집 공통 모듈 (2026-12-20 추가).
+
+플랫폼별 전용 스크립트(ohmyblog_metric_to_sheet.py 등)가 이 모듈을
+import해 주 1회 지표 페이지 1회만 조회하고, 결과를 체험단 시트
+웹훅으로 metricItems/detailItems/parseStatus 형태로 전송한다.
+'블로그 지표' 시트 반영과 변동 계산은 앱스크립트 metricItems 처리가
+담당하고, 세부 지수(detailItems)는 항목명·값 쌍으로 함께 보낸다.
+
+인증: 사용자가 로그인 후 복사한 Cookie 값을 저장소 비밀값
+(OHMYBLOG_AUTH 등)으로 받아 Cookie 헤더로만 사용한다. 티블처럼
+토큰 인증 가능성이 있는 곳은 값이 'Bearer ...'로 시작하거나
+'='가 없는 토큰 형태면 Authorization 헤더로 보낸다.
+값은 코드·로그에 남기지 않고 쿠키 이름만 로그에 남긴다.
+지표 페이지 주소가 확인되지 않은 플랫폼(파블로체험단·티블)은
+환경변수(PAVLOVU_METRIC_URL·TBLE_METRIC_URL)로 주소를 받아야 하며,
+미설정이면 추측 경로에 접속하지 않고 config_missing parseStatus만
+전송하고 중단한다. 쿠키 유출 방지를 위해 지표 URL 호스트가 해당
+플랫폼 도메인이 아니면 요청하지 않는다.
+
+제한 규칙(전 플랫폼 공통):
+- 주 1회 배정 요일·시각 창(10분) 또는 강제 실행(*_FORCE_RUN=1)에서만
+  지표 페이지 1회 조회. 오마이블로그는 하루 3회 제한이 있어
+  주 1회로 하루 1회 이하를 지킨다(강제 실행도 하루 1회 이하로 쓸 것).
+- 타임아웃 연결 15초·응답 90초, 타임아웃만 30초 대기 후 1회 재시도.
+- 403/429/406·제한·캡차 문구는 즉시 중단·재시도 없음.
+- 요청 간격 최소 8초(지표 조회는 1회뿐이라 실질적으로 웹훅과 분리).
+- 지표 문구를 못 찾으면 값을 지어내지 않고 not_found로 로그만 남긴다.
+"""
+import html
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
+
+import requests
+
+WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
+REQUEST_DELAY = 8.0
+SCHEDULE_WINDOW_MINUTES = 10
+RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
+                       "captcha", "Too Many Requests", "접근이 제한",
+                       "일시적으로 제한"]
+LOGIN_MARKERS = ["/login", "/signin", "/sign-in", "auth/login"]
+GRADE_WORDS = ["BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND",
+               "VIP", "VVIP", "BASIC", "PREMIUM", "브론즈", "실버",
+               "골드", "플래티넘", "다이아몬드"]
+
+
+def kst_now():
+    return datetime.now(timezone(timedelta(hours=9)))
+
+
+def clean(raw):
+    txt = re.sub(r"<script.*?</script>", " ", raw or "", flags=re.I | re.S)
+    txt = re.sub(r"<style.*?</style>", " ", txt, flags=re.I | re.S)
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
+    txt = re.sub(r"</p>|</div>|</li>|</tr>|</a>|</span>|</h\d>", "\n",
+                 txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    lines = [re.sub(r"[ \t]+", " ", l).strip()
+             for l in html.unescape(txt).splitlines()]
+    return "\n".join(l for l in lines if l).strip()
+
+
+def _num(raw):
+    try:
+        v = float(str(raw).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    return int(v) if v == int(v) else v
+
+
+def label_number(text, labels, max_value=None):
+    """'라벨 [:] 숫자' 또는 '숫자 라벨' 형태에서 값을 찾는다.
+
+    '500점 만점' 같은 만점 설명, '0~100' 같은 범위 설명 숫자는
+    사용자 값으로 오인하지 않도록 건너뛴다.
+    """
+    for label in labels:
+        pat = re.compile(re.escape(label) + r"\s*[:：]?\s*([\d,]+(?:\.\d+)?)")
+        for m in pat.finditer(text):
+            tail = text[m.end():m.end() + 12]
+            if re.match(r"\s*점?\s*만점", tail) \
+                    or tail.lstrip().startswith(("~", "-", "–")):
+                continue
+            v = _num(m.group(1))
+            if v is None or (max_value is not None and v > max_value):
+                continue
+            return v
+        pat2 = re.compile(r"([\d,]+(?:\.\d+)?)\s*(?:점\s*)?" + re.escape(label))
+        for m in pat2.finditer(text):
+            head = text[max(0, m.start() - 12):m.start()]
+            if "만점" in head:
+                continue
+            # '이전항목값 라벨 실제값' 형태면 앞 숫자는 이전 항목 값이다.
+            if re.match(r"\s*[:：]?\s*[\d,]", text[m.end():m.end() + 8]):
+                continue
+            v = _num(m.group(1))
+            if v is None or (max_value is not None and v > max_value):
+                continue
+            return v
+    return None
+
+
+def json_number(raw, keys, max_value=None):
+    """페이지 원문(JSON 포함)에서 키 이름으로 숫자 값을 찾는다."""
+    for key in keys:
+        m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?([\d,]+(?:\.\d+)?)',
+                      raw or "")
+        if m:
+            v = _num(m.group(1))
+            if v is not None and (max_value is None or v <= max_value):
+                return v
+    return None
+
+
+def context_grade(text):
+    """등급 단어(BRONZE/SILVER 등)를 등급 문맥 근처에서만 찾는다.
+
+    등급표에 모든 등급이 나열된 페이지를 사용자 등급으로 오인하지
+    않도록 '등급/멤버십/회원' 문맥이 가까이 있는 경우만 인정한다.
+    """
+    for word in GRADE_WORDS:
+        for m in re.finditer(re.escape(word), text, flags=re.I):
+            window = text[max(0, m.start() - 40):m.end() + 40]
+            if any(k in window for k in ("등급", "멤버십", "회원", "내 등급",
+                                         "현재", "마이페이지")):
+                return m.group(0).upper() if word.isascii() else m.group(0)
+    return ""
+
+
+def labelled_grade(text):
+    """'등급: X' / '내 등급 X' 형태의 등급 표기를 찾는다."""
+    m = re.search(r"(?:내|현재|회원|블로그|멤버십)?\s*등급\s*[:：]\s*"
+                  r"([A-Za-z][A-Za-z+]{0,14}|\d+\s*단계|[가-힣]{1,8})", text)
+    if m:
+        g = m.group(1).strip()
+        if g not in ("안내", "기준", "혜택", "조건", "표", "별"):
+            return g.replace(" ", "")
+    m = re.search(r"(\d+)\s*단계\s*(?:등급)?\s*(?:입니다|이에요|예요)", text)
+    if m:
+        return f"{m.group(1)}단계"
+    return ""
+
+
+def metric_item(cfg, now, source_url, grade="", blog_index=None,
+                total_score=None, exposure_score=None, visitors=None,
+                neighbors=None, daily_visitors=None, note="",
+                index_score=None):
+    return {
+        "platform": cfg["platform"],
+        "date": now.strftime("%Y-%m-%d"),
+        "grade": grade or "",
+        "localPercentile": "",
+        "overallPercentile": "",
+        "exposureScore": exposure_score if exposure_score is not None else "",
+        "visitors": visitors if visitors is not None else "",
+        "neighbors": neighbors if neighbors is not None else "",
+        "totalScore": total_score if total_score is not None else "",
+        "blogIndex": blog_index if blog_index is not None else "",
+        "dailyVisitors": daily_visitors if daily_visitors is not None else "",
+        "indexScore": index_score if index_score is not None else "",
+        "note": note,
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": source_url,
+    }
+
+
+def detail_items(cfg, now, source_url, pairs):
+    """(항목명, 값) 쌍 목록을 detailItems 형태로 만든다. 값 없는 항목 제외."""
+    out = []
+    for pair in pairs:
+        name, value = pair[0], pair[1]
+        unit = pair[2] if len(pair) > 2 else ""
+        if value is None or value == "":
+            continue
+        out.append({
+            "platform": cfg["platform"],
+            "date": now.strftime("%Y-%m-%d"),
+            "name": name,
+            "value": value,
+            "unit": unit,
+            "lowerIsBetter": False,
+            "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+            "sourceUrl": source_url,
+        })
+    return out
+
+
+# ---------------- 플랫폼별 추출 (확인된 지표만, 추측 금지) ----------------
+
+def extract_ohmyblog(cfg, text, raw, now, url):
+    """오마이블로그: 지수 0~100 + 7단계 등급(2026-12-20 확인)."""
+    index = label_number(text, ["블로그 지수", "블로그지수", "내 지수",
+                                "현재 지수", "종합 지수", "지수"],
+                         max_value=100)
+    if index is None:
+        index = json_number(raw, ["blogScore", "blogIndex", "score", "index"],
+                            max_value=100)
+    grade = labelled_grade(text)
+    if index is None and not grade:
+        return None, []
+    item = metric_item(cfg, now, url, grade=grade, index_score=index,
+                       note="지수 0~100·7단계 등급, 하루 3회 제한이라 주 1회 조회")
+    return item, detail_items(cfg, now, url, [("블로그지수", index, "점")])
+
+
+def extract_pavlovu(cfg, text, raw, now, url):
+    """파블로체험단: 채널·매너(500점 만점)·활동·콘텐츠 지수."""
+    specs = [("채널지수", ["채널 지수", "채널지수"],
+              ["channelScore", "channelIndex"], None),
+             ("매너지수", ["매너 지수", "매너지수"],
+              ["mannerScore", "mannerIndex"], 500),
+             ("활동지수", ["활동 지수", "활동지수"],
+              ["activityScore", "activityIndex"], None),
+             ("콘텐츠지수", ["콘텐츠 지수", "콘텐츠지수"],
+              ["contentScore", "contentIndex", "contentsScore"], None)]
+    pairs = []
+    for name, labels, keys, cap in specs:
+        v = label_number(text, labels, max_value=cap)
+        if v is None:
+            v = json_number(raw, keys, max_value=cap)
+        pairs.append((name, v))
+    found = [v for _, v in pairs if v is not None]
+    if not found:
+        return None, []
+    # 세부 4개가 모두 있을 때만 합계를 총점으로 기록한다(부분 합계 금지).
+    total = sum(found) if len(found) == len(pairs) else None
+    item = metric_item(
+        cfg, now, url, grade=labelled_grade(text) or context_grade(text),
+        total_score=total,
+        note="채널·매너(500점 만점)·활동·콘텐츠 지수, 세부값은 detailItems"
+             + ("" if total is not None else " (일부만 확인돼 총점 미기록)"))
+    return item, detail_items(cfg, now, url,
+                              [(n, v, "점") for n, v in pairs])
+
+
+def extract_tble(cfg, text, raw, now, url):
+    """티블: 마이데이터 존재만 2차 출처로 확인돼 라벨 있는 값만 추출."""
+    index = label_number(text, ["블로그 지수", "블로그지수", "지수"])
+    if index is None:
+        index = json_number(raw, ["blogScore", "blogIndex", "score", "index"])
+    total = label_number(text, ["총점", "종합 점수", "종합점수"])
+    grade = labelled_grade(text) or context_grade(text)
+    visitors = label_number(text, ["방문자 수", "방문자수", "방문자"])
+    neighbors = label_number(text, ["이웃 수", "이웃수"])
+    if index is None and total is None and not grade:
+        return None, []
+    item = metric_item(cfg, now, url, grade=grade, index_score=index,
+                       total_score=total, visitors=visitors,
+                       neighbors=neighbors,
+                       note="마이데이터 지표(페이지 구조 미검증, 라벨 추출)")
+    return item, detail_items(cfg, now, url,
+                              [("블로그지수", index), ("총점", total),
+                               ("방문자", visitors), ("이웃수", neighbors)])
+
+
+def extract_bqueens(cfg, text, raw, now, url):
+    """뷰티의여왕: 디너의여왕 통합 계정, 멤버십 등급."""
+    grade = labelled_grade(text) or context_grade(text)
+    if not grade:
+        return None, []
+    item = metric_item(cfg, now, url, grade=grade,
+                       note="멤버십 등급(디너의여왕 통합 계정)")
+    return item, []
+
+
+def extract_revu(cfg, text, raw, now, url):
+    """레뷰: 등급(SILVER 등) 중심. JS 렌더링이라 원문 JSON도 함께 본다."""
+    grade = labelled_grade(text) or context_grade(text)
+    if not grade:
+        m = re.search(r'"(?:grade|level|tier|membershipGrade)"\s*:\s*'
+                      r'"([A-Za-z]{2,15})"', raw or "")
+        grade = m.group(1).upper() if m else ""
+    exposure = label_number(text, ["노출 점수", "노출점수"])
+    visitors = label_number(text, ["방문자 수", "방문자수", "방문자"])
+    neighbors = label_number(text, ["이웃 수", "이웃수"])
+    if not grade and exposure is None and visitors is None:
+        return None, []
+    item = metric_item(cfg, now, url, grade=grade,
+                       exposure_score=exposure, visitors=visitors,
+                       neighbors=neighbors,
+                       note="마이페이지 대시보드 등급(직접 요청 차단 이력 있어 "
+                            "406 시 즉시 중단)")
+    return item, detail_items(cfg, now, url,
+                              [("노출점수", exposure), ("방문자", visitors),
+                               ("이웃수", neighbors)])
+
+
+EXTRACTORS = {
+    "ohmyblog": extract_ohmyblog,
+    "pavlovu": extract_pavlovu,
+    "tble": extract_tble,
+    "bqueens": extract_bqueens,
+    "revu": extract_revu,
+}
+
+
+# ---------------- 실행 공통 ----------------
+
+class MetricRunner:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.started_at = ""
+        self.stop_kind = ""
+        self.stop_reason = ""
+        self.last_request_at = 0.0
+        self.requests_made = 0
+
+    def mark_stop(self, kind, reason):
+        if not self.stop_kind:
+            self.stop_kind, self.stop_reason = kind, reason
+
+    def parse_status(self, status=None, reason="", counts=None):
+        return {
+            "platform": self.cfg["platform"],
+            "status": status or self.stop_kind or "ok",
+            "reason": (reason or self.stop_reason)[:300],
+            "startedAt": self.started_at,
+            "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+            "forced": os.environ.get(self.cfg["force_env"], "").strip() == "1",
+            "counts": counts or {},
+        }
+
+    def send_webhook(self, metric_items, details, status=None, reason="",
+                     counts=None):
+        merged = {"applied": 0, "candidates": 0,
+                  "metricItems": len(metric_items),
+                  "detailItems": len(details),
+                  "metricRequests": self.requests_made}
+        merged.update(counts or {})
+        # 인증 헤더가 웹훅으로 새지 않도록 새 요청으로만 보낸다.
+        hook = requests.post(WEBHOOK_URL, json={
+            "items": [],
+            "appliedItems": [],
+            "candidateItems": [],
+            "metricItems": metric_items,
+            "detailItems": details,
+            "removedAppliedIds": [],
+            "parseStatus": self.parse_status(status, reason, merged),
+        }, timeout=30)
+        hook.raise_for_status()
+        print("시트 반영 결과:", hook.text[:500], flush=True)
+
+    def schedule_allowed(self, now):
+        if os.environ.get(self.cfg["force_env"], "").strip() == "1":
+            return True, f"KST {now:%Y-%m-%d %H:%M} 강제 실행(수동 검증)"
+        weekday, hour, minute = self.cfg["schedule_kst"]
+        mins = now.hour * 60 + now.minute
+        start = hour * 60 + minute
+        if now.weekday() == weekday and start <= mins < start + SCHEDULE_WINDOW_MINUTES:
+            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 (주 1회 지표 조회)"
+        return False, (f"KST {now:%Y-%m-%d %H:%M} (허용: 요일 {weekday} "
+                       f"{hour:02d}:{minute:02d}부터 {SCHEDULE_WINDOW_MINUTES}분)")
+
+    def fetch_once(self, session, url, label):
+        """지표 페이지 1회 조회. 타임아웃만 30초 대기 후 1회 재시도,
+        403/429/406·제한·캡차는 즉시 중단·재시도 없음."""
+        wait = REQUEST_DELAY - (time.time() - self.last_request_at)
+        if self.last_request_at and wait > 0:
+            time.sleep(wait)
+        res = None
+        for attempt in (1, 2):
+            try:
+                self.requests_made += 1
+                res = session.get(url, timeout=(15, 90), allow_redirects=True)
+                break
+            except requests.Timeout as exc:
+                if attempt == 1:
+                    print(f"{label} 타임아웃({type(exc).__name__}) -> 30초 "
+                          "기다린 뒤 1회만 재시도", flush=True)
+                    time.sleep(30)
+                    continue
+                self.mark_stop("timeout", f"{label} 타임아웃 재시도 후에도 실패")
+                print(f"{label} 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
+                return ""
+            except Exception as exc:
+                self.mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
+                print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+                return ""
+        self.last_request_at = time.time()
+        if res.status_code != 200:
+            kind = "restricted" if res.status_code in (403, 429, 406) else "error"
+            self.mark_stop(kind, f"{label} HTTP {res.status_code}")
+            print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음",
+                  flush=True)
+            return ""
+        final = res.url or ""
+        final_path = urlparse(final).path or "/"
+        if any(m in final for m in LOGIN_MARKERS):
+            self.mark_stop("auth_expired",
+                           f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
+            print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
+                  f"{self.cfg['auth_env']} 값을 갱신해 주세요.", flush=True)
+            return ""
+        if self.cfg.get("home_redirect_means_logout") and final_path == "/":
+            self.mark_stop("auth_expired",
+                           f"{label} 홈으로 리다이렉트 -> 비로그인 상태 추정")
+            print(f"{label} 홈으로 리다이렉트 -> 비로그인 추정, 중단. "
+                  f"{self.cfg['auth_env']} 값을 갱신해 주세요.", flush=True)
+            return ""
+        for phrase in RESTRICTION_PHRASES:
+            if phrase.lower() in res.text.lower():
+                self.mark_stop("restricted", f"{label} 제한/캡차 문구('{phrase}')")
+                print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
+                      flush=True)
+                return ""
+        res.encoding = res.apparent_encoding or "utf-8"
+        return res.text
+
+    def run(self):
+        cfg = self.cfg
+        now = kst_now()
+        self.started_at = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
+        allowed, reason = self.schedule_allowed(now)
+        if not allowed:
+            print(f"{cfg['platform']} 지표 스케줄 실행 건너뜀 ({reason})",
+                  flush=True)
+            return
+        if not WEBHOOK_URL:
+            print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.",
+                  flush=True)
+            return
+        auth_raw = os.environ.get(cfg["auth_env"], "").strip()
+        url = os.environ.get(cfg["url_env"], "").strip() or cfg.get("default_url", "")
+        missing = []
+        if not auth_raw:
+            missing.append(cfg["auth_env"])
+        if not url:
+            missing.append(cfg["url_env"])
+        if missing:
+            names = "·".join(missing)
+            print(f"{names} 미설정 -> 접속하지 않고 config_missing만 전송",
+                  flush=True)
+            self.send_webhook([], [], status="config_missing",
+                              reason=f"{names} 미설정(지표 주소·인증 확인 필요)")
+            return
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in cfg["hosts"]:
+            print(f"지표 URL 호스트가 {cfg['platform']} 도메인이 아니어서 "
+                  "인증 정보를 보내지 않고 중단합니다.", flush=True)
+            self.send_webhook([], [], status="config_missing",
+                              reason=f"{cfg['url_env']} 호스트가 플랫폼 도메인과 다름")
+            return
+
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/159.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Referer": f"https://{parsed.hostname}/",
+        })
+        auth = auth_raw
+        for prefix in ("cookie:", "Cookie:"):
+            if auth.startswith(prefix):
+                auth = auth[len(prefix):].strip()
+                break
+        if auth.lower().startswith("bearer "):
+            session.headers["Authorization"] = auth
+            print(f"{cfg['auth_env']} 토큰 인증 사용(값 비표시)", flush=True)
+        elif "=" in auth:
+            names = [p.split("=", 1)[0].strip()
+                     for p in auth.split(";") if "=" in p]
+            session.headers["Cookie"] = auth
+            print(f"{cfg['auth_env']} 쿠키 이름 {len(names)}개: "
+                  f"{', '.join(names)}", flush=True)
+        else:
+            # '=' 없는 값은 토큰으로 보고 Authorization으로만 보낸다(티블 등).
+            session.headers["Authorization"] = f"Bearer {auth}"
+            print(f"{cfg['auth_env']} 토큰 인증 사용(값 비표시)", flush=True)
+
+        page = self.fetch_once(session, url, f"{cfg['platform']} 지표")
+        if not page:
+            self.send_webhook([], [])
+            return
+        item, details = EXTRACTORS[cfg["key"]](
+            cfg, clean(page), page, now, url)
+        if item is None:
+            print(f"{cfg['platform']} 지표 문구 미발견 -> 확인 불가로 기록 "
+                  "(로그인 상태·페이지 구조 확인 필요)", flush=True)
+            self.send_webhook([], [], status="not_found",
+                              reason="지표 문구 미발견(페이지 구조·로그인 상태 확인 필요)")
+            return
+        print(f"{cfg['platform']} 지표: 등급={item['grade'] or '-'} "
+              f"지수={item['indexScore']} 총점={item['totalScore']} "
+              f"세부 {len(details)}건", flush=True)
+        self.send_webhook([item], details)
+
+
+def run_metric(cfg):
+    MetricRunner(cfg).run()
