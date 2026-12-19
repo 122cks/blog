@@ -15,6 +15,10 @@
  *      result.candidateUpdated = parserResult.candidateUpdated;
  *      result.candidateSkipped = parserResult.candidateSkipped;
  *      result.parseStatusAppended = parserResult.parseStatusAppended;
+ *      result.metricAdded = parserResult.metricAdded;
+ *      result.metricUpdated = parserResult.metricUpdated;
+ *      result.metricUnchanged = parserResult.metricUnchanged;
+ *      result.metricChanges = parserResult.metricChanges;
  *      if (parserResult.parserError) result.parserError = parserResult.parserError;
  *
  * candidateItems/parseStatus가 없는 기존 payload(메일 파서 등)는
@@ -26,6 +30,8 @@
 var PARSER_SPREADSHEET_ID_ = '1Vm03UmrWKYahP4a6pQ1CXRUTgogfr4TTJMC-d1ZJnC0';
 var PARSER_CANDIDATE_SHEET_ = '후보 상태';
 var PARSER_LOG_SHEET_ = '조회 기록';
+var PARSER_METRIC_SHEET_ = '블로그 지표';
+var PARSER_METRIC_HEADERS_ = ['날짜','플랫폼','등급','로컬 상위%','전체 상위%','노출점수','방문자','이웃수','총점','블지수','일방문자','변동','비고','확인 일시','출처 링크'];
 var PARSER_TZ_ = 'Asia/Seoul';
 
 // '후보 상태'에 없으면 뒤쪽에 자동 추가하는 열 (기존 A~O 열은 건드리지 않음)
@@ -41,13 +47,18 @@ function handleParserPayload_(data) {
     candidateSkipped: 0,
     parseStatusAppended: 0,
     parseStatusDuplicate: 0,
+    metricAdded: 0,
+    metricUpdated: 0,
+    metricUnchanged: 0,
+    metricChanges: [],
     parserError: ''
   };
   if (!data || typeof data !== 'object') return result;
 
   var hasCandidates = Array.isArray(data.candidateItems);
   var hasStatus = !!(data.parseStatus && typeof data.parseStatus === 'object');
-  if (!hasCandidates && !hasStatus) return result;
+  var hasMetrics = Array.isArray(data.metricItems) && data.metricItems.length > 0;
+  if (!hasCandidates && !hasStatus && !hasMetrics) return result;
 
   var lock = null;
   try {
@@ -64,6 +75,13 @@ function handleParserPayload_(data) {
       result.candidateAdded = c.added;
       result.candidateUpdated = c.updated;
       result.candidateSkipped = c.skipped;
+    }
+    if (hasMetrics) {
+      var m = upsertParserMetrics_(ss, data.metricItems);
+      result.metricAdded = m.added;
+      result.metricUpdated = m.updated;
+      result.metricUnchanged = m.unchanged;
+      result.metricChanges = m.changes;
     }
     if (hasStatus) {
       var p = appendParserStatus_(ss, data.parseStatus, result);
@@ -265,6 +283,95 @@ function parserIdFromLink_(link) {
   var path = String(link).split('?')[0].replace(/\/$/, '');
   var m = path.match(/(\d{3,})$/);
   return m ? m[1] : '';
+}
+
+
+/* ---------------- metricItems -> '블로그 지표' 플랫폼별 기록 ----------------
+ * 같은 플랫폼 마지막 행과 비교해 값이 바뀐 경우에만 새 행을 추가한다.
+ * 같은 날짜 행이 있으면 그 행을 갱신한다. 변동 열에 이전 값 대비 변화를 적는다.
+ */
+function upsertParserMetrics_(ss, items) {
+  var sheet = ss.getSheetByName(PARSER_METRIC_SHEET_);
+  if (!sheet) {
+    sheet = ss.insertSheet(PARSER_METRIC_SHEET_);
+    sheet.getRange(1, 1, 1, PARSER_METRIC_HEADERS_.length)
+      .setValues([PARSER_METRIC_HEADERS_]);
+  }
+  var headers = parserEnsureHeaders_(sheet, PARSER_METRIC_HEADERS_);
+  var col = parserHeaderMap_(headers);
+  var width = headers.length;
+  var lastRow = sheet.getLastRow();
+  var rows = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
+  var fields = [
+    ['등급', 'grade', false], ['로컬 상위%', 'localPercentile', true],
+    ['전체 상위%', 'overallPercentile', true], ['노출점수', 'exposureScore', false],
+    ['방문자', 'visitors', false], ['이웃수', 'neighbors', false],
+    ['총점', 'totalScore', false], ['블지수', 'blogIndex', false],
+    ['일방문자', 'dailyVisitors', false]
+  ];
+  var added = 0, updated = 0, unchanged = 0, changes = [];
+  items.forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    var platform = parserText_(item.platform);
+    if (!platform) return;
+    var date = parserDateOnly_(item.date) ||
+      Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd');
+    // 마지막 행(같은 플랫폼) 찾기
+    var prevIdx = -1;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (parserText_(rows[i][col['플랫폼']]) === platform) { prevIdx = i; break; }
+    }
+    var prev = prevIdx >= 0 ? rows[prevIdx] : null;
+    var diffs = [];
+    var hasValue = false;
+    fields.forEach(function (f) {
+      var v = item[f[1]];
+      if (v === '' || v === null || v === undefined) return;
+      hasValue = true;
+      if (!prev) return;
+      var old = prev[col[f[0]]];
+      if (old === '' || old === null || old === undefined) {
+        diffs.push(f[0] + ' ' + v + ' (신규)');
+      } else if (String(old) !== String(v)) {
+        var arrow = '';
+        var on = Number(old), nn = Number(v);
+        if (!isNaN(on) && !isNaN(nn)) {
+          // 상위%는 낮아지는 게 좋아진 것, 나머지는 높아지는 게 좋아진 것
+          var better = f[2] ? nn < on : nn > on;
+          arrow = better ? ' ↑좋아짐' : ' ↓나빠짐';
+        }
+        diffs.push(f[0] + ' ' + old + '→' + v + arrow);
+      }
+    });
+    if (!hasValue) return;
+    if (prev && diffs.length === 0) { unchanged++; return; }
+    var changeText = !prev ? '첫 기록' : diffs.join(', ');
+    var row = new Array(width).fill('');
+    function set(h, v) { if (h in col && v !== '' && v != null) row[col[h]] = v; }
+    set('날짜', date);
+    set('플랫폼', platform);
+    fields.forEach(function (f) {
+      var v = item[f[1]];
+      if ((v === '' || v == null) && prev) v = prev[col[f[0]]];
+      set(f[0], v);
+    });
+    set('변동', changeText);
+    set('비고', parserText_(item.note));
+    set('확인 일시', parserText_(item.checkedAt));
+    set('출처 링크', parserText_(item.sourceUrl));
+    var prevDate = prev ? parserDateOnly_(prev[col['날짜']]) : '';
+    if (prev && prevDate === date) {
+      sheet.getRange(prevIdx + 2, 1, 1, width).setValues([row]);
+      rows[prevIdx] = row;
+      updated++;
+    } else {
+      sheet.appendRow(row);
+      rows.push(row);
+      added++;
+    }
+    changes.push(platform + ': ' + changeText);
+  });
+  return { added: added, updated: updated, unchanged: unchanged, changes: changes };
 }
 
 /* ---------------- parseStatus -> '조회 기록' 1행 append ---------------- */
