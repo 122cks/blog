@@ -14,6 +14,11 @@ parseStatus만 전송하고 중단한다.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
   응답 90초, 30초 대기 후 1회 재시도. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
+- 블로그 지표: 주 1회 월요일 아침 회차(02:30)와 강제 실행 때만
+  /my/membership.php를 1회 조회해 멤버십 등급(F·B·S·G·V)·점수를
+  metricItems로 전송한다('블로그 지표' 시트 변동 기록용). 점수를
+  못 찾으면 등급만, 둘 다 못 찾으면 확인 불가 로그만 남기고
+  후보 수집은 계속한다(403·429·제한·캡차 중단 규칙은 유지).
 """
 import html
 import os
@@ -87,7 +92,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
-                 reason="", counts=None):
+                 metric_items=None, reason="", counts=None):
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
     merged.update(counts or {})
@@ -97,6 +102,7 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
+        "metricItems": metric_items or [],
         "removedAppliedIds": [],
         "parseStatus": parse_status_payload(status, reason, merged),
     }, timeout=30)
@@ -487,6 +493,76 @@ def discover_applied_path(session, page):
     return found[:4]
 
 
+def metric_due(now):
+    """멤버십 지표는 주 1회. 월요일 아침 회차와 강제 실행에서만 1회 조회."""
+    if os.environ.get(FORCE_ENV_NAME, "").strip() == "1":
+        return True
+    # 월요일 회차는 02:30·11:30 두 번이라 아침(02:30) 회차만 고른다.
+    return now.weekday() == 0 and now.hour < 6
+
+
+def extract_membership_metric(page, now):
+    """멤버십 페이지 HTML에서 등급(F·B·S·G·V)·멤버십점수 추출.
+
+    등급 표(전 등급 나열)를 현재 등급으로 오인하지 않도록 '현재/내/
+    멤버십 등급' 문맥을 우선하고, 점수는 '멤버십 점수' 문맥을
+    우선한다('다음 등급까지 N점' 같은 안내 문구는 제외).
+    둘 다 못 찾으면 None, 점수만 못 찾으면 등급만 담아 돌려준다.
+    """
+    text = clean(page)
+    grade = ""
+    for pat in (r"(?:현재|내|회원|멤버십)\s*등급[^A-Za-z0-9]{0,20}?"
+                r"([FBSGV])(?![A-Za-z])",
+                r"등급\s*[:：]\s*([FBSGV])(?![A-Za-z])",
+                r"([FBSGV])\s*등급"):
+        m = re.search(pat, text)
+        if m:
+            grade = m.group(1)
+            break
+    score = ""
+    for pat in (r"멤버십\s*(?:점수|스코어)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*점?",
+                r"(?:현재|내|보유|누적)\s*점수\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*점",
+                r"점수\s*[:：]\s*([\d,]+(?:\.\d+)?)\s*점?"):
+        m = re.search(pat, text)
+        if m:
+            raw = m.group(1).replace(",", "")
+            score = float(raw) if "." in raw else int(raw)
+            break
+    if not grade and score == "":
+        return None
+    return {
+        "platform": PLATFORM_NAME,
+        "date": now.strftime("%Y-%m-%d"),
+        "grade": grade,
+        "membershipScore": score,
+        "note": "멤버십 등급·점수 주 1회 확인",
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": BASE_URL + "/my/membership.php",
+    }
+
+
+def fetch_membership_metric(session, now):
+    """멤버십 페이지 1회 조회로 등급·점수 추출. 추출 실패 시 확인 불가
+    로그만 남기고 후보 수집을 계속하되, 제한 신호면 fetch가 STOP을 세운다."""
+    if STOP or not metric_due(now):
+        return []
+    page = fetch(session, BASE_URL + "/my/membership.php",
+                 "멤버십 등급", allow_404=True)
+    if not page:
+        print("멤버십 등급 확인 불가(페이지 없음/중단) -> 후보 수집 계속",
+              flush=True)
+        return []
+    item = extract_membership_metric(page, now)
+    if item is None:
+        print("멤버십 등급·점수 문구 미발견(확인 불가) -> 후보 수집 계속",
+              flush=True)
+        return []
+    print(f"멤버십 지표: 등급 {item['grade'] or '미확인'} "
+          f"점수 {item['membershipScore'] if item['membershipScore'] != '' else '미확인'}",
+          flush=True)
+    return [item]
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -584,6 +660,8 @@ def main():
             "competitionRatio": round(a / r, 1) if a and r else "",
         })
 
+    metric_items = fetch_membership_metric(session, now)
+
     # 2단계: 후보 수집 (검색 최대 4회)
     candidates = {}
     all_cards = []
@@ -661,10 +739,12 @@ def main():
                        status=c.get("cand_status", "후보"))
         for c in ordered]
     send_webhook(session, applied_items, candidate_items,
+                 metric_items=metric_items,
                  status=None if applied_checked else "not_found",
                  reason="" if applied_checked else "신청 목록 경로 확인 불가",
                  counts={"detailCalls": detail_calls,
-                         "searchCalls": search_calls})
+                         "searchCalls": search_calls,
+                         "metrics": len(metric_items)})
 
 
 if __name__ == "__main__":
