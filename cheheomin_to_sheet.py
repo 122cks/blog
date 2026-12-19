@@ -20,7 +20,7 @@
 - 후보 기준: 방문형만(배송형·재택·기자단 제외), 지역(서울 강서·영등포,
   부천 원미구 제외, 인천 연수·송도·강화·미추홀·남동·영종·검단 제외,
   김포, 고양), 경쟁률 5:1 이상 또는 신청 300명 이상.
-- 실행 창: 평일 07:00·16:00 / 주말 10:00·17:00 KST부터 10분.
+- 실행 창: 평일 06:45·15:45 / 주말 09:45·16:45 KST부터 10분.
   수동 검증은 CHEHEOMIN_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 실패·제한 신호 시 그 회차 중단, 재시도 없음.
@@ -38,9 +38,9 @@ BASE_URL = "https://cheheomin.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("CHEHEOMIN_AUTH", "").strip()
 
-# 실행 창(2026-12-20 재설계): 평일 07:00, 16:00 / 주말 10:00, 17:00 KST부터 10분
-SCHEDULE_WEEKDAY_KST = ((7, 0), (16, 0))
-SCHEDULE_WEEKEND_KST = ((10, 0), (17, 0))
+# 실행 창(2026-12-20 재설계): 평일 06:45, 15:45 / 주말 09:45, 16:45 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 45), (15, 45))
+SCHEDULE_WEEKEND_KST = ((9, 45), (16, 45))
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_SEARCH_CALLS = 4

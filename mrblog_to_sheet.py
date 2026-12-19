@@ -10,7 +10,7 @@ MRBLOG_AUTH로 받아 Cookie 헤더로만 사용한다. 값은 코드·로그에
 - 지역 검색 최대 4회(인천·부천·김포·고양), 상세는 신규 후보만 최대 8건,
   요청 간격 최소 8초. 후보는 로그에 단계별 건수와 함께 남기고,
   이미 신청한 캠페인은 후보에서 제외한다.
-- 실행 창: 평일 06:15·15:15 / 주말 09:15·16:15 KST부터 10분.
+- 실행 창: 평일 06:00·15:00 / 주말 09:00·16:00 KST부터 10분.
   수동 검증은 MRBLOG_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 인증 만료(로그인 페이지 이동)·실패 시 그 회차 중단, 재시도 없음.
@@ -28,9 +28,9 @@ BASE_URL = "https://www.mrblog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("MRBLOG_AUTH", "").strip()
 
-# 실행 창(2026-12-20 재설계): 평일 06:15, 15:15 / 주말 09:15, 16:15 KST부터 10분
-SCHEDULE_WEEKDAY_KST = ((6, 15), (15, 15))
-SCHEDULE_WEEKEND_KST = ((9, 15), (16, 15))
+# 실행 창(2026-12-20 재설계): 평일 06:00, 15:00 / 주말 09:00, 16:00 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 0), (15, 0))
+SCHEDULE_WEEKEND_KST = ((9, 0), (16, 0))
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8

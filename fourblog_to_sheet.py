@@ -15,7 +15,7 @@ Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
   목록 카드에는 신청자수가 없어 상세에서 신청/모집 인원을 확인한 뒤
   경쟁률 5:1 이상 또는 신청 300명 이상인 방문형 블로그 캠페인만 후보로 남긴다.
   이미 신청한 캠페인은 후보에서 제외한다.
-- 실행 창: 평일 06:45·15:45 / 주말 09:45·16:45 KST부터 10분.
+- 실행 창: 평일 06:30·15:30 / 주말 09:30·16:30 KST부터 10분.
   수동 검증은 FOURBLOG_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 인증 만료·실패·제한 신호 시 그 회차 중단, 재시도 없음.
@@ -33,9 +33,9 @@ BASE_URL = "https://4blog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("FOURBLOG_AUTH", "").strip()
 
-# 실행 창(2026-12-20 재설계): 평일 06:45, 15:45 / 주말 09:45, 16:45 KST부터 10분
-SCHEDULE_WEEKDAY_KST = ((6, 45), (15, 45))
-SCHEDULE_WEEKEND_KST = ((9, 45), (16, 45))
+# 실행 창(2026-12-20 재설계): 평일 06:30, 15:30 / 주말 09:30, 16:30 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 30), (15, 30))
+SCHEDULE_WEEKEND_KST = ((9, 30), (16, 30))
 SCHEDULE_WINDOW_MINUTES = 10
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게

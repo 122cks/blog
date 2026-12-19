@@ -24,11 +24,11 @@ MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 # 429 방지: 하루 2번만 허용한다(2026-12-20 재설계).
-# 평일 06:00/15:00, 주말 09:00/16:00 KST부터 10분 창만 허용한다.
+# 평일 05:45/14:45, 주말 08:45/15:45 KST부터 10분 창만 허용한다.
 # 후보 수집은 이 파서 범위 밖(선정/신청내역 동기화 전용)이라
 # candidateItems는 빈 목록으로 보내고, 실행 상태는 parseStatus로 남긴다.
-REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((6, 0), (15, 0))
-REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((9, 0), (16, 0))
+REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (14, 45))
+REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (15, 45))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
 # 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
 DEFAULT_MAX_DETAIL_CALLS = min(

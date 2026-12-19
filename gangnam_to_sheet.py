@@ -16,7 +16,7 @@
 - GANGNAM_AUTH가 없으면 기존처럼 목록만 파싱하고 신청목록 확인불가로 표시한다.
 
 접속 제한 예방(리뷰노트 방식):
-- 하루 2번, 평일 06:30/15:30·주말 09:30/16:30 KST 실행만 허용(10분 창).
+- 하루 2번, 평일 06:15/15:15·주말 09:15/16:15 KST 실행만 허용(10분 창).
   수동 검증은 GANGNAM_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함). 신청 목록은
   신청중 탭만이 아니라 선정/체험중 탭 링크까지 같은 요청 상한 안에서
@@ -70,9 +70,9 @@ DEFAULT_LIST_URLS = [
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 
-# 실행 창(2026-12-20 재설계): 평일 06:30, 15:30 / 주말 09:30, 16:30 KST부터 10분
-SCHEDULE_WEEKDAY_KST = ((6, 30), (15, 30))
-SCHEDULE_WEEKEND_KST = ((9, 30), (16, 30))
+# 실행 창(2026-12-20 재설계): 평일 06:15, 15:15 / 주말 09:15, 16:15 KST부터 10분
+SCHEDULE_WEEKDAY_KST = ((6, 15), (15, 15))
+SCHEDULE_WEEKEND_KST = ((9, 15), (16, 15))
 SCHEDULE_WINDOW_MINUTES = 10
 MAX_DETAIL_CALLS = min(int(os.environ.get("GANGNAM_DETAIL_LIMIT", "5").strip() or "5"), 5)
 DETAIL_REQUEST_DELAY = 10.0
