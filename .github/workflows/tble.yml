@@ -1,0 +1,28 @@
+name: Sync Tble Metric to Sheet
+
+on:
+  schedule:
+    - cron: "40 21 * * 0"
+  workflow_dispatch:
+    inputs:
+      force_tble:
+        description: '티블 지표 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Tble Metric
+        env:
+          TBLE_FORCE_RUN: ${{ inputs.force_tble && '1' || '0' }}
+          TBLE_AUTH: ${{ secrets.TBLE_AUTH }}
+          TBLE_METRIC_URL: ${{ vars.TBLE_METRIC_URL }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python tble_metric_to_sheet.py
