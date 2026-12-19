@@ -5,9 +5,13 @@
 모든 항목에 status="신청목록 확인불가"를 붙인다.
 
 접속 제한 예방(리뷰노트 방식):
-- 하루 2번, 10:30/19:30 KST 정각 실행만 허용(10분 창).
+- 하루 2번, 10:30/19:30 KST 실행만 허용(25분 창, GitHub 지연 흡수).
   리뷰노트(10:00/19:00)와 겹치지 않는다.
-- 지역 검색(목록 페이지) 최대 3회, 상세 조회 최대 5회, 간격 10초.
+- 목록 페이지 최대 3회, 상세 조회 최대 5회, 간격 10초.
+- 목록 카드에는 지역명이 없어 지역으로 먼저 거르지 않는다.
+  경쟁률 5대1 이상 또는 신청 300명 이상 후보를 먼저 추리고,
+  상세 페이지 주소에서 포함/제외 지역을 확인한 것만 전송한다.
+  상세에서 지역이 확인되지 않으면 넣지 않는다.
 - 목록/상세 중 하나라도 실패(429 포함)하면 그 회차 요청을 전부 멈추고
   재시도하지 않는다.
 자격증명은 코드에 넣지 않는다. 웹훅 URL은 환경변수로만 받는다.
@@ -44,6 +48,8 @@ EXCLUDE_REGIONS = [
     "은평", "고양", "연수", "송도", "강화", "미추홀", "남동", "영종",
     "검단", "원미",
 ]
+# 블로그 방문형만 대상. 카드에 이 표시가 있으면 제외한다.
+EXCLUDE_TYPES = ["배송형", "재택", "기자단"]
 
 
 def get_kst_now():
@@ -94,32 +100,61 @@ def fetch_html(session, url, label):
     return res.text
 
 
+_DETAIL_LINK_RE = re.compile(
+    r'href=["\']([^"\']*?/cp/\?[^"\']*?id=(\d+)[^"\']*)["\']', re.I
+)
+
+
 def parse_campaign_links(page_html, page_url):
-    """상세 링크(/cp/?id=숫자) 기준으로 캠페인 후보 추출."""
+    """상세 링크(/cp/?id=숫자) 기준으로 캠페인 후보 추출.
+
+    우선 li.list_item 블록 단위로 잘라 이웃 카드 텍스트가 섞이지 않게 하고,
+    블록 파싱으로 아무것도 못 얻으면 링크 주변 텍스트 방식으로 폴백한다.
+    """
     found = {}
-    for m in re.finditer(r'href=["\']([^"\']*?/cp/\?[^"\']*?id=(\d+)[^"\']*)["\']', page_html, re.I):
+    blocks = re.findall(
+        r'<li\b[^>]*class=["\'][^"\']*\blist_item\b[^"\']*["\'][^>]*>(.*?)</li>',
+        page_html,
+        re.I | re.S,
+    )
+    for block in blocks:
+        m = _DETAIL_LINK_RE.search(block)
+        if not m:
+            continue
         href, cid = m.group(1), m.group(2)
         if cid in found:
             continue
-        # 링크 주변 텍스트를 카드 내용으로 사용
-        start = max(0, m.start() - 300)
-        end = min(len(page_html), m.end() + 800)
-        card_text = clean_text(page_html[start:end])
         found[cid] = {
             "campaignId": cid,
             "link": urljoin(page_url, html.unescape(href)),
-            "cardText": card_text,
+            "cardText": clean_text(block),
+        }
+    if found:
+        return list(found.values())
+
+    for m in _DETAIL_LINK_RE.finditer(page_html):
+        href, cid = m.group(1), m.group(2)
+        if cid in found:
+            continue
+        # 링크 주변 텍스트를 카드 내용으로 사용(폴백)
+        start = max(0, m.start() - 300)
+        end = min(len(page_html), m.end() + 800)
+        found[cid] = {
+            "campaignId": cid,
+            "link": urljoin(page_url, html.unescape(href)),
+            "cardText": clean_text(page_html[start:end]),
         }
     return list(found.values())
 
 
 def extract_counts(text):
     applicants = recruit = None
-    m = re.search(r"신청\s*[:：]?\s*(\d+)\s*명?\s*[/·]\s*모집\s*[:：]?\s*(\d+)", text)
+    m = re.search(r"신청\s*[:：]?\s*([\d,]+)\s*명?\s*[/·]\s*모집\s*[:：]?\s*([\d,]+)", text)
     if not m:
-        m = re.search(r"(\d+)\s*/\s*(\d+)\s*명", text)
+        m = re.search(r"([\d,]+)\s*/\s*([\d,]+)\s*명", text)
     if m:
-        applicants, recruit = int(m.group(1)), int(m.group(2))
+        applicants = int(m.group(1).replace(",", ""))
+        recruit = int(m.group(2).replace(",", ""))
     return applicants, recruit
 
 
@@ -145,9 +180,43 @@ def is_excluded(text):
     return any(region in text for region in EXCLUDE_REGIONS)
 
 
+def is_excluded_type(card_text):
+    return any(kind in card_text for kind in EXCLUDE_TYPES)
+
+
+def address_region(detail_text):
+    """상세 텍스트의 주소로 보이는 줄에서만 지역을 판정한다.
+
+    상세 페이지 전체(관련 캠페인·약관 등)에 지역명이 섞여 있을 수 있어,
+    '주소'가 있거나 시/구/동/로 단서가 있는 줄만 본다.
+    제외 지역이 주소 줄에 있으면 포함 지역이 함께 있어도 제외한다
+    (예: 인천 연수구, 부천 원미구). 확인이 안 되면 빈 문자열.
+    """
+    address_lines = []
+    for line in (detail_text or "").splitlines():
+        if "주소" in line or re.search(
+            r"(서울|경기|인천|부천|김포).{0,20}(시|구|동|읍|면|로|길)", line
+        ) or re.search(r"\S+(시|구)\s+\S+(동|읍|면|로|길)", line):
+            address_lines.append(line)
+    if not address_lines:
+        return ""
+    joined = "\n".join(address_lines)
+    if is_excluded(joined):
+        return ""
+    return region_of(joined)
+
+
 def title_of(card_text):
-    lines = [line for line in card_text.splitlines() if len(line) >= 2]
-    return lines[0][:80] if lines else ""
+    for line in card_text.splitlines():
+        line = line.strip()
+        if len(line) < 2:
+            continue
+        if line in ("방문형", "배송형") or re.fullmatch(r"D[-+]\d+", line):
+            continue
+        if "신청" in line and "모집" in line:
+            continue
+        return line[:80]
+    return ""
 
 
 def main():
@@ -179,25 +248,50 @@ def main():
             candidates.setdefault(item["campaignId"], item)
 
     print(f"목록에서 캠페인 링크 {len(candidates)}건 추출", flush=True)
-    items = []
-    detail_calls = 0
+
+    # 1단계: 목록 카드에서 지역으로 거르지 않는다(카드에 지역명이 없음).
+    # 신청자수·모집인원으로 경쟁률 5대1 이상 또는 신청 300명 이상만 추린다.
+    shortlist = []
     for item in candidates.values():
         text = item["cardText"]
-        region = region_of(text)
-        if not region or is_excluded(text):
+        if is_excluded_type(text):
             continue
         applicants, recruit = extract_counts(text)
-        ratio = round(applicants / recruit, 1) if applicants and recruit else None
-        if ratio is not None and ratio < 5 and not (applicants and applicants >= 300):
+        if not applicants or not recruit:
             continue
+        ratio = round(applicants / recruit, 1)
+        if ratio < 5 and applicants < 300:
+            continue
+        shortlist.append((ratio, applicants, recruit, item))
+    # 경쟁률 높은 순, 같으면 신청자 많은 순으로 상세 확인 순서를 정한다.
+    shortlist.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    print(
+        f"경쟁률 기준 통과 {len(shortlist)}건 "
+        f"(상세 확인은 최대 {MAX_DETAIL_CALLS}건)",
+        flush=True,
+    )
 
-        detail_text = ""
-        if detail_calls < MAX_DETAIL_CALLS and not STOP_REQUESTS:
-            detail_calls += 1
-            time.sleep(DETAIL_REQUEST_DELAY)
-            detail_html = fetch_html(session, item["link"], "상세")
-            if detail_html:
-                detail_text = clean_text(detail_html)
+    # 2단계: 상세 최대 5건만 열어 주소에서 지역을 확인한 것만 전송한다.
+    items = []
+    detail_calls = 0
+    for ratio, applicants, recruit, item in shortlist:
+        if detail_calls >= MAX_DETAIL_CALLS or STOP_REQUESTS:
+            break
+        text = item["cardText"]
+        detail_calls += 1
+        time.sleep(DETAIL_REQUEST_DELAY)
+        detail_html = fetch_html(session, item["link"], "상세")
+        if STOP_REQUESTS:
+            break
+        detail_text = clean_text(detail_html)
+        region = address_region(detail_text)
+        print(
+            f"상세 확인 id={item['campaignId']} 신청 {applicants}명·모집 {recruit}명 "
+            f"{ratio}대1 지역={'확인:' + region if region else '미확인/제외'}",
+            flush=True,
+        )
+        if not region:
+            continue
         full_text = text + "\n" + detail_text
 
         items.append({
