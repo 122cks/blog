@@ -18,7 +18,10 @@
 접속 제한 예방(리뷰노트 방식):
 - 하루 2번, 10:30/19:30 KST 실행만 허용(25분 창, GitHub 지연 흡수).
   리뷰노트(10:00/19:00)와 겹치지 않는다. 수동 검증은 GANGNAM_FORCE_RUN=1.
-- 목록 페이지 최대 3회, 신청 목록 최대 3회, 상세 조회 최대 5회, 간격 10초.
+- 목록 페이지 최대 3회, 신청 목록 최대 6회(404 후보 탐색 포함),
+  상세 조회 최대 5회, 간격 10초.
+- 목록은 /cp/ 1회 + 지역 키워드 검색(/cp/?stx=인천, /cp/?stx=부천)
+  2회로 구성해 가까운 지역 후보가 상세 상한(5건) 안에 들어오게 한다.
 - 목록 카드에는 지역명이 없어 지역으로 먼저 거르지 않는다.
   경쟁률 5대1 이상 또는 신청 300명 이상 후보를 먼저 추리고,
   상세 페이지 주소에서 포함/제외 지역을 확인한 것만 전송한다.
@@ -41,13 +44,26 @@ WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("GANGNAM_AUTH", "").strip()
 # 신청 목록 경로를 환경변수로 직접 지정할 수 있다(전체 URL 또는 경로).
 APPLIED_URL_OVERRIDE = os.environ.get("GANGNAM_APPLIED_URL", "").strip()
-# 목록 HTML 메뉴 링크에서 못 찾을 때만 시도하는 후보 경로(최대 3회).
-APPLIED_CANDIDATE_PATHS = ["/mypage/", "/mypage/campaigns", "/my/"]
-MAX_APPLIED_CALLS = 3
+# 목록 HTML 메뉴 링크에서 못 찾을 때만 시도하는 후보 경로.
+# 그누보드 계열 패턴(/bbs/...)과 캠페인 모듈 패턴(/cp/...)을 넓혀 확인하되
+# 신청 목록 요청은 최대 6회, 간격 10초를 지킨다(404만 다음 후보).
+APPLIED_CANDIDATE_PATHS = [
+    "/bbs/mypage.php",
+    "/cp/mypage.php",
+    "/cp/my.php",
+    "/mypage/campaigns",
+    "/mypage/",
+    "/my/",
+]
+MAX_APPLIED_CALLS = 6
 OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
 
 # 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
-DEFAULT_LIST_URLS = [BASE_URL + "/cp/"]
+DEFAULT_LIST_URLS = [
+    BASE_URL + "/cp/",
+    BASE_URL + "/cp/?stx=" + "%EC%9D%B8%EC%B2%9C",  # 인천
+    BASE_URL + "/cp/?stx=" + "%EB%B6%80%EC%B2%9C",  # 부천
+]
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 
@@ -162,7 +178,16 @@ def applied_url_from_nav(page_html, page_url):
         page_html or "",
         re.I | re.S,
     )
-    for keyword in ("나의 캠페인", "신청한 캠페인", "마이페이지", "내 정보"):
+    for href, inner in anchors:
+        low = href.lower()
+        if any(p in low for p in ("mypage", "my_campaign", "applied",
+                                  "campaign_list")) and "login" not in low \
+                and "logout" not in low:
+            target = urljoin(page_url, html.unescape(href))
+            if not is_login_target(target) and target.rstrip("/") != BASE_URL:
+                return target
+    for keyword in ("나의 캠페인", "신청한 캠페인", "신청내역", "신청 내역",
+                    "마이페이지", "내 정보", "MY"):
         for href, inner in anchors:
             if keyword not in clean_text(inner):
                 continue
@@ -257,6 +282,31 @@ def is_excluded(text):
 
 def is_excluded_type(card_text):
     return any(kind in card_text for kind in EXCLUDE_TYPES)
+
+
+def address_region_detail(detail_text):
+    """(지역, 사유) 반환. 사유: 확인/제외지역/주소줄없음/지역토큰없음."""
+    lines = (detail_text or "").splitlines()
+    address_lines = []
+    for i, line in enumerate(lines):
+        if "주소" in line:
+            address_lines.append(line)
+            # '주소' 라벨과 값이 다른 줄로 갈린 표 구조 대응: 다음 2줄 포함
+            address_lines.extend(lines[i + 1:i + 3])
+        elif re.search(r"(서울|경기|인천|부천|김포|고양).{0,20}(시|구|동|읍|면|로|길)", line) \
+                or re.search(r"\S+(시|구)\s+\S+(동|읍|면|로|길)", line) \
+                or re.search(r"\S+(로|길)\s*\d+(-\d+)?(\s|$)", line):
+            address_lines.append(line)
+    if not address_lines:
+        return "", "주소줄없음"
+    joined = "\n".join(address_lines)
+    if is_excluded(joined):
+        return "", "제외지역"
+    region = region_of(joined)
+    if region:
+        return region, "확인"
+    return "", "지역토큰없음:" + " / ".join(
+        l.strip()[:40] for l in address_lines[:2])
 
 
 def address_region(detail_text):
@@ -452,8 +502,12 @@ def main():
     cookie = cookie_header_value(AUTH_RAW)
     if cookie:
         session.headers.update({"Cookie": cookie})
-        print("GANGNAM_AUTH 설정됨: Cookie 헤더로 신청 목록 대조를 시도합니다.",
-              flush=True)
+        names = [p.split("=", 1)[0].strip() for p in cookie.split(";")
+                 if "=" in p]
+        print("GANGNAM_AUTH 설정됨: Cookie 헤더로 신청 목록 대조를 시도합니다. "
+              f"쿠키 이름 {len(names)}개: {', '.join(names[:12])} "
+              "(옛 주소 발급 쿠키가 새 주소에서 인정되는지는 신청 목록 "
+              "응답으로 구분)", flush=True)
     else:
         print("GANGNAM_AUTH가 없어 신청목록 확인불가로 목록만 파싱합니다.",
               flush=True)
@@ -535,10 +589,18 @@ def main():
         if STOP_REQUESTS:
             break
         detail_text = clean_text(detail_html)
-        region = address_region(detail_text)
+        region, region_reason = address_region_detail(detail_text)
+        if not region:
+            # 상세 주소에서 못 찾으면 카드·제목의 [지역] 표기를 보조로 본다
+            bracket = re.search(r"\[([^\]]{1,30})\]", text + "\n" + detail_text[:500])
+            if bracket and not is_excluded(bracket.group(1)):
+                region = region_of(bracket.group(1))
+                if region:
+                    region_reason = "제목지역표기"
         print(
             f"상세 확인 id={item['campaignId']} 신청 {applicants}명·모집 {recruit}명 "
-            f"{ratio}대1 지역={'확인:' + region if region else '미확인/제외'}",
+            f"{ratio}대1 지역={('확인:' + region) if region else '미확인'} "
+            f"사유={region_reason}",
             flush=True,
         )
         if not region:
