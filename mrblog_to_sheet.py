@@ -8,7 +8,7 @@ MRBLOG_AUTH로 받아 Cookie 헤더로만 사용한다. 값은 코드·로그에
 - 내 신청 목록(/mypage/campaigns)을 가져와 신청내역 시트에 반영한다
   (payload appliedItems, 기존 파서들과 동일).
 - 지역 검색 최대 4회(인천·부천·김포·고양), 상세는 신규 후보만 최대 8건,
-  요청 간격 최소 5초. 후보는 로그에 단계별 건수와 함께 남기고,
+  요청 간격 최소 8초. 후보는 로그에 단계별 건수와 함께 남기고,
   이미 신청한 캠페인은 후보에서 제외한다.
 - 실행 창: 10:15·19:15 KST부터 10분(리뷰노트 10:00·19:00,
   강남맛집 10:30·19:30과 겹치지 않음). 수동 검증은 MRBLOG_FORCE_RUN=1.
@@ -31,7 +31,7 @@ SCHEDULE_TIMES_KST = {(10, 15), (19, 15)}
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8
-REQUEST_DELAY = 5.0
+REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게
 
 INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
                   "화곡", "발산", "영등포", "여의도", "문래"]
@@ -69,6 +69,19 @@ def clean(raw):
     return "\n".join(l for l in lines if l).strip()
 
 
+def stop_timeout(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
+          "-> 서버 지연으로 이번 회차 중단", flush=True)
+
+
+def stop_fail(label, exc):
+    global STOP
+    STOP = True
+    print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+
+
 def fetch(session, url, label):
     """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음."""
     global STOP, LAST_REQUEST_AT
@@ -78,12 +91,25 @@ def fetch(session, url, label):
     wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
-    try:
-        res = session.get(url, timeout=30, allow_redirects=True)
-    except Exception as exc:
-        STOP = True
-        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단, 재시도 없음", flush=True)
-        return ""
+    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃이면 충분히
+    # 쉰 뒤 같은 회차에서 1회만 다시 시도하고, 그래도 안 되면 중단.
+    # 429·제한·캡차는 아래 상태/문구 검사에서 즉시 중단(재시도 없음).
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> "
+                      "서버 지연으로 보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            stop_timeout(label, exc)
+            return ""
+        except Exception as exc:
+            stop_fail(label, exc)
+            return ""
     LAST_REQUEST_AT = time.time()
     final = res.url or ""
     if res.status_code != 200:
