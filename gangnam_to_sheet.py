@@ -1,20 +1,30 @@
 """강남맛집 캠페인 목록 파싱 -> 체험단 시트 웹훅 전송.
 
-로그인 없이 볼 수 있는 캠페인 목록만 가져온다.
-신청 목록 대조는 자동 로그인 실패 문제로 하지 않으며,
-모든 항목에 status="신청목록 확인불가"를 붙인다.
+신청 목록 대조:
+- 저장소 비밀값 GANGNAM_AUTH(사용자가 복사한 로그인 Cookie 값)가 있으면
+  Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
+  쿠키가 옛 주소(xn--939au0g4vj8sq.net) 발급이라 새 주소
+  (gangnam-review.net)에서 세션이 인정되는지는 실행 로그로만 확인한다.
+- 신청 목록(나의 캠페인) 경로는 목록 페이지 HTML의 메뉴 링크
+  ('나의 캠페인'·'신청한 캠페인'·'마이페이지'·'내 정보')에서 먼저 찾고,
+  없으면 후보 경로(APPLIED_CANDIDATE_PATHS)를 최대 3개까지만 시도한다.
+  환경변수 GANGNAM_APPLIED_URL로 경로를 직접 지정할 수도 있다.
+- 인증 실패(로그인 페이지·옛 주소로 이동, 로그인 폼 표시)면 따라가지 않고
+  기존 목록 파싱은 유지하되 후보에 status="신청목록 확인불가"를 붙이고
+  로그에 남긴다. 인증이 통하면 신청 목록을 웹훅 payload appliedItems로
+  신청내역에 반영하고, 이미 신청한 캠페인은 후보에서 제외한다.
+- GANGNAM_AUTH가 없으면 기존처럼 목록만 파싱하고 신청목록 확인불가로 표시한다.
 
 접속 제한 예방(리뷰노트 방식):
 - 하루 2번, 10:30/19:30 KST 실행만 허용(25분 창, GitHub 지연 흡수).
-  리뷰노트(10:00/19:00)와 겹치지 않는다.
-- 목록 페이지 최대 3회, 상세 조회 최대 5회, 간격 10초.
+  리뷰노트(10:00/19:00)와 겹치지 않는다. 수동 검증은 GANGNAM_FORCE_RUN=1.
+- 목록 페이지 최대 3회, 신청 목록 최대 3회, 상세 조회 최대 5회, 간격 10초.
 - 목록 카드에는 지역명이 없어 지역으로 먼저 거르지 않는다.
   경쟁률 5대1 이상 또는 신청 300명 이상 후보를 먼저 추리고,
   상세 페이지 주소에서 포함/제외 지역을 확인한 것만 전송한다.
   상세에서 지역이 확인되지 않으면 넣지 않는다.
-- 목록/상세 중 하나라도 실패(429 포함)하면 그 회차 요청을 전부 멈추고
-  재시도하지 않는다.
-자격증명은 코드에 넣지 않는다. 웹훅 URL은 환경변수로만 받는다.
+- 타임아웃·429·403·제한 문구면 그 회차 요청을 전부 멈추고 재시도하지 않는다.
+자격증명은 코드에 넣지 않는다. 웹훅 URL·인증값은 환경변수로만 받는다.
 """
 
 import html
@@ -28,6 +38,13 @@ import requests
 
 BASE_URL = "https://gangnam-review.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
+AUTH_RAW = os.environ.get("GANGNAM_AUTH", "").strip()
+# 신청 목록 경로를 환경변수로 직접 지정할 수 있다(전체 URL 또는 경로).
+APPLIED_URL_OVERRIDE = os.environ.get("GANGNAM_APPLIED_URL", "").strip()
+# 목록 HTML 메뉴 링크에서 못 찾을 때만 시도하는 후보 경로(최대 3회).
+APPLIED_CANDIDATE_PATHS = ["/mypage/", "/mypage/campaigns", "/my/"]
+MAX_APPLIED_CALLS = 3
+OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
 
 # 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
 DEFAULT_LIST_URLS = [BASE_URL + "/cp/"]
@@ -98,6 +115,64 @@ def fetch_html(session, url, label):
         return ""
     res.encoding = res.apparent_encoding or "utf-8"
     return res.text
+
+
+def cookie_header_value(raw):
+    """비밀값에서 'Cookie:' 접두사·감싼 따옴표만 벗긴다. 값은 로그에 남기지 않는다."""
+    value = (raw or "").strip()
+    for prefix in ("cookie:", "Cookie:"):
+        if value.startswith(prefix):
+            value = value[len(prefix):].strip()
+            break
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
+def is_login_target(url):
+    """로그인 페이지나 옛 주소로 이동하는지 판정한다(따라가지 않기 위함)."""
+    target = (url or "").lower()
+    return OLD_DOMAIN_MARK in target or "login" in target
+
+
+def is_login_page(page_html):
+    """로그인 폼이 표시되고 나의 캠페인 표시가 없으면 인증 실패로 본다."""
+    text = page_html or ""
+    has_password = bool(re.search(r'type=["\']password["\']', text, re.I))
+    has_applied_mark = any(
+        mark in text for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인")
+    )
+    return has_password and "로그인" in text and not has_applied_mark
+
+
+def has_applied_mark(page_html):
+    return any(
+        mark in (page_html or "")
+        for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인", "진행중인 캠페인")
+    )
+
+
+def applied_url_from_nav(page_html, page_url):
+    """목록 HTML 메뉴 링크에서 신청 목록(나의 캠페인) 경로를 찾는다.
+
+    주소 추측이 아니라 실제 메뉴 href만 쓴다. 로그인·로그아웃 링크는 제외한다.
+    """
+    anchors = re.findall(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        page_html or "",
+        re.I | re.S,
+    )
+    for keyword in ("나의 캠페인", "신청한 캠페인", "마이페이지", "내 정보"):
+        for href, inner in anchors:
+            if keyword not in clean_text(inner):
+                continue
+            target = urljoin(page_url, html.unescape(href))
+            if is_login_target(target) or "logout" in target.lower():
+                continue
+            if target.rstrip("/") == BASE_URL:
+                continue
+            return target
+    return ""
 
 
 _DETAIL_LINK_RE = re.compile(
@@ -219,6 +294,145 @@ def title_of(card_text):
     return ""
 
 
+def status_of_applied(card_text):
+    text = card_text or ""
+    if "미선정" in text:
+        return "미선정"
+    if "선정" in text:
+        return "선정(체험중)"
+    if "종료" in text:
+        return "종료"
+    if "등록완료" in text or "리뷰등록" in text or "등록 완료" in text:
+        return "리뷰등록완료"
+    if "진행중" in text or "진행 중" in text:
+        return "진행중"
+    return "신청중"
+
+
+def parse_applied_items(page_html, page_url):
+    """신청 목록 페이지에서 캠페인 카드들을 신청내역 항목으로 바꾼다."""
+    items = []
+    for card in parse_campaign_links(page_html, page_url):
+        text = card["cardText"]
+        applicants, recruit = extract_counts(text)
+        region = "" if is_excluded(text) else region_of(text)
+        items.append({
+            "platform": "강남맛집",
+            "status": status_of_applied(text),
+            "region": region,
+            "storeName": title_of(text),
+            "benefit": "",
+            "possibleDays": "",
+            "possibleTime": "",
+            "impossibleDays": "",
+            "applyEndAt": extract_deadline(text, ["신청 마감", "모집 마감", "마감"]),
+            "reviewEndAt": extract_deadline(text, ["리뷰 마감", "후기 마감"]),
+            "contact": "",
+            "link": card["link"],
+            "campaignId": card["campaignId"],
+            "businessGuide": "",
+            "keywords": "",
+            "applicants": applicants,
+            "recruit": recruit,
+            "competitionRatio": (
+                round(applicants / recruit, 1) if applicants and recruit else ""
+            ),
+        })
+    return items
+
+
+def build_shortlist(candidates, applied_ids):
+    """경쟁률 5대1 이상 또는 신청 300명 이상, 배송형·재택·기자단 제외.
+
+    이미 신청한 캠페인은 후보에서 제외한다. (shortlist, 제외 건수) 반환.
+    """
+    shortlist = []
+    excluded_applied = 0
+    for item in candidates.values():
+        if item["campaignId"] in applied_ids:
+            excluded_applied += 1
+            continue
+        text = item["cardText"]
+        if is_excluded_type(text):
+            continue
+        applicants, recruit = extract_counts(text)
+        if not applicants or not recruit:
+            continue
+        ratio = round(applicants / recruit, 1)
+        if ratio < 5 and applicants < 300:
+            continue
+        shortlist.append((ratio, applicants, recruit, item))
+    shortlist.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    return shortlist, excluded_applied
+
+
+def fetch_applied(session, urls):
+    """신청 목록 페이지를 최대 MAX_APPLIED_CALLS회까지 시도한다.
+
+    반환: (상태, 항목 목록). 상태는 "ok"(인증 통과) / "auth_failed" /
+    "not_found"(경로 후보 전부 404·홈 이동) / "stopped"(제한 징조로 중단).
+    로그인·옛 주소 이동은 따라가지 않는다. 404만 다음 후보로 넘어가고,
+    타임아웃·429·403·제한 문구는 STOP_REQUESTS를 세워 그 회차를 멈춘다.
+    """
+    global STOP_REQUESTS
+    calls = 0
+    queue = list(urls)
+    while queue and calls < MAX_APPLIED_CALLS:
+        url = queue.pop(0)
+        if calls:
+            time.sleep(LIST_PAGE_DELAY)
+        calls += 1
+        try:
+            res = session.get(url, timeout=45, allow_redirects=False)
+        except Exception as exc:
+            STOP_REQUESTS = True
+            print(f"신청 목록 요청 실패({type(exc).__name__}) -> 이번 회차 중단, "
+                  "재시도 없음", flush=True)
+            return "stopped", []
+        location = res.headers.get("Location", "")
+        if res.status_code in (301, 302, 303, 307, 308):
+            target = urljoin(url, location) if location else ""
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
+                  f"이동 대상 경로={target.split('?')[0] or '(없음)'}", flush=True)
+            if is_login_target(target):
+                print("신청 목록이 로그인/옛 주소로 이동 -> 인증 실패로 보고 "
+                      "따라가지 않습니다. GANGNAM_AUTH 갱신이 필요할 수 있습니다.",
+                      flush=True)
+                return "auth_failed", []
+            if target and target != url:
+                queue.insert(0, target)
+                continue
+            return "not_found", []
+        if res.status_code == 404:
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP 404, 다음 후보 확인",
+                  flush=True)
+            continue
+        if res.status_code != 200:
+            STOP_REQUESTS = True
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
+                  "-> 이번 회차 중단, 재시도 없음", flush=True)
+            return "stopped", []
+        res.encoding = res.apparent_encoding or "utf-8"
+        page = res.text
+        if "비정상적인 접근" in page:
+            STOP_REQUESTS = True
+            print("신청 목록 제한 문구 감지 -> 이번 회차 중단, 재시도 없음",
+                  flush=True)
+            return "stopped", []
+        if is_login_page(page):
+            print(f"신청 목록 시도 {calls}: {url} -> 로그인 폼 표시, 인증 실패. "
+                  "GANGNAM_AUTH 갱신이 필요할 수 있습니다.", flush=True)
+            return "auth_failed", []
+        items = parse_applied_items(page, url)
+        if items or has_applied_mark(page):
+            print(f"신청 목록 시도 {calls}: {url} -> 인증 통과, "
+                  f"신청 캠페인 {len(items)}건 추출", flush=True)
+            return "ok", items
+        print(f"신청 목록 시도 {calls}: {url} -> HTTP 200이나 나의 캠페인 표시·"
+              "캠페인 카드 없음, 다음 후보 확인", flush=True)
+    return "not_found", []
+
+
 def main():
     kst_now = get_kst_now()
     allowed, reason = is_schedule_allowed(kst_now)
@@ -235,8 +449,18 @@ def main():
         "Accept": "text/html,application/xhtml+xml",
         "Referer": BASE_URL + "/cp/",
     })
+    cookie = cookie_header_value(AUTH_RAW)
+    if cookie:
+        session.headers.update({"Cookie": cookie})
+        print("GANGNAM_AUTH 설정됨: Cookie 헤더로 신청 목록 대조를 시도합니다.",
+              flush=True)
+    else:
+        print("GANGNAM_AUTH가 없어 신청목록 확인불가로 목록만 파싱합니다.",
+              flush=True)
 
     candidates = {}
+    first_list_html = ""
+    first_list_url = LIST_URLS[0] if LIST_URLS else BASE_URL + "/cp/"
     for idx, url in enumerate(LIST_URLS):
         if idx:
             time.sleep(LIST_PAGE_DELAY)
@@ -244,30 +468,57 @@ def main():
         page = fetch_html(session, url, "목록")
         if STOP_REQUESTS:
             break
+        if not first_list_html:
+            first_list_html, first_list_url = page, url
         for item in parse_campaign_links(page, url):
             candidates.setdefault(item["campaignId"], item)
 
     print(f"목록에서 캠페인 링크 {len(candidates)}건 추출", flush=True)
 
+    # 신청 목록 대조: 메뉴 링크(실제 href) 우선, 없으면 후보 경로 최대 3회.
+    # 인증 실패해도 목록 파싱은 유지하고 후보에 신청목록 확인불가를 붙인다.
+    auth_state = "no_auth"
+    applied_items = []
+    if cookie and not STOP_REQUESTS:
+        time.sleep(LIST_PAGE_DELAY)
+        if APPLIED_URL_OVERRIDE:
+            applied_urls = [urljoin(BASE_URL + "/", APPLIED_URL_OVERRIDE)]
+            print("신청 목록 경로: GANGNAM_APPLIED_URL 지정값 사용", flush=True)
+        else:
+            nav_url = applied_url_from_nav(first_list_html, first_list_url)
+            if nav_url:
+                applied_urls = [nav_url]
+                print(f"신청 목록 경로: 목록 메뉴 링크에서 확인 {nav_url}",
+                      flush=True)
+            else:
+                applied_urls = [BASE_URL + path for path in APPLIED_CANDIDATE_PATHS]
+                print("신청 목록 경로: 메뉴 링크에서 못 찾아 후보 경로 "
+                      f"{len(applied_urls)}개를 순서대로 시도", flush=True)
+        auth_state, applied_items = fetch_applied(session, applied_urls)
+        if auth_state == "ok":
+            print(f"신청 목록 대조 완료: 신청 {len(applied_items)}건, "
+                  "이미 신청한 캠페인은 후보에서 제외합니다.", flush=True)
+        elif auth_state == "auth_failed":
+            print("인증 실패: 목록 파싱은 유지하고 후보를 신청목록 확인불가로 "
+                  "표시합니다.", flush=True)
+        elif auth_state == "not_found":
+            print("신청 목록 경로를 찾지 못함: 목록 파싱은 유지하고 후보를 "
+                  "신청목록 확인불가로 표시합니다. 실제 나의 캠페인 주소를 "
+                  "GANGNAM_APPLIED_URL로 지정하면 다음 회차부터 그 경로를 씁니다.",
+                  flush=True)
+    applied_ids = {item["campaignId"] for item in applied_items}
+    candidate_status = (
+        "미신청(신청목록 대조 완료)" if auth_state == "ok" else "신청목록 확인불가"
+    )
+
     # 1단계: 목록 카드에서 지역으로 거르지 않는다(카드에 지역명이 없음).
-    # 신청자수·모집인원으로 경쟁률 5대1 이상 또는 신청 300명 이상만 추린다.
-    shortlist = []
-    for item in candidates.values():
-        text = item["cardText"]
-        if is_excluded_type(text):
-            continue
-        applicants, recruit = extract_counts(text)
-        if not applicants or not recruit:
-            continue
-        ratio = round(applicants / recruit, 1)
-        if ratio < 5 and applicants < 300:
-            continue
-        shortlist.append((ratio, applicants, recruit, item))
-    # 경쟁률 높은 순, 같으면 신청자 많은 순으로 상세 확인 순서를 정한다.
-    shortlist.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    # 신청자수·모집인원으로 경쟁률 5대1 이상 또는 신청 300명 이상만 추리고,
+    # 이미 신청한 캠페인은 제외한다.
+    shortlist, excluded_applied = build_shortlist(candidates, applied_ids)
     print(
         f"경쟁률 기준 통과 {len(shortlist)}건 "
-        f"(상세 확인은 최대 {MAX_DETAIL_CALLS}건)",
+        f"(이미 신청해 제외 {excluded_applied}건, "
+        f"상세 확인은 최대 {MAX_DETAIL_CALLS}건)",
         flush=True,
     )
 
@@ -296,7 +547,7 @@ def main():
 
         items.append({
             "platform": "강남맛집",
-            "status": "신청목록 확인불가",
+            "status": candidate_status,
             "region": region,
             "storeName": title_of(text),
             "benefit": "",
@@ -315,19 +566,31 @@ def main():
             "competitionRatio": ratio,
         })
 
-    if STOP_REQUESTS and not items:
+    # 신청 목록(실제 신청 건)과 후보를 합쳐 appliedItems로 보낸다.
+    # 같은 캠페인이 양쪽에 있으면 실제 신청 건의 상태를 우선한다.
+    merged = {}
+    for item in items:
+        merged[item["campaignId"]] = item
+    for item in applied_items:
+        merged[item["campaignId"]] = item
+    send_items = list(merged.values())
+
+    if STOP_REQUESTS and not send_items:
         print("요청 실패로 이번 회차 강남맛집 파싱을 중단합니다. 재시도하지 않습니다.", flush=True)
         return
-    if not items:
+    if not send_items:
         print("강남맛집 조건 맞는 캠페인 없음", flush=True)
         return
 
-    print(f"강남맛집 캠페인 {len(items)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...", flush=True)
+    print(f"강남맛집 전송 {len(send_items)}건 (신청 {len(applied_items)}건·"
+          f"후보 {len(items)}건, 상세조회 {detail_calls}회, "
+          f"인증 상태={auth_state}). 시트 웹훅 전송 중...", flush=True)
+    session.headers.pop("Cookie", None)  # 인증 쿠키는 웹훅으로 보내지 않는다
     hook_res = session.post(
         WEBHOOK_URL,
         json={
             "items": [],
-            "appliedItems": items,  # 신청내역 upsert 키(리뷰노트와 동일). gangnamItems는 웹훅 미처리였음
+            "appliedItems": send_items,  # 신청내역 upsert 키(리뷰노트와 동일)
             "removedAppliedIds": [],
         },
         timeout=30,
