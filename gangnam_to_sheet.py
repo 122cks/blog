@@ -115,12 +115,24 @@ def fetch_html(session, url, label):
     if STOP_REQUESTS:
         print("이전 요청 실패로 이번 회차 강남맛집 요청을 중단합니다.", flush=True)
         return ""
-    try:
-        res = session.get(url, timeout=45)
-    except Exception as exc:
-        STOP_REQUESTS = True
-        print(f"{label} 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
-        return ""
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90))
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> 서버 지연으로 "
+                      "보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            STOP_REQUESTS = True
+            print(f"{label} 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단", flush=True)
+            return ""
+        except Exception as exc:
+            STOP_REQUESTS = True
+            print(f"{label} 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+            return ""
     if res.status_code != 200:
         STOP_REQUESTS = True
         print(f"{label} HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
@@ -432,13 +444,26 @@ def fetch_applied(session, urls):
         if calls:
             time.sleep(LIST_PAGE_DELAY)
         calls += 1
-        try:
-            res = session.get(url, timeout=45, allow_redirects=False)
-        except Exception as exc:
-            STOP_REQUESTS = True
-            print(f"신청 목록 요청 실패({type(exc).__name__}) -> 이번 회차 중단, "
-                  "재시도 없음", flush=True)
-            return "stopped", []
+        res = None
+        for attempt in (1, 2):
+            try:
+                res = session.get(url, timeout=(15, 90), allow_redirects=False)
+                break
+            except requests.Timeout as exc:
+                if attempt == 1:
+                    print(f"신청 목록 요청 타임아웃({type(exc).__name__}) -> 서버 지연으로 "
+                          "보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                    time.sleep(30)
+                    continue
+                STOP_REQUESTS = True
+                print("신청 목록 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단",
+                      flush=True)
+                return "stopped", []
+            except Exception as exc:
+                STOP_REQUESTS = True
+                print(f"신청 목록 요청 실패({type(exc).__name__}) -> 이번 회차 중단",
+                      flush=True)
+                return "stopped", []
         location = res.headers.get("Location", "")
         if res.status_code in (301, 302, 303, 307, 308):
             target = urljoin(url, location) if location else ""
