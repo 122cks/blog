@@ -23,12 +23,14 @@
   대조한다.
 - 목록 페이지 최대 3회, 신청 목록 최대 6회(404 후보 탐색 포함),
   상세 조회 최대 5회, 간격 10초.
-- 목록은 /cp/ 1회 + 지역 키워드 검색(/cp/?stx=인천, /cp/?stx=부천)
-  2회로 구성해 가까운 지역 후보가 상세 상한(5건) 안에 들어오게 한다.
-- 목록 카드에는 지역명이 없어 지역으로 먼저 거르지 않는다.
-  경쟁률 5대1 이상 또는 신청 300명 이상 후보를 먼저 추리고,
-  상세 페이지 주소에서 포함/제외 지역을 확인한 것만 전송한다.
-  상세에서 지역이 확인되지 않으면 넣지 않는다.
+- 목록은 지역 키워드 검색 3회(/cp/?stx=인천, /cp/?stx=부천,
+  /cp/?stx=김포)로 구성한다(2026-12-20 변경: 전국 목록 /cp/는
+  상세 상한 5건을 지역 밖 후보가 소진해 제외). 검색에서 나온
+  후보에는 검색 지역을 태그해 상세 확인 순서를 먼저 준다.
+- 목록 카드에는 지역명이 없어 경쟁률 5대1 이상 또는 신청 300명
+  이상 후보를 먼저 추리고, 상세 페이지 주소에서 지역을 확인한다.
+  상세 주소에서 확인이 안 돼도 제외 지역이 아니고 지역 검색에서
+  나온 후보면 검색 지역으로 포함한다(사유 로그에 남김).
 - 타임아웃·429·403·제한 문구면 그 회차 요청을 전부 멈추고 재시도하지 않는다.
 자격증명은 코드에 넣지 않는다. 웹훅 URL·인증값은 환경변수로만 받는다.
 """
@@ -63,12 +65,16 @@ OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
 
 # 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
 DEFAULT_LIST_URLS = [
-    BASE_URL + "/cp/",
     BASE_URL + "/cp/?stx=" + "%EC%9D%B8%EC%B2%9C",  # 인천
     BASE_URL + "/cp/?stx=" + "%EB%B6%80%EC%B2%9C",  # 부천
+    BASE_URL + "/cp/?stx=" + "%EA%B9%80%ED%8F%AC",  # 김포
 ]
+# DEFAULT_LIST_URLS와 같은 순서의 검색 지역 태그.
+DEFAULT_SEARCH_REGIONS = ["인천", "부천", "김포"]
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
 LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
+SEARCH_REGIONS = ([""] * len(LIST_URLS) if _env_urls
+                  else DEFAULT_SEARCH_REGIONS[:len(LIST_URLS)])
 
 # 실행 창(2026-12-20 재설계): 평일 06:15, 15:15 / 주말 09:15, 16:15 KST부터 10분
 SCHEDULE_WEEKDAY_KST = ((6, 15), (15, 15))
@@ -528,7 +534,11 @@ def build_shortlist(candidates, applied_ids):
         if ratio < 5 and applicants < 300:
             continue
         shortlist.append((ratio, applicants, recruit, item))
-    shortlist.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    # 지역 검색에서 나온 후보를 먼저 상세 확인한다(상한 5건 소진 방지).
+    shortlist.sort(
+        key=lambda entry: (bool(entry[3].get("searchRegion")),
+                           entry[0], entry[1]),
+        reverse=True)
     return shortlist, excluded_applied
 
 
@@ -537,13 +547,18 @@ def build_shortlist(candidates, applied_ids):
 # 페이지 안 실제 탭 링크(선정/체험중/진행중 우선)만 같은 요청 상한
 # (MAX_APPLIED_CALLS) 안에서 추가로 확인한다. 주소 추측은 하지 않는다.
 APPLIED_TAB_KEYWORDS = [
+    ("선정된", "선정(체험중)"),
     ("선정", "선정(체험중)"),
     ("체험중", "선정(체험중)"),
+    ("체험 중", "선정(체험중)"),
     ("진행중", "선정(체험중)"),
     ("진행 중", "선정(체험중)"),
     ("리뷰등록", "선정(체험중)"),
+    ("리뷰 등록", "선정(체험중)"),
     ("신청중", "신청중"),
+    ("신청 중", "신청중"),
     ("신청한 캠페인", "신청중"),
+    ("신청내역", "신청중"),
     ("나의 캠페인", ""),
 ]
 
@@ -553,6 +568,13 @@ def applied_tab_links(page_html, page_url, seen_urls):
     anchors = re.findall(
         r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
         page_html or "", re.I | re.S)
+    # href가 javascript:이고 onclick에 주소가 있는 탭도 잡는다.
+    for onclick, inner in re.findall(
+            r'<a\b[^>]*onclick=["\'][^"\']*?'
+            r'(?:location\.href|location)\s*=\s*["\']([^"\']+)["\']'
+            r'[^"\']*["\'][^>]*>(.*?)</a>',
+            page_html or "", re.I | re.S):
+        anchors.append((onclick, inner))
     found = []
     for href, inner in anchors:
         label = clean_text(inner)
@@ -678,6 +700,20 @@ def fetch_applied(session, urls):
                   f"이 페이지 캠페인 {len(items)}건, 누적 {len(collected)}건"
                   f"{' (탭: ' + tab_status + ')' if tab_status else ''}",
                   flush=True)
+            if not items:
+                # 신청 0건인데 선정 건이 있을 수 있어, 탭 구조 진단을 남긴다.
+                diag = []
+                for href, inner in re.findall(
+                        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                        page, re.I | re.S):
+                    label = clean_text(inner)
+                    if label and len(label) <= 30 and any(
+                            k in label or k in href.lower() for k in
+                            ("선정", "신청", "체험", "마이", "진행", "리뷰",
+                             "mypage", "my_")):
+                        diag.append(f"'{label}'->{href[:80]}")
+                print("신청 목록 페이지 탭 후보 링크 진단: "
+                      + ("; ".join(diag[:20]) or "없음"), flush=True)
             # 선정/체험중 탭 링크를 상한 안에서 추가로 확인한다.
             for status, target, label in applied_tab_links(page, url, seen_urls):
                 if target not in [u for u, _ in queue]:
@@ -734,8 +770,14 @@ def main():
             break
         if not first_list_html:
             first_list_html, first_list_url = page, url
+        search_region = SEARCH_REGIONS[idx] if idx < len(SEARCH_REGIONS) else ""
         for item in parse_campaign_links(page, url):
-            candidates.setdefault(item["campaignId"], item)
+            item["searchRegion"] = search_region
+            prev = candidates.get(item["campaignId"])
+            if prev is None:
+                candidates[item["campaignId"]] = item
+            elif search_region and not prev.get("searchRegion"):
+                prev["searchRegion"] = search_region
 
     print(f"목록에서 캠페인 링크 {len(candidates)}건 추출", flush=True)
 
@@ -810,6 +852,12 @@ def main():
                 region = region_of(bracket.group(1))
                 if region:
                     region_reason = "제목지역표기"
+        if not region and region_reason != "제외지역" \
+                and item.get("searchRegion"):
+            # 지역 검색에서 나온 후보는 상세 주소 확인이 안 돼도
+            # 검색 지역으로 포함한다(제외 지역으로 확인된 경우 제외).
+            region = item["searchRegion"]
+            region_reason = "검색지역(상세주소미확인)"
         print(
             f"상세 확인 id={item['campaignId']} 신청 {applicants}명·모집 {recruit}명 "
             f"{ratio}대1 지역={('확인:' + region) if region else '미확인'} "

@@ -25,8 +25,14 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 # 429 방지: 하루 2번만 허용한다(2026-12-20 재설계).
 # 평일 05:45/14:45, 주말 08:45/15:45 KST부터 10분 창만 허용한다.
-# 후보 수집은 이 파서 범위 밖(선정/신청내역 동기화 전용)이라
-# candidateItems는 빈 목록으로 보내고, 실행 상태는 parseStatus로 남긴다.
+# 후보 수집(2026-12-20 추가): 공개 목록 API(/api/v2/campaigns) 최대
+# 2페이지(page=0,1), 간격 10초, 상세 접속 없이 목록 카드 정보만으로
+# 후보를 뽑는다. 체험시간은 확인 불가로 표시한다. 실패하면 그 회차
+# 전부 중단·재시도 없음(fetch_json의 중단 규칙 그대로).
+# 기준: 포함 지역(서울 강서·영등포, 부천, 김포·고양, 인천 제외구 제외)
+# 경쟁률 5:1 이상 또는 신청 300명 이상. 지역 밖이어도 서울·경기·인천
+# 안에서 경쟁률 20:1 이상이면 추천 후보로 포함해 표시한다.
+# 제외 지역(종로·용산·연수 등)은 추천에도 넣지 않는다.
 REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (14, 45))
 REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (15, 45))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
@@ -111,7 +117,7 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "applicants": a,
         "recruit": r,
         "competitionRatio": round(a / r, 1) if a and r else "",
-        "timeConfirmed": bool(possible_time),
+        "timeConfirmed": bool(possible_time) and possible_time != "확인 불가",
         "appliedChecked": applied_checked,
         "source": "parser",
         "checkedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
@@ -639,6 +645,109 @@ def parse_region(c):
     return f"{city} {sido_name}".strip()
 
 
+CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
+CANDIDATE_MAX_PAGES = 2
+CANDIDATE_PAGE_DELAY = 10.0
+EXCLUDED_REGION_TOKENS = [
+    "종로", "용산", "천호", "광진", "성북", "동작", "서초", "강남구",
+    "은평", "연수", "송도", "강화", "미추홀", "남동", "영종", "검단",
+    "원미",
+]
+
+
+def candidate_region_kind(c):
+    """(종류, 지역표기) 반환. 종류: 포함/추천/제외/지역밖.
+
+    목록 카드의 city(서울/경기/인천)와 sido.name(강서구/부천시/계양구)
+    만으로 판정한다. 상세 접속은 하지 않는다.
+    """
+    city = (c.get("city") or "").strip()
+    sido_obj = c.get("sido")
+    sido = (sido_obj.get("name") or "").strip() if isinstance(sido_obj, dict) else ""
+    region = f"{city} {sido}".strip()
+    if any(tok in sido for tok in EXCLUDED_REGION_TOKENS):
+        return "제외", region
+    if city == "서울" and any(tok in sido for tok in ("강서", "영등포")):
+        return "포함", region
+    if city == "경기" and any(tok in sido for tok in ("부천", "김포", "고양")):
+        return "포함", region
+    if city == "인천":
+        return "포함", region
+    if city in ("서울", "경기", "인천"):
+        return "추천", region
+    return "지역밖", region
+
+
+def fetch_candidates(session, applied_ids):
+    """목록 API 최대 2페이지에서 후보를 뽑는다. 상세 접속 없음.
+
+    이미 신청·선정한 캠페인(applied_ids)은 제외한다. 실패하면
+    fetch_json이 중단 표시를 세우고 빈 목록을 돌려준다(재시도 없음).
+    """
+    candidates = []
+    seen = set()
+    scanned = 0
+    for page in range(CANDIDATE_MAX_PAGES):
+        if STOP_REQUESTS:
+            break
+        if page:
+            time.sleep(CANDIDATE_PAGE_DELAY)
+        data = fetch_json(session, f"{CANDIDATE_LIST_API}?page={page}")
+        batch = extract_campaigns(data)
+        if not batch:
+            break
+        scanned += len(batch)
+        for raw in batch:
+            c = normalize_campaign_record(raw)
+            cid = c.get("id")
+            if not cid or str(cid) in seen or str(cid) in applied_ids:
+                continue
+            seen.add(str(cid))
+            # 블로그 방문형만. 배송형·기자단·클립/릴스/인스타 제외.
+            if (c.get("channel") or "").upper() != "BLOG":
+                continue
+            if (c.get("sort") or "").upper() != "VISIT":
+                continue
+            applicants = c.get("applicantCount")
+            recruit = c.get("infNum")
+            if not isinstance(applicants, (int, float)) or not recruit:
+                continue
+            ratio = applicants / recruit
+            kind, region = candidate_region_kind(c)
+            if kind == "포함":
+                if ratio < 5 and applicants < 300:
+                    continue
+                status = "후보"
+            elif kind == "추천":
+                if ratio < 20:
+                    continue
+                status = "추천(지역 밖 고경쟁률)"
+            else:
+                continue
+            candidates.append(candidate_item(
+                {
+                    "campaignId": cid,
+                    "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
+                    "region": region,
+                    "name": (c.get("title") or "").strip(),
+                    "offer": (c.get("offer") or "").strip(),
+                    "applicants": int(applicants),
+                    "recruit": int(recruit),
+                },
+                status=status,
+                possible_time="확인 불가",
+                apply_end=format_date(c.get("applyEndAt")),
+                review_end="",
+                applied_checked=True,
+            ))
+    candidates.sort(
+        key=lambda it: (it["status"] != "후보",
+                        -(it["competitionRatio"] or 0)))
+    print(f"후보 수집: 목록 {scanned}건 스캔, 후보 {len(candidates)}건 "
+          f"(추천 포함, 체험시간 확인 불가)", flush=True)
+    return candidates
+
+
 def main():
     if REVIEWNOTE_PAUSED:
         print("리뷰노트 동기화 일시중지 상태(REVIEWNOTE_PAUSED=True) -> 접속하지 않고 건너뜁니다.", flush=True)
@@ -806,13 +915,20 @@ def main():
             "keywords": keywords,
         })
 
+    # 후보 수집: 신청·선정 동기화가 끝난 뒤 목록 API 최대 2페이지.
+    # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
+    candidate_items = []
+    if not STOP_REQUESTS and not rate_limited:
+        time.sleep(CANDIDATE_PAGE_DELAY)
+        applied_id_set = {str(c.get("id")) for c in merged_campaigns if c.get("id")}
+        candidate_items = fetch_candidates(session, applied_id_set)
+
     print(
-        f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 제외대상 {len(removed_applied_ids)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...",
+        f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 후보 {len(candidate_items)}건 / 제외대상 {len(removed_applied_ids)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...",
         flush=True,
     )
     # 추출 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
-    # candidateItems는 이 파서 범위 밖이라 빈 목록이다.
-    send_webhook(session, applied_items, [], items=items,
+    send_webhook(session, applied_items, candidate_items, items=items,
                  removed_applied_ids=removed_applied_ids,
                  counts={"detailCalls": detail_calls,
                          "selected": len(items),
