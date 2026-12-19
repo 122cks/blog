@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""미블(mrblog.net) 인증 파싱 -> 체험단 시트 웹훅 전송.
+
+사용자가 네이버 로그인 후 복사한 Cookie 값을 저장소 비밀값
+MRBLOG_AUTH로 받아 Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
+
+동작:
+- 내 신청 목록(/mypage/campaigns)을 가져와 신청내역 시트에 반영한다
+  (payload appliedItems, 기존 파서들과 동일).
+- 지역 검색 최대 4회(인천·부천·김포·고양), 상세는 신규 후보만 최대 8건,
+  요청 간격 최소 5초. 후보는 로그에 단계별 건수와 함께 남기고,
+  이미 신청한 캠페인은 후보에서 제외한다.
+- 실행 창: 10:15·19:15 KST부터 10분(리뷰노트 10:00·19:00,
+  강남맛집 10:30·19:30과 겹치지 않음). 수동 검증은 MRBLOG_FORCE_RUN=1.
+- 인증 만료(로그인 페이지 이동)·실패 시 그 회차 중단, 재시도 없음.
+"""
+import html
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, urljoin
+
+import requests
+
+BASE_URL = "https://www.mrblog.net"
+WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
+AUTH_RAW = os.environ.get("MRBLOG_AUTH", "").strip()
+
+SCHEDULE_TIMES_KST = {(10, 15), (19, 15)}
+SCHEDULE_WINDOW_MINUTES = 10
+SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
+MAX_DETAIL_CALLS = 8
+REQUEST_DELAY = 5.0
+
+INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
+                  "화곡", "발산", "영등포", "여의도", "문래"]
+EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종", "검단",
+                  "원미", "종로", "용산", "천호", "광진", "성북", "동작",
+                  "서초", "강남구", "은평"]
+EXCLUDE_TYPES = ["배송", "재택", "기자단", "릴스", "클립"]
+RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
+                       "captcha", "Too Many Requests"]
+
+STOP = False
+LAST_REQUEST_AT = 0.0
+
+
+def kst_now():
+    return datetime.now(timezone(timedelta(hours=9)))
+
+
+def schedule_allowed(now):
+    if os.environ.get("MRBLOG_FORCE_RUN", "").strip() == "1":
+        return True, f"KST {now:%Y-%m-%d %H:%M} 강제 실행(수동 검증)"
+    mins = now.hour * 60 + now.minute
+    for h, m in SCHEDULE_TIMES_KST:
+        if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
+            return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({h:02d}:{m:02d} 실행)"
+    return False, f"KST {now:%H:%M} (허용: 10:15, 19:15 창)"
+
+
+def clean(raw):
+    txt = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
+    txt = re.sub(r"</p>|</div>|</li>|</tr>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    lines = [re.sub(r"[ \t]+", " ", l).strip()
+             for l in html.unescape(txt).splitlines()]
+    return "\n".join(l for l in lines if l).strip()
+
+
+def fetch(session, url, label):
+    """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음."""
+    global STOP, LAST_REQUEST_AT
+    if STOP:
+        print("이전 실패로 이번 회차 미블 요청을 중단합니다.", flush=True)
+        return ""
+    wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
+    if LAST_REQUEST_AT and wait > 0:
+        time.sleep(wait)
+    try:
+        res = session.get(url, timeout=30, allow_redirects=True)
+    except Exception as exc:
+        STOP = True
+        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단, 재시도 없음", flush=True)
+        return ""
+    LAST_REQUEST_AT = time.time()
+    final = res.url or ""
+    if res.status_code != 200:
+        STOP = True
+        print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
+        return ""
+    if "/login" in final or "네이버 로그인" in res.text[:5000] and "마이페이지" not in res.text:
+        STOP = True
+        print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
+              "MRBLOG_AUTH 값을 갱신해 주세요.", flush=True)
+        return ""
+    for phrase in RESTRICTION_PHRASES:
+        if phrase.lower() in res.text.lower():
+            STOP = True
+            print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음", flush=True)
+            return ""
+    res.encoding = res.apparent_encoding or "utf-8"
+    return res.text
+
+
+def parse_cards(page):
+    cards = re.findall(
+            r'<a href="(https://www\.mrblog\.net/campaigns/\d+)"[^>]*class="campaign_item"[^>]*>(.*?)</a>',
+            page, re.S)
+    if cards:
+        return [card_dict(link, inner) for link, inner in cards]
+    # 폴백: 상세 링크 주변 텍스트
+    out, seen = [], set()
+    for m in re.finditer(r'href="((?:https://www\.mrblog\.net)?/campaigns/(\d+))"', page):
+        link = urljoin(BASE_URL, m.group(1))
+        if link in seen:
+            continue
+        seen.add(link)
+        out.append(card_dict(link, page[m.start():m.start() + 1500]))
+    return out
+
+
+def card_dict(link, inner):
+    def grab(pat):
+        m = re.search(pat, inner, re.S)
+        return clean(m.group(1)) if m else ""
+    icon = re.search(r'sns_icon (\w+)', inner)
+    area = grab(r'class="area">(.*?)</span>')
+    type_token = ""
+    for t in EXCLUDE_TYPES:
+        if area.startswith(t):
+            type_token, area = t, area[len(t):].strip()
+            break
+    cnt = re.search(r"신청\s*(?:<strong>)?([\d,]+)명.*?(?:</strong>)?\s*/\s*모집\s*([\d,]+)명",
+                    inner, re.S)
+    cid = re.search(r"/campaigns/(\d+)", link)
+    return {
+        "campaignId": cid.group(1) if cid else "",
+        "link": link,
+        "channel": icon.group(1) if icon else "",
+        "type": type_token,
+        "region": area,
+        "name": grab(r'class="subject">(.*?)</strong>'),
+        "offer": grab(r'class="desc">(.*?)</p>'),
+        "dday": grab(r'class="d_day">\s*(.*?)\s*</span>'),
+        "applicants": int(cnt.group(1).replace(",", "")) if cnt else None,
+        "recruit": int(cnt.group(2).replace(",", "")) if cnt else None,
+        "text": clean(inner),
+    }
+
+
+def region_ok(text):
+    if any(t in text for t in EXCLUDE_TOKENS):
+        return False
+    return any(t in text for t in INCLUDE_TOKENS)
+
+
+def extract_deadline(text, keywords):
+    for kw in keywords:
+        m = re.search(kw + r"[^\d]{0,12}(\d{4})[-./](\d{1,2})[-./](\d{1,2})", text)
+        if m:
+            return f"{int(m.group(2))}/{int(m.group(3))}"
+        m = re.search(kw + r"[^\d]{0,12}(\d{1,2})[-./](\d{1,2})", text)
+        if m:
+            return f"{int(m.group(1))}/{int(m.group(2))}"
+    return ""
+
+
+def status_of(text):
+    for label in ["선정", "신청중", "신청", "확인", "사용", "종료", "미선정"]:
+        if label in text:
+            return "선정(체험중)" if label == "선정" else (
+                "신청중" if label in ("신청중", "신청") else label)
+    return "신청중"
+
+
+def main():
+    now = kst_now()
+    allowed, reason = schedule_allowed(now)
+    if not allowed:
+        print(f"미블 스케줄 실행 건너뜀 ({reason})", flush=True)
+        return
+    if not AUTH_RAW:
+        print("MRBLOG_AUTH가 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    if not WEBHOOK_URL:
+        print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    cookie = AUTH_RAW
+    for prefix in ("cookie:", "Cookie:"):
+        if cookie.startswith(prefix):
+            cookie = cookie[len(prefix):].strip()
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": BASE_URL + "/",
+        "Cookie": cookie,
+    })
+
+    # 1단계: 내 신청 목록
+    page = fetch(session, BASE_URL + "/mypage/campaigns", "신청 목록")
+    if STOP:
+        print("미블 인증/접속 실패로 이번 회차 중단합니다. 재시도하지 않습니다.", flush=True)
+        return
+    applied_cards = parse_cards(page)
+    applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
+    print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
+
+    applied_items = []
+    for c in applied_cards:
+        if not c["name"]:
+            continue
+        a, r = c["applicants"], c["recruit"]
+        applied_items.append({
+            "platform": "미블",
+            "status": status_of(c["text"]),
+            "region": c["region"],
+            "storeName": c["name"],
+            "benefit": c["offer"],
+            "possibleDays": "",
+            "possibleTime": "",
+            "impossibleDays": "",
+            "applyEndAt": extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"]),
+            "reviewEndAt": extract_deadline(c["text"], ["리뷰 마감", "후기 마감"]),
+            "contact": "",
+            "link": c["link"],
+            "campaignId": c["campaignId"],
+            "businessGuide": "",
+            "keywords": "",
+            "applicants": a,
+            "recruit": r,
+            "competitionRatio": round(a / r, 1) if a and r else "",
+        })
+    print(f"신청내역 반영 대상 {len(applied_items)}건", flush=True)
+
+    # 2단계: 지역 검색 최대 4회, 후보 수집
+    candidates = {}
+    for kw in SEARCH_KEYWORDS:
+        url = BASE_URL + "/campaigns/search?query=" + quote(kw)
+        page = fetch(session, url, f"지역 검색({kw})")
+        if STOP:
+            break
+        cards = parse_cards(page)
+        kept = 0
+        for c in cards:
+            if c["campaignId"] in applied_ids or c["campaignId"] in candidates:
+                continue
+            if c["channel"] and c["channel"] != "blog":
+                continue
+            if c["type"] in EXCLUDE_TYPES:
+                continue
+            if not region_ok(f"{c['region']} {c['name']}"):
+                continue
+            a, r = c["applicants"], c["recruit"]
+            if not a or not r or (a / r < 5 and a < 300):
+                continue
+            candidates[c["campaignId"]] = c
+            kept += 1
+        print(f"지역 검색 {kw}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건", flush=True)
+
+    # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
+    ordered = sorted(candidates.values(),
+                     key=lambda c: -(c["applicants"] / c["recruit"]))
+    detail_calls = 0
+    for c in ordered:
+        if detail_calls >= MAX_DETAIL_CALLS or STOP:
+            break
+        detail_calls += 1
+        detail = fetch(session, c["link"], "상세")
+        if STOP:
+            break
+        text = clean(detail)
+        c["experience_time"] = extract_deadline(
+            text, ["방문 시간", "체험 시간", "이용 시간", "운영 시간"]) or ""
+        m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
+        if m:
+            c["experience_time"] = m.group(1).strip()
+        c["review_deadline"] = extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+        print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
+              f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
+              f"{c['applicants'] / c['recruit']:.1f}대1 "
+              f"체험시간={c.get('experience_time') or '미확인'}", flush=True)
+
+    print(f"미블 후보 {len(ordered)}건 (상세조회 {detail_calls}회), "
+          f"신청내역 반영 {len(applied_items)}건", flush=True)
+    for c in ordered:
+        print(f"후보: {c['region']} {c['name']} 신청 {c['applicants']}명·"
+              f"모집 {c['recruit']}명 {c['applicants'] / c['recruit']:.1f}대1 {c['link']}",
+              flush=True)
+
+    if STOP and not applied_items:
+        print("요청 실패로 시트 전송 없이 중단합니다.", flush=True)
+        return
+    hook = session.post(WEBHOOK_URL, json={
+        "items": [],
+        "appliedItems": applied_items,
+        "removedAppliedIds": [],
+    }, timeout=30)
+    hook.raise_for_status()
+    print("시트 반영 결과:", hook.text[:500], flush=True)
+
+
+if __name__ == "__main__":
+    main()
