@@ -99,6 +99,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
+                 metric_items=None,
                  reason="", counts=None, items=None, removed_applied_ids=None):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
@@ -114,6 +115,7 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": items or [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
+        "metricItems": metric_items or [],
         "removedAppliedIds": removed_applied_ids or [],
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
@@ -441,6 +443,45 @@ def candidate_ok(c, applied_ids, seen_ids):
     return True
 
 
+def metric_due(now):
+    """블로그 등급·총점은 주 1회(월요일 아침)와 강제 실행에서만 1회 조회."""
+    if os.environ.get("CHEHEOMIN_FORCE_RUN", "").strip() == "1":
+        return True
+    return now.weekday() == 0 and now.hour < 12
+
+
+def fetch_profile_metric(session, now):
+    """마이페이지 1회 조회로 블로그 등급·총점 추출 시도.
+    등급 문구가 없으면 확인 불가로 로그만 남기고 후보 수집은 계속한다."""
+    if STOP or not metric_due(now):
+        return []
+    page = fetch(session, BASE_URL + "/mypage", "마이페이지 등급",
+                 allow_404=True)
+    if not page:
+        print("체험인 등급 확인 불가(마이페이지 없음/중단)", flush=True)
+        return []
+    text = clean(page)
+    grade_m = (re.search(r"블로그\s*등급\s*[:：]?\s*([A-Za-z+]{1,4}|최적\d|준최적\d|일반)", text)
+               or re.search(r"\b(SS|S|A|B|C)\s*등급", text))
+    score_m = (re.search(r"총점\s*([\d.]+)\s*점", text)
+               or re.search(r'"(?:totalScore|blogScore|gradeScore)"\s*:\s*([\d.]+)', page))
+    if not (grade_m or score_m):
+        print("체험인 등급·총점 문구 미발견(프로필 API/페이지 구조 확인 필요)",
+              flush=True)
+        return []
+    item = {
+        "platform": PLATFORM_NAME,
+        "date": now.strftime("%Y-%m-%d"),
+        "grade": grade_m.group(1) if grade_m else "",
+        "totalScore": float(score_m.group(1)) if score_m else "",
+        "note": "마이페이지 블로그 등급·총점",
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": BASE_URL + "/mypage",
+    }
+    print(f"체험인 지표: 등급 {item['grade']} 총점 {item['totalScore']}", flush=True)
+    return [item]
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -636,7 +677,9 @@ def main():
             apply_end=c.get("apply_end", ""),
             review_end=c.get("review_deadline", "") or c.get("review_end", ""))
         for c in ordered]
+    metric_items = fetch_profile_metric(session, now) if not STOP else []
     send_webhook(session, applied_items, candidate_items,
+                 metric_items=metric_items,
                  counts={"detailCalls": detail_calls,
                          "searchCalls": search_calls})
 

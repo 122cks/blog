@@ -27,10 +27,7 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 평일 05:45/14:45, 주말 08:45/15:45 KST부터 10분 창만 허용한다.
 # 후보 수집(2026-12-20 추가): 공개 목록 API(/api/v2/campaigns) 최대
 # 2페이지(page=0,1), 간격 10초, 상세 접속 없이 목록 카드 정보만으로
-# 후보를 뽑는다. limit을 안 주면 페이지당 16건만 와서 2페이지 32건
-# 스캔에 그치고 배송형 등이 섞인다. channel=BLOG&sort=VISIT&
-# limit=96으로 요청해야 오프라인 검증처럼 1페이지 96건이 온다.
-# 체험시간은 확인 불가로 표시한다. 실패하면 그 회차
+# 후보를 뽑는다. 체험시간은 확인 불가로 표시한다. 실패하면 그 회차
 # 전부 중단·재시도 없음(fetch_json의 중단 규칙 그대로).
 # 기준: 포함 지역(서울 강서·영등포, 부천, 김포·고양, 인천 제외구 제외)
 # 경쟁률 5:1 이상 또는 신청 300명 이상. 지역 밖이어도 서울·경기·인천
@@ -49,6 +46,7 @@ STOP_REQUESTS = False
 
 PLATFORM_NAME = "리뷰노트"
 PARSE_STARTED_AT = ""
+PROFILE_METRIC = {}
 STOP_KIND = ""
 STOP_REASON = ""
 
@@ -76,6 +74,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
+                 metric_items=None,
                  reason="", counts=None, items=None, removed_applied_ids=None):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
@@ -91,6 +90,7 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": items or [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
+        "metricItems": metric_items or [],
         "removedAppliedIds": removed_applied_ids or [],
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
@@ -335,6 +335,31 @@ def fetch_json(session, url):
               flush=True)
         return {}
 
+def extract_profile_metric(raw):
+    """프로필 응답(HTML/JSON)에서 노출점수·등급·방문자 추출. 추가 요청 없음."""
+    text = clean_text(raw or "")
+    metric = {}
+    score_m = re.search(r"노출점수\s*([\d.]+)\s*점", text) or \
+        re.search(r'"(?:exposureScore|exposure_score|score)"\s*:\s*([\d.]+)', raw or "")
+    if score_m:
+        metric["exposureScore"] = float(score_m.group(1))
+    grade_m = re.search(r"(프리미어|인플루언서|고급|중급|초급|일반)\s*(?:등급)?", text)
+    if grade_m:
+        metric["grade"] = grade_m.group(1)
+    vis_m = re.search(r"방문자\s*([\d,]+)\s*명", text) or \
+        re.search(r'"(?:visitorCount|visitors|dailyVisitors)"\s*:\s*([\d,]+)', raw or "")
+    if vis_m:
+        metric["visitors"] = int(vis_m.group(1).replace(",", ""))
+    return metric
+
+
+def metric_due(now):
+    """노출점수는 주 1회(목요일) 갱신. 목요일 아침 회차와 강제 실행에서만 전송."""
+    if os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1":
+        return True
+    return now.weekday() == 3 and now.hour < 12
+
+
 def fetch_profile_active_ids(session, profile_url):
     if not profile_url or STOP_REQUESTS:
         return set()
@@ -362,6 +387,12 @@ def fetch_profile_active_ids(session, profile_url):
                   f"프로필 조회 HTTP {res.status_code}")
         print(f"프로필 조회 HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return set()
+    global PROFILE_METRIC
+    PROFILE_METRIC = extract_profile_metric(res.text)
+    if PROFILE_METRIC:
+        print(f"프로필 지표 추출: {PROFILE_METRIC}", flush=True)
+    else:
+        print("프로필 지표 문구 미발견(노출점수·등급·방문자 확인 불가)", flush=True)
     ids = set(re.findall(r"/campaigns/(\d+)", res.text))
     if ids:
         print(f"프로필 진행중 캠페인 ID {len(ids)}건 확인", flush=True)
@@ -650,7 +681,6 @@ def parse_region(c):
 
 CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
 CANDIDATE_MAX_PAGES = 2
-CANDIDATE_PAGE_SIZE = 96
 CANDIDATE_PAGE_DELAY = 10.0
 EXCLUDED_REGION_TOKENS = [
     "종로", "용산", "천호", "광진", "성북", "동작", "서초", "강남구",
@@ -687,84 +717,46 @@ def fetch_candidates(session, applied_ids):
 
     이미 신청·선정한 캠페인(applied_ids)은 제외한다. 실패하면
     fetch_json이 중단 표시를 세우고 빈 목록을 돌려준다(재시도 없음).
-    스캔 건수와 단계별 탈락 사유를 로그와 parseStatus counts에 남긴다.
     """
     candidates = []
     seen = set()
-    stats = {
-        "candidateScanned": 0,
-        "candidatePages": 0,
-        "candidateDuplicateOrApplied": 0,
-        "candidateDropChannel": 0,
-        "candidateDropSort": 0,
-        "candidateDropMissingCounts": 0,
-        "candidateDropExcludedRegion": 0,
-        "candidateDropOutsideCapital": 0,
-        "candidateDropIncludedBelowThreshold": 0,
-        "candidateDropRecommendBelow20": 0,
-        "candidateIncluded": 0,
-        "candidateRecommend": 0,
-    }
+    scanned = 0
     for page in range(CANDIDATE_MAX_PAGES):
         if STOP_REQUESTS:
             break
         if page:
             time.sleep(CANDIDATE_PAGE_DELAY)
-        # limit 누락 시 페이지당 16건만 온다(2페이지 32건 스캔 원인).
-        # 블로그 방문형 필터를 서버에서 걸어 배송형 등에 스캔을 낭비하지 않는다.
-        url = (f"{CANDIDATE_LIST_API}?page={page}"
-               f"&channel=BLOG&sort=VISIT&limit={CANDIDATE_PAGE_SIZE}")
-        data = fetch_json(session, url)
+        data = fetch_json(session, f"{CANDIDATE_LIST_API}?page={page}")
         batch = extract_campaigns(data)
         if not batch:
-            print(f"후보 수집 page={page}: 응답 0건, 중단", flush=True)
             break
-        stats["candidatePages"] += 1
-        stats["candidateScanned"] += len(batch)
-        meta = ""
-        if isinstance(data, dict):
-            meta = (f" total_count={data.get('total_count')}"
-                    f" total_pages={data.get('total_pages')}"
-                    f" has_more={data.get('has_more')}")
-        print(f"후보 수집 page={page}: {len(batch)}건 수신{meta}", flush=True)
+        scanned += len(batch)
         for raw in batch:
             c = normalize_campaign_record(raw)
             cid = c.get("id")
             if not cid or str(cid) in seen or str(cid) in applied_ids:
-                stats["candidateDuplicateOrApplied"] += 1
                 continue
             seen.add(str(cid))
             # 블로그 방문형만. 배송형·기자단·클립/릴스/인스타 제외.
             if (c.get("channel") or "").upper() != "BLOG":
-                stats["candidateDropChannel"] += 1
                 continue
             if (c.get("sort") or "").upper() != "VISIT":
-                stats["candidateDropSort"] += 1
                 continue
             applicants = c.get("applicantCount")
             recruit = c.get("infNum")
             if not isinstance(applicants, (int, float)) or not recruit:
-                stats["candidateDropMissingCounts"] += 1
                 continue
             ratio = applicants / recruit
             kind, region = candidate_region_kind(c)
             if kind == "포함":
                 if ratio < 5 and applicants < 300:
-                    stats["candidateDropIncludedBelowThreshold"] += 1
                     continue
                 status = "후보"
-                stats["candidateIncluded"] += 1
             elif kind == "추천":
                 if ratio < 20:
-                    stats["candidateDropRecommendBelow20"] += 1
                     continue
                 status = "추천(지역 밖 고경쟁률)"
-                stats["candidateRecommend"] += 1
-            elif kind == "제외":
-                stats["candidateDropExcludedRegion"] += 1
-                continue
             else:
-                stats["candidateDropOutsideCapital"] += 1
                 continue
             candidates.append(candidate_item(
                 {
@@ -785,19 +777,9 @@ def fetch_candidates(session, applied_ids):
     candidates.sort(
         key=lambda it: (it["status"] != "후보",
                         -(it["competitionRatio"] or 0)))
-    print(
-        f"후보 수집: 목록 {stats['candidateScanned']}건 스캔"
-        f"({stats['candidatePages']}페이지), 후보 {len(candidates)}건"
-        f"(포함 {stats['candidateIncluded']}건·추천 {stats['candidateRecommend']}건,"
-        f" 체험시간 확인 불가) / 탈락: 중복·신청 {stats['candidateDuplicateOrApplied']}건,"
-        f" 채널 {stats['candidateDropChannel']}건, 방문형 아님 {stats['candidateDropSort']}건,"
-        f" 신청자수 없음 {stats['candidateDropMissingCounts']}건,"
-        f" 제외 지역 {stats['candidateDropExcludedRegion']}건,"
-        f" 수도권 밖 {stats['candidateDropOutsideCapital']}건,"
-        f" 포함 지역 기준 미달 {stats['candidateDropIncludedBelowThreshold']}건,"
-        f" 지역 밖 20:1 미만 {stats['candidateDropRecommendBelow20']}건",
-        flush=True)
-    return candidates, stats
+    print(f"후보 수집: 목록 {scanned}건 스캔, 후보 {len(candidates)}건 "
+          f"(추천 포함, 체험시간 확인 불가)", flush=True)
+    return candidates
 
 
 def main():
@@ -970,11 +952,25 @@ def main():
     # 후보 수집: 신청·선정 동기화가 끝난 뒤 목록 API 최대 2페이지.
     # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
     candidate_items = []
-    candidate_stats = {}
     if not STOP_REQUESTS and not rate_limited:
         time.sleep(CANDIDATE_PAGE_DELAY)
         applied_id_set = {str(c.get("id")) for c in merged_campaigns if c.get("id")}
-        candidate_items, candidate_stats = fetch_candidates(session, applied_id_set)
+        candidate_items = fetch_candidates(session, applied_id_set)
+
+    metric_items = []
+    if PROFILE_METRIC and metric_due(kst_now):
+        metric_items = [{
+            "platform": PLATFORM_NAME,
+            "date": kst_now.strftime("%Y-%m-%d"),
+            "grade": PROFILE_METRIC.get("grade", ""),
+            "exposureScore": PROFILE_METRIC.get("exposureScore", ""),
+            "visitors": PROFILE_METRIC.get("visitors", ""),
+            "note": "노출점수 주 1회(목요일) 갱신",
+            "checkedAt": kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+            "sourceUrl": "https://www.reviewnote.co.kr/users/my_campaign",
+        }]
+    elif not REVIEWNOTE_PROFILE_URL:
+        print("REVIEWNOTE_PROFILE_URL 미설정 -> 지표 확인 불가", flush=True)
 
     print(
         f"리뷰노트 선정 {len(items)}건 / 신청내역 {len(applied_items)}건 / 후보 {len(candidate_items)}건 / 제외대상 {len(removed_applied_ids)}건 (상세조회 {detail_calls}회). 시트 웹훅 전송 중...",
@@ -982,11 +978,11 @@ def main():
     )
     # 추출 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
     send_webhook(session, applied_items, candidate_items, items=items,
+                 metric_items=metric_items,
                  removed_applied_ids=removed_applied_ids,
                  counts={"detailCalls": detail_calls,
                          "selected": len(items),
-                         "removed": len(removed_applied_ids),
-                         **candidate_stats})
+                         "removed": len(removed_applied_ids)})
 
 
 if __name__ == "__main__":

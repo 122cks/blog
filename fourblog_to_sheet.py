@@ -21,6 +21,7 @@ Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
 - 인증 만료·실패·제한 신호 시 그 회차 중단, 재시도 없음.
 """
 import html
+import json as _json
 import os
 import re
 import time
@@ -98,6 +99,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
+                 metric_items=None,
                  reason="", counts=None, items=None, removed_applied_ids=None):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
@@ -113,6 +115,7 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": items or [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
+        "metricItems": metric_items or [],
         "removedAppliedIds": removed_applied_ids or [],
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
@@ -352,6 +355,110 @@ def fetch_applied(session):
     return None
 
 
+BLOG_ID = os.environ.get("BLOG_ID", "moovlog").strip() or "moovlog"
+POPOMON_PROFILE_URL = os.environ.get("POPOMON_PROFILE_URL", "").strip()
+
+
+def metric_due(now):
+    """블지수·포포몬 지표는 주 1회(월요일 아침)와 강제 실행에서만 조회."""
+    if os.environ.get("FOURBLOG_FORCE_RUN", "").strip() == "1":
+        return True
+    return now.weekday() == 0 and now.hour < 12
+
+
+def fetch_bljisu_metric(now):
+    """포블로그 블지수 공개 조회(SSE) 1회. 로그인·쿠키 없이 조회한다."""
+    if not metric_due(now):
+        return []
+    url = "https://bjs.4blog.net/bjs/check/stream?blogIds=" + BLOG_ID
+    try:
+        time.sleep(REQUEST_DELAY)
+        with requests.get(url, timeout=(15, 90), stream=True, headers={
+                "User-Agent": "Mozilla/5.0", "Accept": "text/event-stream"}) as res:
+            if res.status_code != 200:
+                print(f"블지수 조회 HTTP {res.status_code} -> 지표 확인 불가",
+                      flush=True)
+                return []
+            blog = None
+            for line in res.iter_lines(decode_unicode=True):
+                if line and line.startswith("data:"):
+                    try:
+                        data = _json.loads(line[5:])
+                    except Exception:
+                        continue
+                    if data.get("type") == "analyzed":
+                        blog = data.get("blog") or {}
+                        break
+    except Exception as exc:
+        print(f"블지수 조회 실패({type(exc).__name__}) -> 지표 확인 불가, 재시도 없음",
+              flush=True)
+        return []
+    if not blog or blog.get("score") is None:
+        print("블지수 값 미발견 -> 지표 확인 불가", flush=True)
+        return []
+    info = blog.get("info") or {}
+    score = max(1.0, min(10.0, int(blog["score"] // 100000) / 10))
+    rank = (blog.get("percentile") or {}).get("rank", "")
+    item = {
+        "platform": PLATFORM_NAME,
+        "date": now.strftime("%Y-%m-%d"),
+        "blogIndex": score,
+        "visitors": info.get("todayVisitors", ""),
+        "dailyVisitors": info.get("todayVisitors", ""),
+        "neighbors": info.get("neighborCount", ""),
+        "note": f"블지수 공개 조회 {rank}, 최근 방문자 합계 "
+                f"{info.get('recentVisitorSum', '')}, 총 방문자 "
+                f"{info.get('totalVisitors', '')}",
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": "https://bjs.4blog.net/check",
+    }
+    print(f"블지수 지표: {score} {rank} 이웃 {item['neighbors']}", flush=True)
+    return [item]
+
+
+def fetch_popomon_metric(now):
+    """포포몬 공개 프로필 1회 조회. POPOMON_PROFILE_URL 미설정이면 확인 불가."""
+    if not metric_due(now):
+        return []
+    if not POPOMON_PROFILE_URL:
+        print("POPOMON_PROFILE_URL 미설정 -> 포포몬 지표 확인 불가", flush=True)
+        return []
+    try:
+        time.sleep(REQUEST_DELAY)
+        res = requests.get(POPOMON_PROFILE_URL, timeout=(15, 90),
+                           headers={"User-Agent": "Mozilla/5.0"})
+        if res.status_code != 200:
+            print(f"포포몬 프로필 HTTP {res.status_code} -> 지표 확인 불가",
+                  flush=True)
+            return []
+    except Exception as exc:
+        print(f"포포몬 프로필 조회 실패({type(exc).__name__}) -> 확인 불가, 재시도 없음",
+              flush=True)
+        return []
+    text = clean(res.text)
+    grade_m = re.search(r"(최적\d\+?|준최적\d|일반)\s*\n?\s*총 방문자", text) or \
+        re.search(r"블로그 등급 분석[\s\S]{0,400}?(최적\d\+?|준최적\d|일반)", text)
+    daily_m = re.search(r"일 방문자\s*\n?\s*([\d,]+)", text)
+    neigh_m = re.search(r"총 이웃수\s*\n?\s*([\d,]+)", text)
+    if not (grade_m or daily_m):
+        print("포포몬 등급·일방문자 문구 미발견 -> 지표 확인 불가", flush=True)
+        return []
+    item = {
+        "platform": "포포몬",
+        "date": now.strftime("%Y-%m-%d"),
+        "grade": grade_m.group(1) if grade_m else "",
+        "dailyVisitors": int(daily_m.group(1).replace(",", "")) if daily_m else "",
+        "visitors": int(daily_m.group(1).replace(",", "")) if daily_m else "",
+        "neighbors": int(neigh_m.group(1).replace(",", "")) if neigh_m else "",
+        "note": "공개 프로필 블로그 등급 분석",
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": POPOMON_PROFILE_URL,
+    }
+    print(f"포포몬 지표: {item['grade']} 일방문자 {item['dailyVisitors']}",
+          flush=True)
+    return [item]
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -493,7 +600,11 @@ def main():
             review_end=c.get("reviewEndAt", ""),
             impossible_days=c.get("impossibleDays", ""))
         for c in candidates]
+    metric_items = []
+    if not STOP:
+        metric_items = fetch_bljisu_metric(now) + fetch_popomon_metric(now)
     send_webhook(session, applied_items, candidate_items,
+                 metric_items=metric_items,
                  counts={"detailCalls": detail_calls})
 
 

@@ -97,6 +97,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
+                 metric_items=None,
                  reason="", counts=None):
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
@@ -107,6 +108,7 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
+        "metricItems": metric_items or [],
         "removedAppliedIds": [],
         "parseStatus": parse_status_payload(status, reason, merged),
     }, timeout=30)
@@ -359,6 +361,44 @@ def discover_applied_path(session, page):
     return found[:4]
 
 
+def metric_due(now):
+    """PASS 등급은 매주 월요일 배정. 월요일 아침 회차와 강제 실행에서만 1회 조회."""
+    if os.environ.get(FORCE_ENV_NAME, "").strip() == "1":
+        return True
+    return now.weekday() == 0 and now.hour < 12
+
+
+def fetch_pass_metric(session, now):
+    """디너패스 페이지 1회 조회로 등급·상위% 추출. 실패해도 후보 수집은 계속하되
+    제한 신호면 fetch가 STOP을 세운다."""
+    if STOP or not metric_due(now):
+        return []
+    page = fetch(session, BASE_URL + "/pass", "디너패스 등급", allow_404=True)
+    if not page:
+        print("디너패스 등급 확인 불가(페이지 없음/중단)", flush=True)
+        return []
+    text = clean(page)
+    grade_m = re.search(r"\b(Bronze|Silver|Gold|Platinum)\b", text)
+    local_m = re.search(r"로컬 키워드 노출[^%]{0,40}상위\s*([\d.]+)\s*%", text)
+    overall_m = re.search(r"전체 블로그 기준\s*상위\s*([\d.]+)\s*%", text)
+    if not (grade_m or local_m or overall_m):
+        print("디너패스 등급 문구 미발견(로그인 상태·페이지 구조 확인 필요)", flush=True)
+        return []
+    item = {
+        "platform": PLATFORM_NAME,
+        "date": now.strftime("%Y-%m-%d"),
+        "grade": grade_m.group(1) if grade_m else "",
+        "localPercentile": float(local_m.group(1)) if local_m else "",
+        "overallPercentile": float(overall_m.group(1)) if overall_m else "",
+        "note": "PASS 등급 매주 월요일 배정",
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
+        "sourceUrl": BASE_URL + "/pass",
+    }
+    print(f"디너패스 지표: {item['grade']} 로컬 상위 {item['localPercentile']}% "
+          f"전체 상위 {item['overallPercentile']}%", flush=True)
+    return [item]
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -456,6 +496,8 @@ def main():
             "competitionRatio": round(a / r, 1) if a and r else "",
         })
 
+    metric_items = fetch_pass_metric(session, now)
+
     # 2단계: 후보 수집 (검색 최대 4회)
     candidates = {}
     search_calls = 0
@@ -511,6 +553,7 @@ def main():
                        applied_checked=applied_checked)
         for c in ordered]
     send_webhook(session, applied_items, candidate_items,
+                 metric_items=metric_items,
                  status=None if applied_checked else "not_found",
                  reason="" if applied_checked else "신청 목록 경로 확인 불가",
                  counts={"detailCalls": detail_calls,
