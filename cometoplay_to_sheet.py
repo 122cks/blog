@@ -11,7 +11,7 @@
 - 지역 검색 최대 4회(인천·부천·김포·고양). 검색 폼 주소는 메인 페이지
   HTML에서 발견해 쓰고(추측 주소 반복 접속 방지), 못 찾으면
   /search.php?stx= 폴백 1종만 쓴다.
-- 상세는 신규 후보만 최대 8건, 요청 간격 최소 5초.
+- 상세는 신규 후보만 최대 8건, 요청 간격 최소 10초.
 - 후보 기준: 서울 강서·영등포, 부천(원미구 제외), 인천(연수·송도·
   강화·미추홀·남동·영종·검단 제외), 김포, 고양. 경쟁률 5:1 이상
   또는 신청 300명 이상, 방문형만(배송형·재택·기자단 제외).
@@ -38,7 +38,7 @@ SCHEDULE_TIMES_KST = {(11, 15), (20, 15)}
 SCHEDULE_WINDOW_MINUTES = 10
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8
-REQUEST_DELAY = 5.0
+REQUEST_DELAY = 10.0  # 서버 지연 배려: 요청 간격 여유 있게
 
 INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
                   "화곡", "발산", "영등포", "여의도", "문래"]
@@ -91,8 +91,17 @@ def stop(reason):
     print(reason + " -> 이번 회차 중단, 재시도 없음", flush=True)
 
 
+def stop_timeout(label, exc):
+    stop(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
+         "-> 서버 지연으로 구분")
+
+
+def stop_fail(label, exc):
+    stop(f"{label} 요청 실패({type(exc).__name__})")
+
+
 def fetch(session, url, label, auth_required=False):
-    """실패 시 STOP을 세우고 빈 문자열 반환. 재시도 없음."""
+    """실패 시 STOP을 세우고 빈 문자열 반환. 타임아웃만 30초 쉰 뒤 1회 재시도."""
     global LAST_REQUEST_AT
     if STOP:
         print("이전 실패로 이번 회차 놀러와 요청을 중단합니다.", flush=True)
@@ -101,19 +110,25 @@ def fetch(session, url, label, auth_required=False):
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
     started = time.time()
-    try:
-        # 연결 10초·응답 45초. 타임아웃은 인증 문제가 아니라 서버 응답
-        # 지연으로 구분해 로그에 남긴다(재시도는 하지 않음).
-        res = session.get(url, timeout=(10, 45), allow_redirects=True)
-    except requests.Timeout as exc:
-        stop(f"{label} 요청 타임아웃({type(exc).__name__}, "
-             f"{time.time() - started:.0f}초 경과) -> 인증 문제가 아닌 "
-             "서버 응답 지연으로 구분")
-        return ""
-    except Exception as exc:
-        stop(f"{label} 요청 실패({type(exc).__name__}, "
-             f"{time.time() - started:.0f}초 경과)")
-        return ""
+    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃이면 충분히
+    # 쉰 뒤 같은 회차에서 1회만 다시 시도하고, 그래도 안 되면 중단.
+    # 429·제한·캡차는 아래 상태/문구 검사에서 즉시 중단(재시도 없음).
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> "
+                      "서버 지연으로 보고 30초 기다린 뒤 1회만 재시도", flush=True)
+                time.sleep(30)
+                continue
+            stop_timeout(label, exc)
+            return ""
+        except Exception as exc:
+            stop_fail(label, exc)
+            return ""
     LAST_REQUEST_AT = time.time()
     final_path = urlparse(res.url or "").path.lower()
     if res.status_code != 200:
