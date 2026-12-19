@@ -1,0 +1,38 @@
+name: Sync Fourblog to Sheet
+
+on:
+  schedule:
+    - cron: "45 1,10 * * *"
+  workflow_dispatch:
+    inputs:
+      force_fourblog:
+        description: '포블로그 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "fourblog_to_sheet.py"
+      - ".github/workflows/fourblog.yml"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Fourblog
+        env:
+          FOURBLOG_FORCE_RUN: ${{ (inputs.force_fourblog || github.event_name == 'push') && '1' || '0' }}
+          FOURBLOG_AUTH: ${{ secrets.FOURBLOG_AUTH }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python fourblog_to_sheet.py | tee fourblog.log
+      - name: Run summary
+        if: always()
+        run: |
+          echo '## 포블로그 파싱 로그' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat fourblog.log >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo '(로그 없음)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
