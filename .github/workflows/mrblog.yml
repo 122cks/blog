@@ -1,0 +1,27 @@
+name: Sync Mrblog to Sheet
+
+on:
+  schedule:
+    - cron: "15 1,10 * * *"
+  workflow_dispatch:
+    inputs:
+      force_mrblog:
+        description: '미블 파싱을 시간 검사 없이 지금 실행'
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Sync Mrblog
+        env:
+          MRBLOG_FORCE_RUN: ${{ inputs.force_mrblog && '1' || '0' }}
+          MRBLOG_AUTH: ${{ secrets.MRBLOG_AUTH }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+        run: python mrblog_to_sheet.py
