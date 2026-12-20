@@ -2,11 +2,14 @@ name: Sync Naver Mail to Sheet
 
 on:
   schedule:
+    # 네이버 메일: 30분마다
     - cron: "*/30 * * * *"
+    # 리뷰노트 전용 (KST 평일 05:45/14:45, 주말 08:45/15:45)
     - cron: "45 20 * * 0-4"
     - cron: "45 5 * * 1-5"
     - cron: "45 23 * * 5,6"
     - cron: "45 6 * * 6,0"
+    # 강남맛집 전용 (KST 평일 06:15/15:15, 주말 09:15/16:15)
     - cron: "15 21 * * 0-4"
     - cron: "15 6 * * 1-5"
     - cron: "15 0 * * 6,0"
@@ -37,7 +40,17 @@ jobs:
           NAVER_PW: ${{ secrets.NAVER_PW }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python naver_to_sheet.py
+      # 중복 파싱 방지: 두 스크립트의 45분 허용 창 안에 30분 주기 실행과
+      # 상대 사이트 전용 실행이 겹쳐도, 예약 실행은 자기 전용 cron에서만
+      # 이 단계를 돌린다. 수동 실행은 기존대로 스크립트의 시간 검사를
+      # 따르고, force 입력 시에만 그 검사를 우회한다.
       - name: Sync Reviewnote
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          github.event.schedule == '45 20 * * 0-4' ||
+          github.event.schedule == '45 5 * * 1-5' ||
+          github.event.schedule == '45 23 * * 5,6' ||
+          github.event.schedule == '45 6 * * 6,0'
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           REVIEWNOTE_FORCE_RUN: ${{ inputs.force_reviewnote && '1' || '0' }}
@@ -48,6 +61,12 @@ jobs:
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python reviewnote_to_sheet.py
       - name: Sync Gangnam
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          github.event.schedule == '15 21 * * 0-4' ||
+          github.event.schedule == '15 6 * * 1-5' ||
+          github.event.schedule == '15 0 * * 6,0' ||
+          github.event.schedule == '15 7 * * 6,0'
         env:
           GANGNAM_FORCE_RUN: ${{ inputs.force_gangnam && '1' || '0' }}
           GANGNAM_AUTH: ${{ secrets.GANGNAM_AUTH }}
