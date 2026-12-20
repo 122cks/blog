@@ -389,7 +389,7 @@ function parserCleanLink_(v) {
 
 function parserCleanOffer_(v) {
   var s = parserText_(v).replace(/\s+/g, ' ');
-  if (s.length < 3 || s.length > 200) return '';
+  if (s.length < 3 || s.length > 200 || s.indexOf('href=') === 0) return '';
   var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권/.test(s);
   if (!good && (/확인하시어|환불해야|신청해주시기|유의사항/.test(s) ||
       (s.split(',').length - 1 >= 3))) return '';

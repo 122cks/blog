@@ -419,7 +419,7 @@ _OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권
 def clean_offer_value(v):
     """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
-    if len(v) < 3 or len(v) > 200:
+    if len(v) < 3 or len(v) > 200 or v.startswith("href="):
         return ""
     if any(g in v for g in _OFFER_GARBAGE) and not _OFFER_GOOD.search(v):
         return ""
