@@ -144,7 +144,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
-                 reason="", counts=None):
+                 reason="", counts=None, removed_applied_ids=None, applied_checked=False):
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
     merged.update(counts or {})
@@ -154,7 +154,8 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
-        "removedAppliedIds": [],
+        "removedAppliedIds": ((removed_applied_ids or [])
+                              if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged),
     }, timeout=30)
     hook.raise_for_status()
@@ -430,10 +431,112 @@ def extract_experience_time(text):
 
 
 def status_of(text):
-    for label in ["선정", "미선정", "신청중", "종료"]:
-        if label in text:
+    # 미선정이 선정보다 먼저다(부분 문자열 오판 방지).
+    for label in ["미선정", "취소", "등록완료", "선정", "신청중", "종료"]:
+        if label in (text or ""):
             return "선정(체험중)" if label == "선정" else label
     return "신청중"
+
+
+# 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
+# 대조완료로 오기록하지 않는다. 강한 표식(신청한/내 캠페인·신청내역 등)
+# 또는 카드에 신청 상태 문구가 있을 때만 대조완료다. 마이페이지·
+# 로그아웃 같은 약한 표식은 내비게이션에도 있어 단독으로는 근거가
+# 안 되고, 빈 목록 문구와 함께 있을 때만 인정한다.
+APPLIED_STRONG_MARKERS = ("신청한 캠페인", "신청캠페인", "신청 캠페인",
+                          "내 캠페인", "나의 캠페인", "신청내역", "신청 내역",
+                          "신청 목록", "참여중 캠페인", "참여 중인 캠페인",
+                          "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
+                          "마이 캠페인", "내 신청")
+APPLIED_EMPTY_MARKERS = ("신청한 캠페인이 없", "신청 내역이 없",
+                         "신청내역이 없", "캠페인이 없", "내역이 없",
+                         "아직 신청", "신청한 내역이 없")
+APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료",
+                               "신청완료", "참여중", "리뷰등록")
+# 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
+# 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
+EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
+
+
+def applied_page_evidence(page, cards):
+    """신청 목록 페이지라는 근거가 있으면 True."""
+    text = clean(page or "")  # 스크립트·href 속 표식은 근거로 안 침
+    if any(m in text for m in APPLIED_STRONG_MARKERS):
+        return True
+    if cards and any(m in (c.get("text") or "")
+                     for c in cards for m in APPLIED_CARD_STATUS_MARKERS):
+        return True
+    if any(m in text for m in APPLIED_EMPTY_MARKERS) and any(
+            m in text for m in ("마이페이지", "로그아웃", "내 정보")):
+        return True
+    return False
+
+
+def applied_has_blanks(items):
+    return any(it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))
+        for it in items)
+
+
+def _label_value(text, labels, max_len=200):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if any(lab in line for lab in labels):
+            cand = line
+            for lab in labels:
+                cand = cand.replace(lab, "", 1)
+            cand = cand.strip(" :：-")
+            if len(cand) < 3 and i + 1 < len(lines):
+                cand = lines[i + 1]
+            if 3 <= len(cand) <= max_len and not any(
+                    lab in cand for lab in labels):
+                return cand
+    return ""
+
+
+def _contact_value(text):
+    for line in (text or "").splitlines():
+        if re.search(r"예약|문의|연락처|전화", line):
+            m = re.search(r"0\d{1,2}[- ]\d{3,4}[- ]\d{4}", line)
+            if m:
+                return m.group(0)
+    return ""
+
+
+def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
+                         clean_fn, max_calls):
+    """남은 상세 슬롯으로 신청내역 빈칸 보완(상한 내, 선정 우선·날짜 로테이션)."""
+    import hashlib as _hl
+    blanks = [it for it in applied_items if it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))]
+    today = kst_now().strftime("%Y-%m-%d")
+    blanks.sort(key=lambda it: (
+        0 if "선정" in str(it.get("status", "")) else 1,
+        _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
+    for it in blanks:
+        if detail_calls >= max_calls or STOP:
+            break
+        detail_calls += 1
+        detail = fetch_fn(session, it["link"], "신청 상세", allow_404=True) or ""
+        if STOP:
+            break
+        text = clean_fn(detail)
+        it["benefit"] = it.get("benefit") or _label_value(text, ["제공 내역", "제공내역", "제공"])
+        it["possibleTime"] = it.get("possibleTime") or extract_experience_time(text)
+        it["applyEndAt"] = it.get("applyEndAt") or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
+        it["reviewEndAt"] = it.get("reviewEndAt") or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+        it["contact"] = it.get("contact") or _contact_value(text)
+        it["businessGuide"] = it.get("businessGuide") or _label_value(text, ["체험 가이드", "방문 가이드", "이용 안내"], 300)
+        it["keywords"] = it.get("keywords") or _label_value(text, ["키워드"])
+        print(f"신청 상세 보완 id={it.get('campaignId')} "
+              f"{str(it.get('storeName',''))[:30]} "
+              f"제공={'있음' if it['benefit'] else '빈칸'} "
+              f"리뷰마감={it['reviewEndAt'] or '빈칸'}", flush=True)
+    return detail_calls
 
 
 def candidate_ok(c, applied_ids, seen_ids):
@@ -539,38 +642,53 @@ def main():
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    paths = discover_applied_path(session, home)
-    for p in APPLIED_PATH_CANDIDATES:
+    discovered = discover_applied_path(session, home)
+    paths = []
+    for p in discovered[:3] + APPLIED_PATH_CANDIDATES + discovered[3:]:
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
     page = None
+    applied_cards = []
     applied_checked = False
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
             break
-        if page is not None:
-            print(f"신청 목록 경로 확정: {path}", flush=True)
+        if page is None:
+            continue
+        cards = parse_cards(page) if page else []
+        if applied_page_evidence(page, cards):
+            print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
+                  "신청 목록 근거 확인)", flush=True)
+            applied_cards = cards
             applied_checked = True
             break
+        print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
+              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
+              flush=True)
+        page = None
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    if page is None:
-        print("신청 목록 경로 후보가 모두 404 -> 신청목록 확인불가로 "
-              "후보 수집만 계속합니다.", flush=True)
-        page = ""
-    applied_cards = parse_cards(page) if page else []
+    if not applied_checked:
+        print("신청 목록 근거를 확인하지 못해 신청목록 확인불가로 "
+              "후보 수집만 계속합니다(신청 0건으로 기록하지 않음).", flush=True)
+        applied_cards = []
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출 "
           f"(대조 {'완료' if applied_checked else '불가'})", flush=True)
 
     applied_items = []
+    removed_applied_ids = []
     for c in applied_cards:
+        if status_of(c["text"]) in EXCLUDED_APPLIED_STATUSES:
+            if c["campaignId"]:
+                removed_applied_ids.append(str(c["campaignId"]))
+            continue
         if not c["name"]:
             continue
         a, r = c["applicants"], c["recruit"]
@@ -628,8 +746,11 @@ def main():
     ordered = sorted(candidates.values(),
                      key=lambda c: -(c["applicants"] / c["recruit"]))
     detail_calls = 0
+    candidate_detail_cap = (MAX_DETAIL_CALLS - 2
+                            if applied_has_blanks(applied_items)
+                            else MAX_DETAIL_CALLS)
     for c in ordered:
-        if detail_calls >= MAX_DETAIL_CALLS or STOP:
+        if detail_calls >= candidate_detail_cap or STOP:
             break
         detail_calls += 1
         detail = fetch(session, c["link"], "상세", allow_404=True) or ""
@@ -649,6 +770,10 @@ def main():
     print(f"{PLATFORM_NAME} 후보 {len(ordered)}건 (검색 {search_calls}회, "
           f"상세조회 {detail_calls}회), 신청내역 반영 {len(applied_items)}건",
           flush=True)
+    if not STOP:
+        detail_calls = enrich_applied_items(
+            session, applied_items, detail_calls, fetch, clean,
+            MAX_DETAIL_CALLS)
     candidate_items = [
         candidate_item(c, possible_time=c.get("experience_time", ""),
                        apply_end=c.get("apply_end", ""),
@@ -656,9 +781,13 @@ def main():
                        applied_checked=applied_checked)
         for c in ordered]
     send_webhook(session, applied_items, candidate_items,
+                 removed_applied_ids=removed_applied_ids,
+                 applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
                  reason="" if applied_checked else "신청 목록 경로 확인 불가",
                  counts={"detailCalls": detail_calls,
+                         "appliedChecked": 1 if applied_checked else 0,
+                         "removed": len(removed_applied_ids),
                          "searchCalls": search_calls})
 
 

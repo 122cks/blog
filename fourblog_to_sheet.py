@@ -65,45 +65,7 @@ EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종",
                   "의정부", "양주", "시흥", "양천", "목동"]
 EXCLUDE_TYPES = ["배송", "재택", "기자단", "릴스", "클립", "인스타", "유튜브"]
 RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
-                       "Too Many Requests"]
-
-# bare 'captcha' 문구 단독 매칭은 중단하지 않는다. 로그인 캡차 위젯·
-# 스크립트 마크업이 정상 페이지에 박혀 있는 경우가 많아 오탐이 잦다.
-# 실제 챌린지 문구/경로, 또는 위젯만 있는 빈 챌린지 페이지일 때만
-# 제한으로 중단하고, 그 외에는 오탐 의심으로 기록해 계속 진행한다.
-# 403·429와 RESTRICTION_PHRASES(비정상 접근·자동입력 방지·보안문자·
-# Too Many Requests 등)는 종전대로 즉시 중단한다.
-CAPTCHA_CHALLENGE_MARKERS = [
-    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
-    "just a moment", "checking your browser", "verify you are human",
-    "are you a robot", "please complete the captcha",
-    "complete the captcha", "enter the captcha", "captcha를 입력",
-    "캡차를 입력", "캡차 입력", "보안 확인을 완료", "사람인지 확인",
-    "로봇인지 확인", "security check to continue", "unusual traffic",
-]
-CAPTCHA_WIDGET_MARKERS = ["g-recaptcha", "h-captcha", "cf-turnstile",
-                          "grecaptcha", "hcaptcha"]
-CAPTCHA_SUSPECT_NOTES = []
-
-
-def captcha_challenge_or_suspect(text, label):
-    """'challenge'(실제 챌린지, 중단) / 'suspect'(오탐 의심, 기록 후 계속) / ''."""
-    low = (text or "").lower()
-    if any(m in low for m in CAPTCHA_CHALLENGE_MARKERS):
-        return "challenge"
-    if "captcha" not in low:
-        return ""
-    if any(m in low for m in CAPTCHA_WIDGET_MARKERS):
-        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
-                         text or "", flags=re.I | re.S)
-        visible = re.sub(r"<[^>]+>", " ", visible)
-        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
-            return "challenge"
-    note = f"{label} 'captcha' 문구 단독 매칭 오탐 의심(중단 없이 계속)"
-    if note not in CAPTCHA_SUSPECT_NOTES:
-        CAPTCHA_SUSPECT_NOTES.append(note)
-        print(note, flush=True)
-    return "suspect"
+                       "captcha", "Too Many Requests"]
 
 STOP = False
 LAST_REQUEST_AT = 0.0
@@ -130,12 +92,6 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
-    if CAPTCHA_SUSPECT_NOTES:
-        _note = "; ".join(CAPTCHA_SUSPECT_NOTES)
-        _base = reason or STOP_REASON
-        reason = f"{_base} | {_note}" if _base else _note
-        counts = {**(counts or {}),
-                  "captchaSuspect": len(CAPTCHA_SUSPECT_NOTES)}
     return {
         "platform": PLATFORM_NAME,
         "status": status,
@@ -149,7 +105,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 def send_webhook(session, applied_items, candidate_items, status=None,
                  metric_items=None,
-                 reason="", counts=None, items=None, removed_applied_ids=None):
+                 reason="", counts=None, items=None, removed_applied_ids=None, applied_checked=False):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
     중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
@@ -165,7 +121,8 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
         "metricItems": metric_items or [],
-        "removedAppliedIds": removed_applied_ids or [],
+        "removedAppliedIds": ((removed_applied_ids or [])
+                              if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
     hook.raise_for_status()
@@ -300,11 +257,6 @@ def fetch(session, url, label, allow_404=False):
                       f"{label} 제한/캡차 문구('{phrase}'){_suspect}")
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음", flush=True)
             return ""
-    if captcha_challenge_or_suspect(res.text, label) == "challenge":
-        mark_stop("restricted", f"{label} 실제 캡차 챌린지 감지")
-        print(f"{label} 실제 캡차 챌린지 감지 -> 중단, 재시도 없음",
-              flush=True)
-        return ""
     return res.text
 
 
@@ -585,6 +537,48 @@ def status_of(text):
     return "신청중"
 
 
+# 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
+# 대조완료로 오기록하지 않는다. 강한 표식(신청한/내 캠페인·신청내역 등)
+# 또는 카드에 신청 상태 문구가 있을 때만 대조완료다. 마이페이지·
+# 로그아웃 같은 약한 표식은 내비게이션에도 있어 단독으로는 근거가
+# 안 되고, 빈 목록 문구와 함께 있을 때만 인정한다.
+APPLIED_STRONG_MARKERS = ("신청한 캠페인", "신청캠페인", "신청 캠페인",
+                          "내 캠페인", "나의 캠페인", "신청내역", "신청 내역",
+                          "신청 목록", "참여중 캠페인", "참여 중인 캠페인",
+                          "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
+                          "마이 캠페인", "내 신청")
+APPLIED_EMPTY_MARKERS = ("신청한 캠페인이 없", "신청 내역이 없",
+                         "신청내역이 없", "캠페인이 없", "내역이 없",
+                         "아직 신청", "신청한 내역이 없")
+APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료",
+                               "신청완료", "참여중", "리뷰등록")
+# 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
+# 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
+EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
+
+
+def applied_page_evidence(page, cards):
+    """신청 목록 페이지라는 근거가 있으면 True."""
+    text = clean(page or "")  # 스크립트·href 속 표식은 근거로 안 침
+    if any(m in text for m in APPLIED_STRONG_MARKERS):
+        return True
+    if cards and any(m in (c.get("text") or "")
+                     for c in cards for m in APPLIED_CARD_STATUS_MARKERS):
+        return True
+    if any(m in text for m in APPLIED_EMPTY_MARKERS) and any(
+            m in text for m in ("마이페이지", "로그아웃", "내 정보")):
+        return True
+    return False
+
+
+def applied_has_blanks(items):
+    return any(it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))
+        for it in items)
+
+
 def parse_detail(page):
     text = clean(page)
     cnt = re.search(r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명\s*모집", text)
@@ -623,7 +617,7 @@ def fetch_applied(session):
         if page is None:
             continue
         cards = parse_cards(page)
-        if cards or any(marker in page for marker in APPLIED_PAGE_MARKERS):
+        if applied_page_evidence(page, cards):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건)", flush=True)
             return cards
         title = re.search(r"<title>(.*?)</title>", page, re.S)
@@ -789,6 +783,7 @@ def main():
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
 
     applied_items = []
+    removed_applied_ids = []
     skipped_history = 0
     for c in applied_cards:
         if not c["name"]:
@@ -797,6 +792,8 @@ def main():
         # 신청내역에 다시 넣지 않는다(후보 제외용 applied_ids에는 전부 포함).
         if status_of(c["text"]) in ("종료", "완료", "미선정"):
             skipped_history += 1
+            if c["campaignId"]:
+                removed_applied_ids.append(str(c["campaignId"]))
             continue
         a, r = c["applicants"], c["recruit"]
         applied_items.append({
@@ -852,7 +849,8 @@ def main():
                      key=lambda c: (c["recruit"] is None, c["recruit"] or 9999))
     candidates, detail_calls = [], 0
     candidate_detail_cap = (MAX_DETAIL_CALLS - 2
-                            if applied_items else MAX_DETAIL_CALLS)
+                            if applied_has_blanks(applied_items)
+                            else MAX_DETAIL_CALLS)
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break
@@ -884,6 +882,11 @@ def main():
               f"체험시간={c.get('possibleTime') or '미확인'} {c['link']}",
               flush=True)
 
+    # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.
+    if not STOP:
+        detail_calls = enrich_applied_items(
+            session, applied_items, detail_calls, fetch, clean,
+            MAX_DETAIL_CALLS)
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("possibleTime", ""),
@@ -895,8 +898,12 @@ def main():
     if not STOP:
         metric_items = fetch_bljisu_metric(now) + fetch_popomon_metric(now)
     send_webhook(session, applied_items, candidate_items,
+                 removed_applied_ids=removed_applied_ids,
+                 applied_checked=True,
                  metric_items=metric_items,
-                 counts={"detailCalls": detail_calls})
+                 counts={"detailCalls": detail_calls,
+                         "appliedChecked": 1 if True else 0,
+                         "removed": len(removed_applied_ids)})
 
 
 if __name__ == "__main__":

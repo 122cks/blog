@@ -38,7 +38,7 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ['/next/mypage', '/mypage', '/my/campaigns', '/mypage/campaigns']
+APPLIED_PATH_CANDIDATES = ['/mypage', '/my/campaigns', '/mypage/campaigns']
 SEARCH_URLS = [('메인', '/')]
 CARD_LINK_RE = re.compile(r'href="((?:https://popomon\.com)?/(?:next/)?campaign/(\d+)[^"]*)"')
 CARD_CLASS_MARKER = ""
@@ -51,45 +51,7 @@ EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종",
 EXCLUDE_TYPES = ["배송", "재택", "기자단", "릴스", "클립", "인스타",
                  "유튜브", "구매평", "제품", "페이백"]
 RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
-                       "Too Many Requests"]
-
-# bare 'captcha' 문구 단독 매칭은 중단하지 않는다. 로그인 캡차 위젯·
-# 스크립트 마크업이 정상 페이지에 박혀 있는 경우가 많아 오탐이 잦다.
-# 실제 챌린지 문구/경로, 또는 위젯만 있는 빈 챌린지 페이지일 때만
-# 제한으로 중단하고, 그 외에는 오탐 의심으로 기록해 계속 진행한다.
-# 403·429와 RESTRICTION_PHRASES(비정상 접근·자동입력 방지·보안문자·
-# Too Many Requests 등)는 종전대로 즉시 중단한다.
-CAPTCHA_CHALLENGE_MARKERS = [
-    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
-    "just a moment", "checking your browser", "verify you are human",
-    "are you a robot", "please complete the captcha",
-    "complete the captcha", "enter the captcha", "captcha를 입력",
-    "캡차를 입력", "캡차 입력", "보안 확인을 완료", "사람인지 확인",
-    "로봇인지 확인", "security check to continue", "unusual traffic",
-]
-CAPTCHA_WIDGET_MARKERS = ["g-recaptcha", "h-captcha", "cf-turnstile",
-                          "grecaptcha", "hcaptcha"]
-CAPTCHA_SUSPECT_NOTES = []
-
-
-def captcha_challenge_or_suspect(text, label):
-    """'challenge'(실제 챌린지, 중단) / 'suspect'(오탐 의심, 기록 후 계속) / ''."""
-    low = (text or "").lower()
-    if any(m in low for m in CAPTCHA_CHALLENGE_MARKERS):
-        return "challenge"
-    if "captcha" not in low:
-        return ""
-    if any(m in low for m in CAPTCHA_WIDGET_MARKERS):
-        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
-                         text or "", flags=re.I | re.S)
-        visible = re.sub(r"<[^>]+>", " ", visible)
-        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
-            return "challenge"
-    note = f"{label} 'captcha' 문구 단독 매칭 오탐 의심(중단 없이 계속)"
-    if note not in CAPTCHA_SUSPECT_NOTES:
-        CAPTCHA_SUSPECT_NOTES.append(note)
-        print(note, flush=True)
-    return "suspect"
+                       "captcha", "Too Many Requests"]
 LOGIN_MARKERS = ["/login"]
 
 STOP = False
@@ -118,12 +80,6 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
-    if CAPTCHA_SUSPECT_NOTES:
-        _note = "; ".join(CAPTCHA_SUSPECT_NOTES)
-        _base = reason or STOP_REASON
-        reason = f"{_base} | {_note}" if _base else _note
-        counts = {**(counts or {}),
-                  "captchaSuspect": len(CAPTCHA_SUSPECT_NOTES)}
     return {
         "platform": PLATFORM_NAME,
         "status": status,
@@ -136,7 +92,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
-                 reason="", counts=None):
+                 reason="", counts=None, removed_applied_ids=None, applied_checked=False):
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
     merged.update(counts or {})
@@ -146,7 +102,8 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
-        "removedAppliedIds": [],
+        "removedAppliedIds": ((removed_applied_ids or [])
+                              if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged),
     }, timeout=30)
     hook.raise_for_status()
@@ -261,11 +218,6 @@ def fetch(session, url, label, allow_404=False):
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
                   flush=True)
             return ""
-    if captcha_challenge_or_suspect(res.text, label) == "challenge":
-        mark_stop("restricted", f"{label} 실제 캡차 챌린지 감지")
-        print(f"{label} 실제 캡차 챌린지 감지 -> 중단, 재시도 없음",
-              flush=True)
-        return ""
     res.encoding = res.apparent_encoding or "utf-8"
     return res.text
 
@@ -687,10 +639,53 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
 
 
 def status_of(text):
-    for label in ["선정", "미선정", "신청중", "종료"]:
-        if label in text:
+    # 미선정이 선정보다 먼저다(부분 문자열 오판 방지).
+    for label in ["미선정", "취소", "등록완료", "선정", "신청중", "종료"]:
+        if label in (text or ""):
             return "선정(체험중)" if label == "선정" else label
     return "신청중"
+
+
+# 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
+# 대조완료로 오기록하지 않는다. 강한 표식(신청한/내 캠페인·신청내역 등)
+# 또는 카드에 신청 상태 문구가 있을 때만 대조완료다. 마이페이지·
+# 로그아웃 같은 약한 표식은 내비게이션에도 있어 단독으로는 근거가
+# 안 되고, 빈 목록 문구와 함께 있을 때만 인정한다.
+APPLIED_STRONG_MARKERS = ("신청한 캠페인", "신청캠페인", "신청 캠페인",
+                          "내 캠페인", "나의 캠페인", "신청내역", "신청 내역",
+                          "신청 목록", "참여중 캠페인", "참여 중인 캠페인",
+                          "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
+                          "마이 캠페인", "내 신청")
+APPLIED_EMPTY_MARKERS = ("신청한 캠페인이 없", "신청 내역이 없",
+                         "신청내역이 없", "캠페인이 없", "내역이 없",
+                         "아직 신청", "신청한 내역이 없")
+APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료",
+                               "신청완료", "참여중", "리뷰등록")
+# 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
+# 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
+EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
+
+
+def applied_page_evidence(page, cards):
+    """신청 목록 페이지라는 근거가 있으면 True."""
+    text = clean(page or "")  # 스크립트·href 속 표식은 근거로 안 침
+    if any(m in text for m in APPLIED_STRONG_MARKERS):
+        return True
+    if cards and any(m in (c.get("text") or "")
+                     for c in cards for m in APPLIED_CARD_STATUS_MARKERS):
+        return True
+    if any(m in text for m in APPLIED_EMPTY_MARKERS) and any(
+            m in text for m in ("마이페이지", "로그아웃", "내 정보")):
+        return True
+    return False
+
+
+def applied_has_blanks(items):
+    return any(it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))
+        for it in items)
 
 
 def candidate_status(c, applied_ids, seen_ids):
@@ -806,40 +801,53 @@ def main():
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    # 확정 후보(/next/mypage 등)를 먼저 시도하고,
-    # 메인에서 발견한 경로는 뒤에 붙인다.
-    paths = list(APPLIED_PATH_CANDIDATES)
-    for p in discover_applied_path(session, home):
+    paths = discover_applied_path(session, home)
+    for p in APPLIED_PATH_CANDIDATES:
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
     page = None
+    applied_cards = []
     applied_checked = False
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
             break
-        if page is not None:
-            print(f"신청 목록 경로 확정: {path}", flush=True)
+        if page is None:
+            continue
+        cards = parse_cards(page) if page else []
+        if applied_page_evidence(page, cards):
+            print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
+                  "신청 목록 근거 확인)", flush=True)
+            applied_cards = cards
             applied_checked = True
             break
+        print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
+              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
+              flush=True)
+        page = None
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    if page is None:
-        print("신청 목록 경로 후보가 모두 404 -> 신청목록 확인불가로 "
-              "후보 수집만 계속합니다.", flush=True)
-        page = ""
-    applied_cards = parse_cards(page) if page else []
+    if not applied_checked:
+        print("신청 목록 근거를 확인하지 못해 신청목록 확인불가로 "
+              "후보 수집만 계속합니다(신청 0건으로 기록하지 않음).",
+              flush=True)
+        applied_cards = []
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출 "
           f"(대조 {'완료' if applied_checked else '불가'})", flush=True)
 
     applied_items = []
+    removed_applied_ids = []
     for c in applied_cards:
+        if status_of(c["text"]) in EXCLUDED_APPLIED_STATUSES:
+            if c["campaignId"]:
+                removed_applied_ids.append(str(c["campaignId"]))
+            continue
         if not c["name"]:
             continue
         a, r = c["applicants"], c["recruit"]
@@ -908,7 +916,8 @@ def main():
                        -((c["applicants"] or 0) / (c["recruit"] or 1))))
     detail_calls = 0
     candidate_detail_cap = (MAX_DETAIL_CALLS - 2
-                            if applied_items else MAX_DETAIL_CALLS)
+                            if applied_has_blanks(applied_items)
+                            else MAX_DETAIL_CALLS)
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break
@@ -938,6 +947,11 @@ def main():
     print(f"{PLATFORM_NAME} 후보 {len(ordered)}건 (검색 {search_calls}회, "
           f"상세조회 {detail_calls}회), 신청내역 반영 {len(applied_items)}건",
           flush=True)
+    # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.
+    if not STOP:
+        detail_calls = enrich_applied_items(
+            session, applied_items, detail_calls, fetch, clean,
+            MAX_DETAIL_CALLS)
     candidate_items = [
         candidate_item(c, possible_time=c.get("experience_time", ""),
                        apply_end=c.get("apply_end", ""),
@@ -946,9 +960,13 @@ def main():
                        status=c.get("cand_status", "후보"))
         for c in ordered]
     send_webhook(session, applied_items, candidate_items,
+                 removed_applied_ids=removed_applied_ids,
+                 applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
                  reason="" if applied_checked else "신청 목록 경로 확인 불가",
                  counts={"detailCalls": detail_calls,
+                         "appliedChecked": 1 if applied_checked else 0,
+                         "removed": len(removed_applied_ids),
                          "searchCalls": search_calls})
 
 

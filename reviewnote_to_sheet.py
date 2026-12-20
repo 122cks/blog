@@ -80,7 +80,7 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 def send_webhook(session, applied_items, candidate_items, status=None,
                  metric_items=None,
-                 reason="", counts=None, items=None, removed_applied_ids=None):
+                 reason="", counts=None, items=None, removed_applied_ids=None, applied_checked=False):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
     중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
@@ -96,7 +96,8 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
         "metricItems": metric_items or [],
-        "removedAppliedIds": removed_applied_ids or [],
+        "removedAppliedIds": ((removed_applied_ids or [])
+                              if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
     hook.raise_for_status()
@@ -904,6 +905,9 @@ def main():
 
     print("2. 신청내역 목록 조회 중...", flush=True)
     applied_raw = fetch_campaigns_paginated(session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT)
+    # 신청 목록 API가 중단 없이 끝났을 때만 대조완료로 보고
+    # removedAppliedIds를 보낸다(실패 회차 오삭제 방지).
+    applied_checked = not STOP_REQUESTS
 
     merged_campaigns = []
     seen_cids = set()
@@ -1005,9 +1009,11 @@ def main():
     send_webhook(session, applied_items, candidate_items, items=items,
                  metric_items=metric_items,
                  removed_applied_ids=removed_applied_ids,
+                 applied_checked=applied_checked,
                  counts={"detailCalls": detail_calls,
                          "selected": len(items),
-                         "removed": len(removed_applied_ids)})
+                         "removed": len(removed_applied_ids),
+                         "appliedChecked": 1 if applied_checked else 0})
 
 
 if __name__ == "__main__":

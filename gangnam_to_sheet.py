@@ -125,7 +125,8 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
-                 reason="", counts=None, items=None, removed_applied_ids=None):
+                 reason="", counts=None, items=None, removed_applied_ids=None,
+                 applied_checked=False):
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
     중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
@@ -140,7 +141,8 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "items": items or [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
-        "removedAppliedIds": removed_applied_ids or [],
+        "removedAppliedIds": ((removed_applied_ids or [])
+                              if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged_counts),
     }, timeout=30)
     hook.raise_for_status()
@@ -384,13 +386,64 @@ def is_login_page(page_html):
 
 
 def has_applied_mark(page_html):
-    # 로그아웃·마이페이지 표시는 로그인 상태 증거다. 신청 0건이어도
-    # 인증 통과로 봐야 not_found로 오판하지 않는다(2026-12-20).
-    return any(
-        mark in (page_html or "")
-        for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인", "진행중인 캠페인",
-                     "마이페이지", "로그아웃", "신청내역", "내 캠페인")
-    )
+    # 신청 목록 근거: 강한 표식만 인정한다. 마이페이지·로그아웃은
+    # 내비게이션에도 있어 단독으로는 엉뚱한 200을 대조완료로 오기록할
+    # 수 있으므로, 빈 목록 문구와 함께 있을 때만 인정한다.
+    page = clean_text(page_html or "")
+    if any(mark in page for mark in (
+            "나의 캠페인", "신청한 캠페인", "신청캠페인", "선정된 캠페인",
+            "진행중인 캠페인", "진행 중인 캠페인", "참여중 캠페인",
+            "신청내역", "신청 내역", "내 캠페인", "내 신청")):
+        return True
+    return (any(m in page for m in ("신청한 캠페인이 없", "신청 내역이 없",
+                                    "캠페인이 없", "내역이 없", "아직 신청"))
+            and any(m in page for m in ("마이페이지", "로그아웃")))
+
+
+EXCLUDED_APPLIED_STATUSES = {"미선정", "종료", "리뷰등록완료"}
+
+
+def applied_has_blanks(items):
+    return any(it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))
+        for it in items)
+
+
+def enrich_applied_items(session, applied_items, detail_calls, max_calls):
+    """상세 상한(5) 안에서 신청내역 빈칸 보완. 선정 우선·날짜 로테이션,
+    후보 상세와 같은 간격(DETAIL_REQUEST_DELAY)을 지킨다."""
+    import hashlib as _hl
+    blanks = [it for it in applied_items if it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))]
+    today = get_kst_now().strftime("%Y-%m-%d")
+    blanks.sort(key=lambda it: (
+        0 if "선정" in str(it.get("status", "")) else 1,
+        _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
+    for it in blanks:
+        if detail_calls >= max_calls or STOP_REQUESTS:
+            break
+        detail_calls += 1
+        time.sleep(DETAIL_REQUEST_DELAY)
+        detail_html = fetch_html(session, it["link"], "신청 상세")
+        if STOP_REQUESTS:
+            break
+        fields = extract_detail_fields(detail_html, {
+            "cardTitle": it.get("storeName", ""),
+            "cardBenefit": it.get("benefit", "")})
+        for key in ("benefit", "possibleDays", "possibleTime",
+                    "impossibleDays", "applyEndAt", "reviewEndAt",
+                    "contact", "businessGuide", "keywords"):
+            if not it.get(key) and fields.get(key):
+                it[key] = fields[key]
+        print(f"신청 상세 보완 id={it.get('campaignId')} "
+              f"{str(it.get('storeName',''))[:30]} "
+              f"제공={'있음' if it['benefit'] else '빈칸'} "
+              f"리뷰마감={it['reviewEndAt'] or '빈칸'}", flush=True)
+    return detail_calls
 
 
 def applied_url_from_nav(page_html, page_url):
@@ -1139,7 +1192,20 @@ def main():
                   "신청목록 확인불가로 표시합니다. 실제 나의 캠페인 주소를 "
                   "GANGNAM_APPLIED_URL로 지정하면 다음 회차부터 그 경로를 씁니다.",
                   flush=True)
-    applied_ids = {item["campaignId"] for item in applied_items}
+    # 끝난 신청(미선정·종료·리뷰등록완료)은 removed로 분리한다.
+    # 대조 성공(auth ok)일 때만 보내고, 아니면 send_webhook 게이트가 막는다.
+    removed_applied_ids = []
+    if auth_state == "ok":
+        kept_applied = []
+        for item in applied_items:
+            if item.get("status") in EXCLUDED_APPLIED_STATUSES:
+                if item.get("campaignId"):
+                    removed_applied_ids.append(str(item["campaignId"]))
+            else:
+                kept_applied.append(item)
+        applied_items = kept_applied
+    applied_ids = {item["campaignId"] for item in applied_items} | set(
+        removed_applied_ids)
     candidate_status = (
         "미신청(신청목록 대조 완료)" if auth_state == "ok" else "신청목록 확인불가"
     )
@@ -1158,8 +1224,11 @@ def main():
     # 2단계: 상세 최대 5건만 열어 주소에서 지역을 확인한 것만 전송한다.
     items = []
     detail_calls = 0
+    candidate_detail_cap = (MAX_DETAIL_CALLS - 1
+                            if applied_has_blanks(applied_items)
+                            else MAX_DETAIL_CALLS)
     for ratio, applicants, recruit, item in shortlist:
-        if detail_calls >= MAX_DETAIL_CALLS or STOP_REQUESTS:
+        if detail_calls >= candidate_detail_cap or STOP_REQUESTS:
             break
         text = item["cardText"]
         detail_calls += 1
@@ -1225,6 +1294,9 @@ def main():
             "competitionRatio": ratio,
         })
 
+    if not STOP_REQUESTS:
+        detail_calls = enrich_applied_items(
+            session, applied_items, detail_calls, MAX_DETAIL_CALLS)
     # 후보는 appliedItems(신청내역)에 섞지 않고 candidateItems로 분리한다.
     candidate_items = [
         candidate_item(
@@ -1248,11 +1320,14 @@ def main():
     # 인증 미통과를 status=ok로 덮지 않는다. 조회 기록에 사유가 남아야
     # 신청 0건 대조로 오인하지 않는다(2026-12-20 not_found 사례).
     send_webhook(session, applied_items, candidate_items,
+                 removed_applied_ids=removed_applied_ids,
+                 applied_checked=(auth_state == "ok"),
                  status=None if auth_state == "ok" else auth_state,
                  reason="" if auth_state == "ok" else
                  f"신청 목록 인증 미통과({auth_state}): 신청목록 확인불가, "
                  "GANGNAM_AUTH 쿠키 갱신 필요 가능",
                  counts={"detailCalls": detail_calls,
+                         "removed": len(removed_applied_ids),
                          "authState": auth_state,
                          "appliedChecked": 1 if auth_state == "ok" else 0})
 

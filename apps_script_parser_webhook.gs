@@ -19,6 +19,9 @@
  *      result.garbageCleaned = parserResult.garbageCleaned;
  *      result.datesNormalized = parserResult.datesNormalized;
  *      result.parseStatusAppended = parserResult.parseStatusAppended;
+ *      result.parseStatusDuplicate = parserResult.parseStatusDuplicate;
+ *      result.candidateDerivedUpdated = parserResult.candidateDerivedUpdated;
+ *      result.lockAcquired = parserResult.lockAcquired;
  *      result.metricAdded = parserResult.metricAdded;
  *      result.metricUpdated = parserResult.metricUpdated;
  *      result.metricUnchanged = parserResult.metricUnchanged;
@@ -31,6 +34,13 @@
  *      result.detailChanges = parserResult.detailChanges;
  *      result.detailIgnored = parserResult.detailIgnored;
  *      if (parserResult.parserError) result.parserError = parserResult.parserError;
+ *
+ * 2026-12-20 개선: 후보 병합·신청 표시 뒤 '후보 상태' 전체 행의
+ * 추천 여부/추천 사유/보완 필요/만료 여부/날짜 확인/링크·시간 확보 여부/
+ * 실패 원인/신청목록 대조를 최종 행 값으로 재계산한다. 기존 '신청함'
+ * 표시는 candidateItems만 온 payload로 절대 덮지 않는다. 날짜는
+ * yyyy-MM-dd로 정규화한다(12월 기준 1월 마감은 다음 해). 스크립트 락을
+ * 제한 시간 안에 못 잡으면 락 없이 쓰지 않고 parserError로 알린다.
  *
  * candidateItems/parseStatus가 없는 기존 payload(메일 파서 등)는
  * 시트에 접근하지 않고 0건 결과만 돌려주므로 기존 동작이 바뀌지 않는다.
@@ -93,8 +103,16 @@ function parserMetricPlatform_(v) {
 // '후보 상태'에 없으면 뒤쪽에 자동 추가하는 열 (기존 A~O 열은 건드리지 않음)
 var PARSER_CANDIDATE_EXTRA_HEADERS_ = [
   '캠페인ID', '가능 요일', '불가 요일', '연락처', '체험 가이드',
-  '키워드', '신청목록 대조', '출처', '확인 일시'
+  '키워드', '신청목록 대조', '출처', '확인 일시',
+  // 아래 4열은 현 시트에 이미 있고, 없을 때만 뒤에 append한다.
+  '추천 여부', '보완 필요', '만료 여부', '날짜 확인',
+  // 추천 사유 전용 열이 없어 새로 append한다(기존 열 순서는 그대로).
+  '추천 사유'
 ];
+
+// 락 대기 총예산(ms). 파서 웹훅 HTTP 타임아웃(30초) 안에
+// 실패 응답이라도 돌려줄 수 있게 무한·과다 대기를 막는다.
+var PARSER_LOCK_WAIT_BUDGET_MS_ = 15000;
 
 function handleParserPayload_(data) {
   var result = {
@@ -107,6 +125,8 @@ function handleParserPayload_(data) {
     datesNormalized: 0,
     parseStatusAppended: 0,
     parseStatusDuplicate: 0,
+    candidateDerivedUpdated: 0,
+    lockAcquired: false,
     metricAdded: 0,
     metricUpdated: 0,
     metricUnchanged: 0,
@@ -131,11 +151,43 @@ function handleParserPayload_(data) {
   if (!hasCandidates && !hasStatus && !hasMetrics && !hasDetails && !hasApplied) return result;
 
   var lock = null;
+  var lockError = '';
   try {
     lock = LockService.getScriptLock();
-    if (!lock.tryLock(10000)) lock = null; // 못 잡아도 처리는 계속한다
+    if (lock.hasLock && lock.hasLock()) {
+      // doPost 등 호출 쪽이 이미 잡은 락: 쓰기는 안전하고, 해제는 호출 쪽 몫이다.
+      result.lockAcquired = true;
+      lock = null;
+    } else {
+      var lockDeadline = Date.now() + PARSER_LOCK_WAIT_BUDGET_MS_;
+      var lockAttempt = 0;
+      while (!result.lockAcquired) {
+        var lockRemaining = lockDeadline - Date.now();
+        if (lockRemaining <= 0) break;
+        lockAttempt++;
+        if (lock.tryLock(Math.min(5000, lockRemaining))) {
+          result.lockAcquired = true;
+          break;
+        }
+        lockRemaining = lockDeadline - Date.now();
+        if (lockRemaining <= 0) break;
+        // 경합 상대가 끝낼 틈을 주는 짧은 간격(시도마다 조금씩 늘림).
+        Utilities.sleep(Math.min(400 * lockAttempt, lockRemaining));
+      }
+      if (!result.lockAcquired) lock = null;
+    }
   } catch (e) {
     lock = null;
+    lockError = String(e && e.message ? e.message : e).slice(0, 200);
+  }
+  if (!result.lockAcquired) {
+    // 락 없이 쓰면 동시 payload끼리 행을 중복 추가하거나 서로 덮을 수 있어
+    // 이번 payload는 반영하지 않고 오류로 명시한다(재전송 필요).
+    result.parserError = '락 획득 실패(경합, ' +
+      Math.round(PARSER_LOCK_WAIT_BUDGET_MS_ / 1000) +
+      '초 대기) — 이번 payload 미반영, 재전송 필요' +
+      (lockError ? ': ' + lockError : '');
+    return result;
   }
 
   try {
@@ -152,9 +204,15 @@ function handleParserPayload_(data) {
       result.appliedMarked = markParserApplied_(ss, data);
       result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
     }
-    // 이미 시트에 굳은 과거 연도 마감(2026-01-12 등)도 쌍 보정으로 고친다.
-    result.datesNormalized = normalizeParserCandidateDates_(ss);
     result.garbageCleaned = cleanParserGarbage_(ss);
+    if (hasCandidates || hasApplied || hasStatus) {
+      // 병합된 행뿐 아니라 기존 행의 빈칸·낡은 파생 열(추천/보완/만료/
+      // 날짜 확인/링크·시간/신청목록 대조)과 M/D 날짜까지 한 번에 고친다.
+      // 신청 표시(markParserApplied_) 뒤에 돌아 신청함이 추천에서 빠진다.
+      var derived = refreshParserCandidateDerived_(ss);
+      result.candidateDerivedUpdated = derived.rowsChanged;
+      result.datesNormalized = derived.dateCellsChanged;
+    }
     if (hasMetrics || hasDetails) {
       var m = upsertParserMetrics_(ss,
         hasMetrics ? data.metricItems : [],
@@ -263,6 +321,9 @@ function upsertParserCandidates_(ss, items) {
 
 // item 값을 row에 병합하고 바뀐 열 인덱스 목록을 돌려준다.
 // 빈 값으로는 기존 값을 지우지 않는다(한 번 가져온 정보는 유지).
+// 단, 파생 열(추천 여부·추천 사유·보완 필요·만료 여부·날짜 확인·
+// 링크·시간 확보 여부·실패 원인·신청목록 대조)은 병합된 최종 행 기준으로
+// 매번 재계산해 빈칸·낡은 값을 남기지 않는다.
 function parserMergeCandidateRow_(row, col, item) {
   var changed = [];
   function set(header, value) {
@@ -274,6 +335,9 @@ function parserMergeCandidateRow_(row, col, item) {
       if (changed.indexOf(i) < 0) changed.push(i);
     }
   }
+
+  var prevStatus = '신청 상태' in col ? parserText_(row[col['신청 상태']]) : '';
+  var prevCheck = '신청목록 대조' in col ? parserText_(row[col['신청목록 대조']]) : '';
 
   var applicants = parserNumber_(item.applicants);
   var recruit = parserNumber_(item.recruit);
@@ -303,41 +367,444 @@ function parserMergeCandidateRow_(row, col, item) {
   set('출처', parserText_(item.source) || 'parser');
   set('확인 일시', parserText_(item.checkedAt));
 
-  // 신청 상태: 파서 status '후보' + 대조 완료 = 미신청
+  // 신청 상태·대조: appliedChecked는 3상태로 본다.
+  //   true  = 이번 실행에서 신청 목록과 대조함
+  //   false = 대조 못 함
+  //   없음  = 대조 여부를 알 수 없음(기존 값을 지우거나 완료로 단정하지 않음)
+  // 파서 status의 '추천(...)'은 신청 상태가 아니라 추천 힌트이므로 분리한다.
   var status = parserText_(item.status);
-  var appliedChecked = item.appliedChecked !== false;
-  set('신청목록 대조', appliedChecked ? '대조 완료' : '확인 불가');
-  if (status && status !== '후보') {
-    set('신청 상태', status);
-  } else if (!appliedChecked) {
-    set('신청 상태', '신청목록 확인불가');
+  var parserHint = '';
+  var incomingApplied = false;
+  var incomingClosed = '';
+  if (status.indexOf('추천') === 0) {
+    parserHint = status;
+  } else if (parserIsAppliedStatus_(status)) {
+    incomingApplied = true;
+  } else if (status === '종료' || status === '미선정' || status === '만료') {
+    incomingClosed = status;
+  } else if (status === '후보') {
+    parserHint = '후보';
+  }
+  var checked = item.appliedChecked === true || item.appliedChecked === 'true'
+    ? true
+    : (item.appliedChecked === false || item.appliedChecked === 'false'
+        ? false : null);
+
+  var finalStatus;
+  if (parserIsAppliedStatus_(prevStatus)) {
+    // 기존 신청함·선정 표시는 candidateItems만 온 payload로 절대 덮지 않는다.
+    // (신청 목록에서 빠졌다는 명시 신호가 와도 이 경로에서는 지우지 않는다.)
+    finalStatus = prevStatus;
+  } else if (incomingApplied) {
+    finalStatus = status;
+  } else if (incomingClosed) {
+    finalStatus = incomingClosed;
+  } else if (checked === true) {
+    finalStatus = '미신청';
+  } else if (prevStatus === '미신청' || prevStatus === '종료' ||
+             prevStatus === '미선정' || prevStatus === '만료') {
+    finalStatus = prevStatus;
   } else {
-    set('신청 상태', '미신청');
+    finalStatus = '신청목록 확인불가';
+  }
+  set('신청 상태', finalStatus);
+
+  var finalCheck;
+  if (parserIsAppliedStatus_(finalStatus) || checked === true) {
+    finalCheck = '대조 완료';
+  } else if (prevCheck.indexOf('대조 완료') === 0) {
+    finalCheck = prevCheck; // 과거 대조 완료 기록을 확인 불가로 되돌리지 않는다.
+  } else {
+    finalCheck = '확인 불가';
+  }
+  set('신청목록 대조', finalCheck);
+
+  set('마지막 확인 회차', parserRoundLabel_(item.checkedAt));
+
+  // 파생 열 재계산(날짜 정규화 포함). 바뀐 열을 합친다.
+  parserRecomputeCandidateDerived_(row, col, parserHint).forEach(function (i) {
+    if (changed.indexOf(i) < 0) changed.push(i);
+  });
+  return changed;
+}
+
+// 신청함·선정 등 '이미 신청한' 상태인지. 이 상태는 후보 payload로 덮지 않는다.
+function parserIsAppliedStatus_(status) {
+  var s = parserText_(status);
+  return s === '신청함' || s === '신청완료' || s.indexOf('선정') === 0 ||
+    s === '체험중' || s === '리뷰완료';
+}
+
+// 파생 열처럼 빈 값으로 비워야 할 때도 있는 열을 강제로 반영한다.
+function parserForceSet_(row, col, changed, header, value) {
+  if (!(header in col)) return;
+  var i = col[header];
+  if (String(row[i] === null || row[i] === undefined ? '' : row[i]) !== String(value)) {
+    row[i] = value;
+    if (changed.indexOf(i) < 0) changed.push(i);
+  }
+}
+
+function parserRowText_(row, col, header) {
+  return header in col ? parserText_(row[col[header]]) : '';
+}
+
+// 지역 분류: 제외 / 포함 / 수도권 / 지역밖 / 미확인.
+// 토큰은 파서(region_kind)와 같은 기준을 쓰되, 시트에서는 지역 열을 우선하고
+// 지역만으로 포함이 안 잡힐 때 업체명의 지점 표기(김포장기점 등)로 보완한다.
+function parserRegionKind_(region, storeName) {
+  var excludeTokens = ['연수', '송도', '강화', '미추홀', '남동', '영종', '검단',
+    '원미', '종로', '용산', '천호', '광진', '성북', '동작', '서초', '강남', '은평',
+    '재택'];
+  var includeTokens = ['인천', '부천', '김포', '고양', '일산', '강서', '마곡',
+    '화곡', '발산', '영등포', '여의도', '문래'];
+  var capitalTokens = ['서울', '경기', '인천', '수원', '성남', '용인', '화성',
+    '안양', '안산', '평택', '의정부', '파주', '시흥', '광명', '군포', '하남',
+    '오산', '양주', '구리', '안성', '포천', '의왕', '양평', '여주', '동두천',
+    '과천', '가평', '연천', '마포', '홍대', '관악', '송파', '강동', '노원',
+    '도봉', '강북', '중랑', '동대문', '성동', '구로', '양천', '금천', '서대문',
+    '중구', '시청', '신림', '건대', '잠실'];
+  function findToken(text, tokens) {
+    for (var i = 0; i < tokens.length; i++) {
+      if (text.indexOf(tokens[i]) >= 0) return tokens[i];
+    }
+    return '';
+  }
+  var r = parserText_(region).replace(/\s+/g, '');
+  if (!r) {
+    var nameToken = findToken(parserText_(storeName), includeTokens);
+    return nameToken
+      ? { kind: '포함', token: nameToken + '(업체명)' }
+      : { kind: '미확인', token: '' };
+  }
+  var ex = findToken(r, excludeTokens);
+  if (ex) return { kind: '제외', token: ex };
+  var inc = findToken(r, includeTokens);
+  if (inc) return { kind: '포함', token: inc };
+  // 지역이 '서울'처럼 넓게만 적힌 경우 업체명 지점으로 포함 여부를 보완한다.
+  var nameInc = findToken(parserText_(storeName), includeTokens);
+  if (nameInc) return { kind: '포함', token: nameInc + '(업체명)' };
+  var cap = findToken(r, capitalTokens);
+  if (cap) return { kind: '수도권', token: cap };
+  return { kind: '지역밖', token: r };
+}
+
+// 행의 경쟁률·신청자수를 숫자로 읽는다. 경쟁률 열이 비면 신청/모집으로 계산.
+function parserCandidateRatio_(row, col) {
+  var applicants = parserNumber_(
+    parserRowText_(row, col, '신청자수').replace(/,/g, ''));
+  var recruit = parserNumber_(
+    parserRowText_(row, col, '모집인원').replace(/,/g, ''));
+  var ratioText = parserRowText_(row, col, '경쟁률');
+  var m = ratioText.match(/([\d.]+)\s*[:대]/);
+  var ratio = m ? Number(m[1]) : '';
+  if ((ratio === '' || isNaN(ratio)) && applicants !== '' && recruit) {
+    ratio = Math.round((applicants / recruit) * 10) / 10;
+  }
+  return { ratio: ratio === '' || isNaN(ratio) ? '' : ratio, applicants: applicants };
+}
+
+// '14:00~15:00', '오후 5시 ~ 오후 8시', '11:30~13:30' 등 시간 구간을 분 단위로.
+function parserParseTimeRanges_(text) {
+  var ranges = [];
+  var re = /(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?\s*(?:~|-|–|부터)\s*(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?/g;
+  var m;
+  while ((m = re.exec(text)) !== null) {
+    function toMin(ampm, h, min) {
+      h = Number(h); min = Number(min || 0);
+      if (ampm === '오후' && h < 12) h += 12;
+      if (ampm === '오전' && h === 12) h = 0;
+      return h * 60 + min;
+    }
+    var start = toMin(m[1], m[2], m[3] || m[4]);
+    var end = toMin(m[5], m[6], m[7] || m[8]);
+    if (end <= start) {
+      // '오후 5시~8시'는 20시, '17:00~2:00'은 새벽 2시로 본다.
+      end += (end < 12 * 60 && end + 12 * 60 > start) ? 12 * 60 : 24 * 60;
+    }
+    ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+// 체험 가능 시간이 평일 18시 이후 또는 주말에 닿는지 판정한다.
+//   적합   : 주말 가능하거나 평일 18시 이후 구간이 있음
+//   부적합 : 주말이 막혀 있고 평일 구간이 전부 18시 이전에 끝남
+//   미확인 : 시간·요일 정보가 부족해 단정할 수 없음(제외로 처리하지 않음)
+function parserTimeClass_(timeText, possibleDays, impossibleDays) {
+  var days = ['월', '화', '수', '목', '금', '토', '일'];
+  var possible = {};
+  var impossible = {};
+  function addDays(set, text) {
+    days.forEach(function (d) { if (text.indexOf(d) >= 0) set[d] = true; });
+  }
+  addDays(impossible, parserText_(impossibleDays).replace(/매일|평일|주말/g, ''));
+
+  var text = (parserText_(possibleDays) + ' ' + parserText_(timeText)).trim();
+  var daily = /매일|연중|상시/.test(text);
+  var weekdayFlag = text.indexOf('평일') >= 0;
+  var weekendFlag = text.indexOf('주말') >= 0;
+
+  // '금·토 불가', '일 휴무', '월 제외' 절은 불가 요일로 분리한다.
+  var rest = [];
+  text.split(/[,;]/).forEach(function (clause) {
+    if (/불가|휴무|제외/.test(clause)) {
+      addDays(impossible, clause.replace(/매일|평일|주말/g, ''));
+    } else {
+      rest.push(clause);
+    }
+  });
+  var restText = rest.join(' ').replace(/매일|평일|주말/g, ' ');
+  // 요일 구간(월~수, 화~일, 월-토) 전개
+  var rangeRe = /([월화수목금토일])\s*[~\-–]\s*([월화수목금토일])/g;
+  var rm;
+  while ((rm = rangeRe.exec(restText)) !== null) {
+    var a = days.indexOf(rm[1]), b = days.indexOf(rm[2]);
+    if (a < 0 || b < 0) continue;
+    for (var i = a; ; i = (i + 1) % 7) {
+      possible[days[i]] = true;
+      if (i === b) break;
+    }
+  }
+  addDays(possible, restText);
+
+  var hasPossible = Object.keys(possible).length > 0;
+  var weekendPossible = weekendFlag || possible['토'] || possible['일'] ||
+    daily || (!hasPossible && !weekdayFlag);
+  if (impossible['토'] && impossible['일']) weekendPossible = false;
+  if (weekdayFlag && !weekendFlag && !possible['토'] && !possible['일']) {
+    weekendPossible = false;
+  }
+  var weekdayPossible = weekdayFlag || daily || !hasPossible ||
+    ['월', '화', '수', '목', '금'].some(function (d) { return possible[d]; });
+  if (['월', '화', '수', '목', '금'].every(function (d) { return impossible[d]; })) {
+    weekdayPossible = false;
   }
 
-  // 링크·시간 확보 여부와 실패 원인은 병합된 최종 행 기준으로 다시 계산
-  var finalLink = '링크' in col ? parserText_(row[col['링크']]) : '';
-  var finalTime = '체험시간' in col ? parserText_(row[col['체험시간']]) : '';
-  var hasLink = !!finalLink && finalLink.indexOf('http') === 0;
-  var hasTime = !!finalTime && finalTime !== '확인 불가' && finalTime !== '미확인';
-  set('링크·시간 확보 여부',
+  var ranges = parserParseTimeRanges_(parserText_(timeText));
+  if (ranges.length) {
+    if (weekendPossible) return { kind: '적합', reason: '주말 가능' };
+    var evening = ranges.some(function (r) { return r[1] > 18 * 60; });
+    if (weekdayPossible && evening) {
+      return { kind: '적합', reason: '평일 18시 이후 가능' };
+    }
+    if (weekdayPossible && !evening) {
+      return { kind: '부적합', reason: '평일 18시 전만 가능' };
+    }
+    return { kind: '미확인', reason: '요일 확인 불가' };
+  }
+  if (weekendFlag || possible['토'] || possible['일']) {
+    return { kind: '적합', reason: '주말 요일 확인(시간 미확인)' };
+  }
+  return { kind: '미확인', reason: '체험시간 미확인' };
+}
+
+// 최종 행 값으로 파생 열을 재계산한다. parserHint는 파서가 보낸
+// '추천(...)'/'후보' 표시(없으면 기존 행의 추천 표시에서 복원).
+// 추천 기준: 포함지역 경쟁률 5:1 이상 또는 신청 300명 이상 = 본리스트,
+// 포함지역 3:1~5:1 또는 수도권(제외지역 제외) 20:1 이상 = 조건밖 추천.
+// 신청함·만료·제외지역·시간 부적합은 추천에서 분리해 제외로 표시한다.
+function parserRecomputeCandidateDerived_(row, col, parserHint) {
+  var changed = [];
+  var today = parserTodayKst_();
+  var todayIso = parserIsoDate_(today.getFullYear(), today.getMonth() + 1,
+    today.getDate());
+
+  // 날짜 정규화: 기존 행의 M/D 표기도 ISO로 바꾼다.
+  // 진짜 만료 행(신청 마감이 30일 넘게 지남)은 연도를 올려 되살리지 않는다.
+  var rawApply = '신청 마감' in col ? row[col['신청 마감']] : '';
+  var rawReview = '리뷰 마감' in col ? row[col['리뷰 마감']] : '';
+  var pair = parserNormalizeDatePair_(rawApply, rawReview, true);
+  if (pair[0]) parserForceSet_(row, col, changed, '신청 마감', pair[0]);
+  if (pair[1]) parserForceSet_(row, col, changed, '리뷰 마감', pair[1]);
+  var applyDate = pair[0] || parserDateOnly_(rawApply);
+  var reviewDate = pair[1] || parserDateOnly_(rawReview);
+  var applyIso = /^\d{4}-\d{2}-\d{2}$/.test(applyDate) ? applyDate : '';
+  var reviewIso = /^\d{4}-\d{2}-\d{2}$/.test(reviewDate) ? reviewDate : '';
+  var alwaysOpen = /상시/.test(applyDate);
+
+  // 신청 상태·대조 빈칸/레거시 '추천(...)' 정리
+  var status = parserRowText_(row, col, '신청 상태');
+  var check = parserRowText_(row, col, '신청목록 대조');
+  if (!parserHint) {
+    var legacy = parserRowText_(row, col, '추천 여부');
+    var legacyReason = parserRowText_(row, col, '추천 사유');
+    if (legacy.indexOf('추천(플랫폼별 최소 1건)') === 0 ||
+        legacyReason.indexOf('플랫폼별 최소 1건') >= 0) {
+      parserHint = '추천(플랫폼별 최소 1건)';
+    } else if (status.indexOf('추천') === 0) {
+      parserHint = status;
+    }
+  }
+  if (status.indexOf('추천') === 0 || !status) {
+    status = check.indexOf('대조 완료') === 0 ? '미신청' : '신청목록 확인불가';
+    parserForceSet_(row, col, changed, '신청 상태', status);
+  }
+  if (parserIsAppliedStatus_(status)) {
+    if (check.indexOf('대조 완료') !== 0) {
+      check = '대조 완료';
+      parserForceSet_(row, col, changed, '신청목록 대조', check);
+    }
+  } else if (!check) {
+    check = '확인 불가';
+    parserForceSet_(row, col, changed, '신청목록 대조', check);
+  }
+
+  // 만료 여부·날짜 확인
+  var expiry;
+  if (status === '만료' || status === '종료') expiry = '만료';
+  else if (applyIso && applyIso < todayIso) expiry = '만료';
+  else if (!applyIso && !alwaysOpen && reviewIso && reviewIso < todayIso) {
+    expiry = '만료';
+  } else if (alwaysOpen || (applyIso && applyIso >= todayIso)) expiry = '유효';
+  else expiry = '확인 불가';
+  parserForceSet_(row, col, changed, '만료 여부', expiry);
+
+  var dateMissing = [];
+  if (!applyIso && !alwaysOpen) dateMissing.push('신청 마감 확인 불가');
+  if (!reviewIso) dateMissing.push('리뷰 마감 확인 불가');
+  parserForceSet_(row, col, changed, '날짜 확인',
+    dateMissing.length ? dateMissing.join(', ')
+      : (alwaysOpen ? '확인 완료(상시모집)' : '확인 완료'));
+
+  // 링크·시간 확보 여부·실패 원인: 실제 셀 값 기준으로 다시 계산
+  var link = parserCleanLink_(parserRowText_(row, col, '링크'));
+  if (link && link !== parserRowText_(row, col, '링크')) {
+    parserForceSet_(row, col, changed, '링크', link);
+  }
+  var timeText = parserRowText_(row, col, '체험시간');
+  var hasLink = link.indexOf('http') === 0;
+  var hasTime = !!timeText && timeText !== '확인 불가' && timeText !== '미확인';
+  parserForceSet_(row, col, changed, '링크·시간 확보 여부',
     (hasLink ? '링크 확보' : '링크 미확보') + ', ' +
     (hasTime ? '시간 확보' : '시간 미확보'));
   var failures = [];
   if (!hasLink) failures.push('링크 미확보');
   if (!hasTime) failures.push('시간 미확인');
-  // 실패 원인은 비워야 할 때도 있어 set()을 거치지 않고 직접 반영한다.
-  if ('실패 원인' in col) {
-    var fi = col['실패 원인'];
-    var failureText = failures.join(', ');
-    if (String(row[fi]) !== failureText) {
-      row[fi] = failureText;
-      if (changed.indexOf(fi) < 0) changed.push(fi);
-    }
-  }
+  parserForceSet_(row, col, changed, '실패 원인', failures.join(', '));
 
-  set('마지막 확인 회차', parserRoundLabel_(item.checkedAt));
+  // 지역·경쟁률·시간 판정
+  var region = parserRegionKind_(parserRowText_(row, col, '지역'),
+    parserRowText_(row, col, '업체명'));
+  var cr = parserCandidateRatio_(row, col);
+  var timeClass = parserTimeClass_(timeText,
+    parserRowText_(row, col, '가능 요일'),
+    parserRowText_(row, col, '불가 요일'));
+
+  // 보완 필요: 비어 있거나 확인이 안 된 항목을 명시한다(없으면 '없음').
+  var needs = [];
+  if (!parserRowText_(row, col, '업체명')) needs.push('업체명');
+  if (!parserRowText_(row, col, '지역')) needs.push('지역');
+  if (!parserRowText_(row, col, '제공')) needs.push('제공');
+  if (!hasTime) needs.push('체험시간');
+  if (!applyIso && !alwaysOpen) needs.push('신청 마감');
+  if (!reviewIso) needs.push('리뷰 마감');
+  if (!hasLink) needs.push('링크');
+  if (cr.ratio === '' && cr.applicants === '') needs.push('경쟁률');
+  if (check.indexOf('대조 완료') !== 0) needs.push('신청목록 대조');
+  parserForceSet_(row, col, changed, '보완 필요',
+    needs.length ? needs.join(', ') : '없음');
+
+  // 추천 여부·사유
+  var ratioText = cr.ratio === '' ? '경쟁률 미확인'
+    : '경쟁률 ' + Number(cr.ratio).toFixed(1) + ':1';
+  var applicantsText = cr.applicants === '' ? ''
+    : '신청 ' + cr.applicants + '명';
+  var caveats = [];
+  if (timeClass.kind === '미확인') caveats.push('시간 확인불가');
+  if (check.indexOf('대조 완료') !== 0) caveats.push('신청목록 확인불가');
+  if (!hasLink) caveats.push('링크 미확보');
+  if (expiry === '확인 불가') caveats.push('만료 여부 확인 불가');
+
+  var recommend, reason;
+  if (parserIsAppliedStatus_(status)) {
+    recommend = '제외(신청함)';
+    reason = '신청 상태 ' + status;
+  } else if (status === '미선정') {
+    recommend = '제외(미선정)';
+    reason = '신청 상태 미선정';
+  } else if (expiry === '만료') {
+    recommend = '제외(만료)';
+    reason = applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료';
+  } else if (region.kind === '제외') {
+    recommend = '제외(제외지역)';
+    reason = '제외지역(' + region.token + ')';
+  } else if (timeClass.kind === '부적합') {
+    recommend = '제외(시간 부적합)';
+    reason = timeClass.reason + ' (평일 18시 이후·주말 불가)';
+  } else if (region.kind === '미확인') {
+    recommend = '판단불가(지역 미확인)';
+    reason = '지역 미확인, ' + ratioText;
+  } else if (region.kind === '포함' &&
+             ((cr.ratio !== '' && cr.ratio >= 5) ||
+              (cr.applicants !== '' && cr.applicants >= 300))) {
+    recommend = '본리스트 추천';
+    reason = '포함지역(' + region.token + '), ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '') + ', ' + timeClass.reason;
+  } else if (region.kind === '포함' && cr.ratio !== '' && cr.ratio >= 3) {
+    recommend = '조건밖 추천';
+    reason = '포함지역(' + region.token + ') 3:1~5:1, ' + ratioText +
+      ', ' + timeClass.reason;
+  } else if (region.kind === '수도권' && cr.ratio !== '' && cr.ratio >= 20) {
+    recommend = '조건밖 추천';
+    reason = '수도권(' + region.token + ') 20:1 이상, ' + ratioText +
+      ', ' + timeClass.reason;
+  } else if (parserHint === '추천(플랫폼별 최소 1건)' &&
+             (region.kind === '포함' || region.kind === '수도권')) {
+    recommend = '조건밖 추천';
+    reason = '플랫폼별 최소 1건(파서 표시), ' + region.kind + '(' +
+      region.token + '), ' + ratioText + ', ' + timeClass.reason;
+  } else if (cr.ratio === '' && cr.applicants === '') {
+    recommend = '판단불가(경쟁률 미확인)';
+    reason = region.kind + '(' + region.token + '), 경쟁률 미확인';
+  } else if (region.kind === '포함') {
+    recommend = '비추천';
+    reason = '포함지역(' + region.token + ') 경쟁률 미달, ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '');
+  } else {
+    recommend = '비추천(지역 밖)';
+    reason = region.kind + '(' + region.token + '), ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '');
+  }
+  if (parserHint === '후보' && recommend.indexOf('추천') < 0 &&
+      recommend.indexOf('제외') !== 0) {
+    reason += ' / 파서 후보 표시와 시트 기준 불일치';
+  }
+  if (caveats.length && recommend.indexOf('제외') !== 0) {
+    reason += ' / ' + caveats.join(', ');
+  }
+  parserForceSet_(row, col, changed, '추천 여부', recommend);
+  parserForceSet_(row, col, changed, '추천 사유', reason);
   return changed;
+}
+
+// '후보 상태' 전체 행의 파생 열을 재계산해 바뀐 셀만 쓴다.
+// 기존 행의 빈칸(만료 여부·신청목록 대조 등)과 낡은 값, M/D 날짜,
+// 링크 확보 표시 불일치를 payload와 무관하게 바로잡기 위함이다.
+function refreshParserCandidateDerived_(ss) {
+  var sheet = ss.getSheetByName(PARSER_CANDIDATE_SHEET_);
+  if (!sheet || sheet.getLastRow() < 2) {
+    return { rowsChanged: 0, dateCellsChanged: 0 };
+  }
+  var headers = parserEnsureHeaders_(sheet, PARSER_CANDIDATE_EXTRA_HEADERS_);
+  var col = parserHeaderMap_(headers);
+  var width = headers.length;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  var rowsChanged = 0, dateCellsChanged = 0;
+  rows.forEach(function (row, i) {
+    if (!parserRowText_(row, col, '플랫폼') &&
+        !parserRowText_(row, col, '업체명')) return;
+    var changed = parserRecomputeCandidateDerived_(row, col, '');
+    if (!changed.length) return;
+    rowsChanged++;
+    changed.forEach(function (cIdx) {
+      if (cIdx === col['신청 마감'] || cIdx === col['리뷰 마감']) {
+        dateCellsChanged++;
+      }
+      sheet.getRange(i + 2, cIdx + 1).setValue(row[cIdx]);
+    });
+  });
+  return { rowsChanged: rowsChanged, dateCellsChanged: dateCellsChanged };
 }
 
 function parserItemKeys_(platform, campaignId, link) {
@@ -962,6 +1429,10 @@ function parserNumber_(v) {
 }
 
 function parserDateOnly_(v) {
+  if (v instanceof Date) {
+    return isNaN(v.getTime())
+      ? '' : Utilities.formatDate(v, PARSER_TZ_, 'yyyy-MM-dd');
+  }
   var s = parserText_(v);
   var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
   return m ? m[1] : s;
@@ -987,19 +1458,31 @@ function parserIsoDate_(y, m, d) {
   return y + '-' + ('0' + m).slice(-2) + '-' + ('0' + d).slice(-2);
 }
 
-function parserNormalizeOneDate_(v, today) {
+function parserNormalizeOneDate_(v, today, preserveExpired) {
   var s = parserDateOnly_(v);
   if (!s) return '';
-  var iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  var iso = s.match(/^(\d{4})[-.\/](\d{1,2})[-.\/](\d{1,2})$/) ||
+    s.match(/^(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일$/);
+  if (!iso) {
+    var shortYear = s.match(/^(\d{2})-(\d{1,2})-(\d{1,2})$/);
+    if (shortYear) {
+      iso = [s, String(2000 + Number(shortYear[1])), shortYear[2], shortYear[3]];
+    }
+  }
   if (iso) {
     var y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
     var dt = new Date(y, m - 1, d);
     var diffDays = Math.round((today - dt) / 86400000);
-    if (diffDays > 30 && diffDays < 330) y += 1;
+    // 새로 받은 날짜가 30일 넘게 과거면 연도 표기 오류로 보고 +1년.
+    // 기존 행 재계산(preserveExpired)에서는 진짜 만료를 되살리지 않는다.
+    if (!preserveExpired && diffDays > 30 && diffDays < 330) y += 1;
     return parserIsoDate_(y, m, d) || s;
   }
-  var md = s.match(/^(\d{1,2})[./](\d{1,2})$/);
+  var md = s.match(/^(\d{1,2})[.\/](\d{1,2})$/) ||
+    s.match(/^(\d{1,2})월\s*(\d{1,2})일$/);
   if (md) {
+    // 연도 없는 M/D: 올해로 놓고 30일 넘게 과거면 내년
+    // (12월에 받은 1월 마감은 다음 해 1월이 된다).
     var yy = today.getFullYear();
     var mm = Number(md[1]), dd = Number(md[2]);
     var cand = new Date(yy, mm - 1, dd);
@@ -1009,10 +1492,10 @@ function parserNormalizeOneDate_(v, today) {
   return s;
 }
 
-function parserNormalizeDatePair_(applyEnd, reviewEnd) {
+function parserNormalizeDatePair_(applyEnd, reviewEnd, preserveExpired) {
   var today = parserTodayKst_();
-  var a = parserNormalizeOneDate_(applyEnd, today);
-  var r = parserNormalizeOneDate_(reviewEnd, today);
+  var a = parserNormalizeOneDate_(applyEnd, today, preserveExpired);
+  var r = parserNormalizeOneDate_(reviewEnd, today, preserveExpired);
   var am = a.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   var rm = r.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (am && rm && r < a) {
@@ -1021,41 +1504,6 @@ function parserNormalizeDatePair_(applyEnd, reviewEnd) {
     if (fixed && (new Date(fixed) - new Date(a)) / 86400000 <= 180) r = fixed;
   }
   return [a, r];
-}
-
-// 후보 상태 기존 행의 마감 연도 오류를 고친다(만료 행 제외).
-// 바뀐 셀 수를 돌려준다. 플랫폼 접속 없이 시트 안에서만 동작한다.
-function normalizeParserCandidateDates_(ss) {
-  var sheet = ss.getSheetByName(PARSER_CANDIDATE_SHEET_);
-  if (!sheet || sheet.getLastRow() < 2) return 0;
-  var headers = parserReadHeaders_(sheet);
-  var col = parserHeaderMap_(headers);
-  if (!('신청 마감' in col) || !('리뷰 마감' in col)) return 0;
-  var width = headers.length;
-  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
-  var changed = 0;
-  rows.forEach(function (row, i) {
-    var status = '신청 상태' in col ? parserText_(row[col['신청 상태']]) : '';
-    if (status === '만료') return;
-    // 진짜 만료 행을 되살리지 않는다: 신청 마감이 30일 넘게 지났고
-    // 리뷰<신청 모순도 없으면 건드리지 않는다.
-    var curA = parserDateOnly_(row[col['신청 마감']]);
-    var curR = parserDateOnly_(row[col['리뷰 마감']]);
-    var today = parserTodayKst_();
-    if (/^\d{4}-/.test(curA) &&
-        (today - new Date(curA)) / 86400000 > 30 &&
-        !(curR && curR < curA)) return;
-    var pair = parserNormalizeDatePair_(
-      row[col['신청 마감']], row[col['리뷰 마감']]);
-    [['신청 마감', pair[0]], ['리뷰 마감', pair[1]]].forEach(function (kv) {
-      var cur = parserDateOnly_(row[col[kv[0]]]);
-      if (kv[1] && cur && cur !== kv[1]) {
-        sheet.getRange(i + 2, col[kv[0]] + 1).setValue(kv[1]);
-        changed++;
-      }
-    });
-  });
-  return changed;
 }
 
 // appliedItems/removedAppliedIds에 있는 후보 행을 '신청함'으로 표시한다.
@@ -1081,9 +1529,14 @@ function markParserApplied_(ss, data) {
       parserText_(item.campaignId), parserText_(item.link))
       .forEach(function (k) { keys.push(k); });
   });
-  (data.removedAppliedIds || []).forEach(function (id) {
-    if (platform && id) keys.push(platform + '|id:' + id);
-  });
+  // removedAppliedIds는 신청 목록 대조 성공 회차에서만 처리한다.
+  var removedChecked = !!(data.parseStatus && data.parseStatus.counts &&
+    Number(data.parseStatus.counts.appliedChecked) === 1);
+  if (removedChecked) {
+    (data.removedAppliedIds || []).forEach(function (id) {
+      if (platform && id) keys.push(platform + '|id:' + id);
+    });
+  }
   var marked = 0;
   var done = {};
   keys.forEach(function (key) {
