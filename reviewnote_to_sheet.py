@@ -763,20 +763,33 @@ def fetch_candidates(session, applied_ids):
                 status = "추천(지역 밖 고경쟁률)"
             else:
                 continue
+            # 목록 응답에 이미 있는 리뷰 마감·시간·가이드·키워드·연락처를
+            # 버리지 않는다(추가 요청 없음). 없으면 확인 불가로 둔다.
+            guide_text = extract_business_guide(c)
             candidates.append(candidate_item(
                 {
                     "campaignId": cid,
                     "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
                     "region": region,
                     "name": (c.get("title") or "").strip(),
-                    "offer": (c.get("offer") or "").strip(),
+                    "offer": (c.get("offer") or c.get("benefit")
+                              or c.get("provide") or "").strip(),
                     "applicants": int(applicants),
                     "recruit": int(recruit),
+                    "contact": extract_contact(c),
+                    "businessGuide": guide_text,
+                    "keywords": extract_keywords(c, guide_text=guide_text),
+                    "possibleDays": str(c.get("possibleDays") or "").strip(),
                 },
                 status=status,
-                possible_time="확인 불가",
-                apply_end=format_date(c.get("applyEndAt")),
-                review_end="",
+                possible_time=extract_available_time(c) or "확인 불가",
+                apply_end=format_date(
+                    c.get("applyEndAt") or c.get("applyEndDate")
+                    or c.get("applicationEndAt")),
+                review_end=format_date(
+                    c.get("reviewEndAt") or c.get("extendedReviewEndAt")
+                    or c.get("reviewEndDate")),
+                impossible_days=str(c.get("impossibleDays") or "").strip(),
                 applied_checked=True,
             ))
     candidates.sort(

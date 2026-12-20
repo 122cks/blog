@@ -139,8 +139,8 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
-        "businessGuide": "",
-        "keywords": "",
+        "businessGuide": c.get("guide", ""),
+        "keywords": c.get("keywords", ""),
         "applicants": a,
         "recruit": r,
         "competitionRatio": round(a / r, 1) if a and r else "",
@@ -264,6 +264,7 @@ def parse_cards(page):
 
 
 def card_dict(link, cid, inner):
+    inner = re.sub(r'^href="[^"]*">', "", inner)
     text = clean(inner)
     # title 속성(디너의여왕·링블 h3)이 있으면 제목으로 우선 쓴다.
     attr = re.search(r'title="([^"]{2,120})"', inner)
@@ -273,6 +274,7 @@ def card_dict(link, cid, inner):
     region = title_m.group(1).strip() if title_m else ""
     name = title_m.group(2).strip() if title_m else ""
     name = re.sub(r"\s*신청하기\s*$", "", name)
+    name = re.sub(r'^href="[^"]*">\s*', "", name).strip()
     if not name:
         for line in text.splitlines():
             if len(line) >= 2 and not re.fullmatch(r"[\d,./:~\- ]+", line):
@@ -405,6 +407,173 @@ def extract_experience_time(text):
                        f"{hm(m.group(5), m.group(6), m.group(7))}")
                 return f"{day} {rng}".strip()
     return ""
+
+
+# --- 빈칸 보완 추출 (2026-12-20 개선3) ---
+_OFFER_GARBAGE = ("확인하시어", "환불해야", "신청해주시기", "유의사항",
+                  "키워드", "해시태그", "블로그 작성", "사진", "지도 삽입")
+_OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|"
+                         r"인분|코스|무료|제공|상품권|금액권|자유이용")
+
+
+def clean_offer_value(v):
+    """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
+    v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
+    if len(v) < 3 or len(v) > 200:
+        return ""
+    if any(g in v for g in _OFFER_GARBAGE) and not _OFFER_GOOD.search(v):
+        return ""
+    if v.count(",") >= 3 and not _OFFER_GOOD.search(v):
+        return ""
+    if re.search(r"(입니다|합니다|바랍니다|주세요)\.?$", v) and \
+            not _OFFER_GOOD.search(v):
+        return ""
+    return v
+
+
+def extract_offer_v2(text, fallback=""):
+    """상세 텍스트에서 제공 내역 추출.
+
+    라벨 같은 줄/다음 줄, '리뷰정보' 다음 줄(디너의여왕),
+    '4만원 식사권 제공'처럼 제공으로 끝나는 줄을 모두 본다.
+    """
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        m = re.search(r"제공\s*(내역|내용|혜택|상품)|협찬\s*상품|진행옵션|"
+                      r"리뷰정보|체험\s*상품", line)
+        if m:
+            rest = line[m.end():].strip(" :/-")
+            cands = ([rest] if rest else []) + lines[i + 1:i + 4]
+            for cand in cands:
+                if re.search(r"신청|마감|키워드|가이드|필수 확인", cand):
+                    continue
+                val = clean_offer_value(cand)
+                if val:
+                    return val
+    for line in lines:
+        if re.search(r"제공\s*$", line) and _OFFER_GOOD.search(line):
+            val = clean_offer_value(line)
+            if val:
+                return val
+    return clean_offer_value(fallback)
+
+
+def extract_dday_deadline(text):
+    """'신청 마감까지 8일' 'D-3' '3일 남음' 상대 표기를 ISO 날짜로."""
+    text = text or ""
+    m = (re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
+         or re.search(r"D\s*-\s*(\d{1,3})\b", text)
+         or re.search(r"(\d{1,3})\s*일\s*(?:남음|남았)", text))
+    if not m:
+        return ""
+    try:
+        return (kst_now().date() + timedelta(days=int(m.group(1)))).isoformat()
+    except Exception:
+        return ""
+
+
+def extract_keywords_detail(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if "키워드" in line and ("필수" in line or "포함" in line
+                                 or line.rstrip().endswith(":")):
+            for cand in [line.split(":", 1)[-1]] + lines[i + 1:i + 3]:
+                cand = cand.strip(" :-/")
+                if (3 <= len(cand) <= 120 and "키워드" not in cand
+                        and not re.search(r"제목|본문|해시태그|기재|언급", cand)):
+                    return cand
+    return ""
+
+
+def extract_guide_detail(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if re.search(r"필수\s*확인사항|체험\s*가이드|방문\s*가이드|"
+                     r"이용\s*안내|주의사항", line):
+            parts = []
+            for nxt in lines[i + 1:i + 6]:
+                if re.search(r"키워드|리뷰\s*마감|신청\s*마감|체험\s*시간", nxt):
+                    break
+                parts.append(nxt)
+            val = " ".join(parts).strip()
+            if len(val) >= 5:
+                return val[:300]
+    return ""
+
+
+def extract_contact_detail(text):
+    """예약/문의/연락처 라벨 근처 전화번호만 채택한다."""
+    for line in (text or "").splitlines():
+        if re.search(r"예약|문의|연락처|전화", line):
+            m = re.search(r"0\d{1,2}[- ]\d{3,4}[- ]\d{4}", line)
+            if m:
+                return m.group(0)
+    return ""
+
+
+def enrich_card_from_detail(c, text):
+    """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
+    c["offer"] = extract_offer_v2(text, c.get("offer", ""))
+    if not c.get("experience_time"):
+        c["experience_time"] = extract_experience_time(text)
+    if not c.get("apply_end"):
+        c["apply_end"] = (extract_deadline(
+            text, ["신청기간", "신청 마감", "모집 마감", "마감"])
+            or extract_dday_deadline(text))
+    if not c.get("review_end"):
+        c["review_end"] = extract_deadline(
+            text, ["리뷰기간", "리뷰 등록기간", "리뷰 마감", "후기 마감",
+                   "리뷰 등록"])
+    c["contact"] = c.get("contact") or extract_contact_detail(text)
+    c["guide"] = c.get("guide") or extract_guide_detail(text)
+    c["keywords"] = c.get("keywords") or extract_keywords_detail(text)
+    return c
+
+
+def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
+                         clean_fn, max_calls):
+    """남은 상세 슬롯으로 신청내역 빈칸을 채운다(상한 내, 추가 요청 없음).
+
+    선정 건 우선, 나머지는 날짜 로테이션으로 돌려가며 열어
+    매 회차 같은 건만 확인하는 일을 막는다.
+    """
+    import hashlib as _hl
+    blanks = [it for it in applied_items if it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime"))]
+    today = kst_now().strftime("%Y-%m-%d")
+    blanks.sort(key=lambda it: (
+        0 if "선정" in str(it.get("status", "")) else 1,
+        _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
+    for it in blanks:
+        if detail_calls >= max_calls or STOP:
+            break
+        detail_calls += 1
+        detail = fetch_fn(session, it["link"], "신청 상세", allow_404=True) or ""
+        if STOP:
+            break
+        text = clean_fn(detail)
+        card = {"offer": it.get("benefit", ""),
+                "experience_time": it.get("possibleTime", ""),
+                "apply_end": it.get("applyEndAt", ""),
+                "review_end": it.get("reviewEndAt", ""),
+                "contact": it.get("contact", ""),
+                "guide": it.get("businessGuide", ""),
+                "keywords": it.get("keywords", "")}
+        enrich_card_from_detail(card, text)
+        it["benefit"] = card["offer"] or it.get("benefit", "")
+        it["possibleTime"] = card["experience_time"] or it.get("possibleTime", "")
+        it["applyEndAt"] = card["apply_end"] or it.get("applyEndAt", "")
+        it["reviewEndAt"] = card["review_end"] or it.get("reviewEndAt", "")
+        it["contact"] = card["contact"] or it.get("contact", "")
+        it["businessGuide"] = card["guide"] or it.get("businessGuide", "")
+        it["keywords"] = card["keywords"] or it.get("keywords", "")
+        print(f"신청 상세 보완 id={it.get('campaignId')} "
+              f"{str(it.get('storeName',''))[:30]} "
+              f"제공={'있음' if it['benefit'] else '빈칸'} "
+              f"리뷰마감={it['reviewEndAt'] or '빈칸'}", flush=True)
+    return detail_calls
 
 
 def status_of(text):
@@ -568,19 +737,20 @@ def main():
             "status": status_of(c["text"]),
             "region": c["region"],
             "storeName": c["name"],
-            "benefit": c["offer"],
+            "benefit": clean_offer_value(c["offer"]),
             "possibleDays": "",
-            "possibleTime": "",
+            "possibleTime": extract_experience_time(c["text"]),
             "impossibleDays": "",
-            "applyEndAt": extract_deadline(
-                c["text"], ["신청 마감", "모집 마감", "마감"]),
+            "applyEndAt": (extract_deadline(
+                c["text"], ["신청 마감", "모집 마감", "마감"])
+                or extract_dday_deadline(c["text"])),
             "reviewEndAt": extract_deadline(
                 c["text"], ["리뷰 마감", "후기 마감"]),
-            "contact": "",
+            "contact": extract_contact_detail(c["text"]),
             "link": c["link"],
             "campaignId": c["campaignId"],
-            "businessGuide": "",
-            "keywords": "",
+            "businessGuide": extract_guide_detail(c["text"]),
+            "keywords": extract_keywords_detail(c["text"]),
             "applicants": a,
             "recruit": r,
             "competitionRatio": round(a / r, 1) if a and r else "",
@@ -627,8 +797,10 @@ def main():
         f"{c['campaignId']}|{today}".encode()).hexdigest())
     detail_order = head + rest[:max(0, MAX_DETAIL_CALLS - len(head))]
     detail_calls = 0
+    candidate_detail_cap = (MAX_DETAIL_CALLS - 2
+                            if applied_items else MAX_DETAIL_CALLS)
     for c in detail_order:
-        if detail_calls >= MAX_DETAIL_CALLS or STOP:
+        if detail_calls >= candidate_detail_cap or STOP:
             break
         detail_calls += 1
         detail = fetch(session, c["link"], "상세", allow_404=True) or ""

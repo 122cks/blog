@@ -15,6 +15,8 @@
  *      result.candidateUpdated = parserResult.candidateUpdated;
  *      result.candidateSkipped = parserResult.candidateSkipped;
  *      result.appliedMarked = parserResult.appliedMarked;
+ *      result.appliedBlanksFilled = parserResult.appliedBlanksFilled;
+ *      result.garbageCleaned = parserResult.garbageCleaned;
  *      result.datesNormalized = parserResult.datesNormalized;
  *      result.parseStatusAppended = parserResult.parseStatusAppended;
  *      result.metricAdded = parserResult.metricAdded;
@@ -100,6 +102,8 @@ function handleParserPayload_(data) {
     candidateUpdated: 0,
     candidateSkipped: 0,
     appliedMarked: 0,
+    appliedBlanksFilled: 0,
+    garbageCleaned: 0,
     datesNormalized: 0,
     parseStatusAppended: 0,
     parseStatusDuplicate: 0,
@@ -146,9 +150,11 @@ function handleParserPayload_(data) {
       // 신청 목록에 있는 캠페인은 후보 행을 '신청함'으로 표시해
       // 다음 보고 리스트에 신청분이 남지 않게 한다.
       result.appliedMarked = markParserApplied_(ss, data);
+      result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
     }
     // 이미 시트에 굳은 과거 연도 마감(2026-01-12 등)도 쌍 보정으로 고친다.
     result.datesNormalized = normalizeParserCandidateDates_(ss);
+    result.garbageCleaned = cleanParserGarbage_(ss);
     if (hasMetrics || hasDetails) {
       var m = upsertParserMetrics_(ss,
         hasMetrics ? data.metricItems : [],
@@ -277,9 +283,9 @@ function parserMergeCandidateRow_(row, col, item) {
   }
 
   set('플랫폼', parserText_(item.platform));
-  set('업체명', parserText_(item.storeName));
+  set('업체명', parserCleanName_(item.storeName));
   set('지역', parserText_(item.region));
-  set('제공', parserText_(item.benefit));
+  set('제공', parserCleanOffer_(item.benefit));
   set('신청자수', applicants);
   set('모집인원', recruit);
   set('경쟁률', ratio === '' ? '' : Number(ratio).toFixed(1) + ':1');
@@ -287,7 +293,7 @@ function parserMergeCandidateRow_(row, col, item) {
   var pair = parserNormalizeDatePair_(item.applyEndAt, item.reviewEndAt);
   set('신청 마감', pair[0]);
   set('리뷰 마감', pair[1]);
-  set('링크', parserText_(item.link));
+  set('링크', parserCleanLink_(item.link));
   set('캠페인ID', parserText_(item.campaignId));
   set('가능 요일', parserText_(item.possibleDays));
   set('불가 요일', parserText_(item.impossibleDays));
@@ -363,9 +369,125 @@ function parserNormalizeLink_(link) {
 }
 
 function parserIdFromLink_(link) {
-  var path = String(link).split('?')[0].replace(/\/$/, '');
+  var s = String(link);
+  var q = s.match(/[?&](?:cp_id|number|id|c)=(\d{3,})/);
+  if (q) return q[1];
+  var path = s.split('?')[0].replace(/\/$/, '');
   var m = path.match(/(\d{3,})$/);
   return m ? m[1] : '';
+}
+
+function parserCleanName_(v) {
+  return parserText_(v).replace(/^href="[^"]*">\s*/, '').trim();
+}
+
+function parserCleanLink_(v) {
+  var s = parserText_(v);
+  var m = s.match(/href="([^"]+)"/);
+  return m ? m[1] : s;
+}
+
+function parserCleanOffer_(v) {
+  var s = parserText_(v).replace(/\s+/g, ' ');
+  if (s.length < 3 || s.length > 200) return '';
+  var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권/.test(s);
+  if (!good && (/확인하시어|환불해야|신청해주시기|유의사항/.test(s) ||
+      (s.split(',').length - 1 >= 3))) return '';
+  return s;
+}
+
+// 신청내역 빈칸을 appliedItems/candidateItems 상세 값으로 채운다(빈칸만).
+function fillParserAppliedBlanks_(ss, data) {
+  var sheet = ss.getSheetByName('신청내역');
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var headers = parserReadHeaders_(sheet);
+  var col = parserHeaderMap_(headers);
+  var width = headers.length;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  var index = {};
+  rows.forEach(function (row, i) {
+    parserRowKeys_(row, col).forEach(function (key) {
+      if (!(key in index)) index[key] = i;
+    });
+  });
+  var fieldMap = [
+    ['지역', 'region'], ['제공 내역', 'benefit'], ['가능 요일', 'possibleDays'],
+    ['가능 시간', 'possibleTime'], ['불가 요일', 'impossibleDays'],
+    ['마감일', 'reviewEndAt'], ['연락처', 'contact'],
+    ['체험 가이드', 'businessGuide'], ['키워드', 'keywords']
+  ];
+  var filled = 0;
+  var items = (data.appliedItems || []).concat(data.candidateItems || []);
+  items.forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    var keys = parserItemKeys_(parserText_(item.platform),
+      parserText_(item.campaignId), parserCleanLink_(item.link));
+    var rowIdx = -1;
+    for (var k = 0; k < keys.length; k++) {
+      if (keys[k] in index) { rowIdx = index[keys[k]]; break; }
+    }
+    if (rowIdx < 0) return;
+    fieldMap.forEach(function (pair) {
+      if (!(pair[0] in col)) return;
+      var cur = parserText_(rows[rowIdx][col[pair[0]]]);
+      var val = pair[0] === '제공 내역'
+        ? parserCleanOffer_(item[pair[1]]) : parserText_(item[pair[1]]);
+      if (pair[0] === '마감일' && val) {
+        val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
+      }
+      if (!cur && val) {
+        sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(val);
+        rows[rowIdx][col[pair[0]]] = val;
+        filled++;
+      }
+    });
+    // 업체명/링크 쓰레기 접두사 정리
+    [['업체명', parserCleanName_(item.storeName)],
+     ['링크', parserCleanLink_(item.link)]].forEach(function (pair) {
+      if (!(pair[0] in col) || !pair[1]) return;
+      var cur = parserText_(rows[rowIdx][col[pair[0]]]);
+      if (cur && cur !== pair[1] && /^href=/.test(cur)) {
+        sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(pair[1]);
+        rows[rowIdx][col[pair[0]]] = pair[1];
+        filled++;
+      }
+    });
+  });
+  return filled;
+}
+
+// 후보/신청내역에 이미 굳은 href 쓰레기·제공 안내문을 정리한다.
+function cleanParserGarbage_(ss) {
+  var changed = 0;
+  [['후보 상태', '업체명', '제공', '링크'],
+   ['신청내역', '업체명', '제공 내역', '링크']].forEach(function (spec) {
+    var sheet = ss.getSheetByName(spec[0]);
+    if (!sheet || sheet.getLastRow() < 2) return;
+    var headers = parserReadHeaders_(sheet);
+    var col = parserHeaderMap_(headers);
+    var width = headers.length;
+    var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+    rows.forEach(function (row, i) {
+      [[spec[1], parserCleanName_], [spec[3], parserCleanLink_]]
+        .forEach(function (pair) {
+          if (!(pair[0] in col)) return;
+          var cur = parserText_(row[col[pair[0]]]);
+          var val = pair[1](cur);
+          if (cur && val && cur !== val && /^href=/.test(cur)) {
+            sheet.getRange(i + 2, col[pair[0]] + 1).setValue(val);
+            changed++;
+          }
+        });
+      if (spec[2] in col) {
+        var curOffer = parserText_(row[col[spec[2]]]);
+        if (curOffer && !parserCleanOffer_(curOffer)) {
+          sheet.getRange(i + 2, col[spec[2]] + 1).setValue('');
+          changed++;
+        }
+      }
+    });
+  });
+  return changed;
 }
 
 
