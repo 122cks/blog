@@ -62,7 +62,45 @@ EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종",
 EXCLUDE_TYPES = ["배송", "재택", "기자단", "릴스", "클립", "인스타",
                  "유튜브", "구매평", "제품", "페이백"]
 RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
-                       "captcha", "Too Many Requests"]
+                       "Too Many Requests"]
+
+# bare 'captcha' 문구 단독 매칭은 중단하지 않는다. 로그인 캡차 위젯·
+# 스크립트 마크업이 정상 페이지에 박혀 있는 경우가 많아 오탐이 잦다.
+# 실제 챌린지 문구/경로, 또는 위젯만 있는 빈 챌린지 페이지일 때만
+# 제한으로 중단하고, 그 외에는 오탐 의심으로 기록해 계속 진행한다.
+# 403·429와 RESTRICTION_PHRASES(비정상 접근·자동입력 방지·보안문자·
+# Too Many Requests 등)는 종전대로 즉시 중단한다.
+CAPTCHA_CHALLENGE_MARKERS = [
+    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
+    "just a moment", "checking your browser", "verify you are human",
+    "are you a robot", "please complete the captcha",
+    "complete the captcha", "enter the captcha", "captcha를 입력",
+    "캡차를 입력", "캡차 입력", "보안 확인을 완료", "사람인지 확인",
+    "로봇인지 확인", "security check to continue", "unusual traffic",
+]
+CAPTCHA_WIDGET_MARKERS = ["g-recaptcha", "h-captcha", "cf-turnstile",
+                          "grecaptcha", "hcaptcha"]
+CAPTCHA_SUSPECT_NOTES = []
+
+
+def captcha_challenge_or_suspect(text, label):
+    """'challenge'(실제 챌린지, 중단) / 'suspect'(오탐 의심, 기록 후 계속) / ''."""
+    low = (text or "").lower()
+    if any(m in low for m in CAPTCHA_CHALLENGE_MARKERS):
+        return "challenge"
+    if "captcha" not in low:
+        return ""
+    if any(m in low for m in CAPTCHA_WIDGET_MARKERS):
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
+                         text or "", flags=re.I | re.S)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
+            return "challenge"
+    note = f"{label} 'captcha' 문구 단독 매칭 오탐 의심(중단 없이 계속)"
+    if note not in CAPTCHA_SUSPECT_NOTES:
+        CAPTCHA_SUSPECT_NOTES.append(note)
+        print(note, flush=True)
+    return "suspect"
 LOGIN_MARKERS = ["/login/form", "/login?"]
 
 STOP = False
@@ -91,6 +129,12 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
+    if CAPTCHA_SUSPECT_NOTES:
+        _note = "; ".join(CAPTCHA_SUSPECT_NOTES)
+        _base = reason or STOP_REASON
+        reason = f"{_base} | {_note}" if _base else _note
+        counts = {**(counts or {}),
+                  "captchaSuspect": len(CAPTCHA_SUSPECT_NOTES)}
     return {
         "platform": PLATFORM_NAME,
         "status": status,
@@ -230,6 +274,11 @@ def fetch(session, url, label, allow_404=False):
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
                   flush=True)
             return ""
+    if captcha_challenge_or_suspect(res.text, label) == "challenge":
+        mark_stop("restricted", f"{label} 실제 캡차 챌린지 감지")
+        print(f"{label} 실제 캡차 챌린지 감지 -> 중단, 재시도 없음",
+              flush=True)
+        return ""
     res.encoding = res.apparent_encoding or "utf-8"
     return res.text
 

@@ -51,7 +51,45 @@ EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종",
                   "서초", "강남구", "은평"]
 EXCLUDE_TYPES = ["배송", "재택", "기자단", "쇼핑몰", "제품"]
 RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
-                       "captcha", "Too Many Requests"]
+                       "Too Many Requests"]
+
+# bare 'captcha' 문구 단독 매칭은 중단하지 않는다. 로그인 캡차 위젯·
+# 스크립트 마크업이 정상 페이지에 박혀 있는 경우가 많아 오탐이 잦다.
+# 실제 챌린지 문구/경로, 또는 위젯만 있는 빈 챌린지 페이지일 때만
+# 제한으로 중단하고, 그 외에는 오탐 의심으로 기록해 계속 진행한다.
+# 403·429와 RESTRICTION_PHRASES(비정상 접근·자동입력 방지·보안문자·
+# Too Many Requests 등)는 종전대로 즉시 중단한다.
+CAPTCHA_CHALLENGE_MARKERS = [
+    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
+    "just a moment", "checking your browser", "verify you are human",
+    "are you a robot", "please complete the captcha",
+    "complete the captcha", "enter the captcha", "captcha를 입력",
+    "캡차를 입력", "캡차 입력", "보안 확인을 완료", "사람인지 확인",
+    "로봇인지 확인", "security check to continue", "unusual traffic",
+]
+CAPTCHA_WIDGET_MARKERS = ["g-recaptcha", "h-captcha", "cf-turnstile",
+                          "grecaptcha", "hcaptcha"]
+CAPTCHA_SUSPECT_NOTES = []
+
+
+def captcha_challenge_or_suspect(text, label):
+    """'challenge'(실제 챌린지, 중단) / 'suspect'(오탐 의심, 기록 후 계속) / ''."""
+    low = (text or "").lower()
+    if any(m in low for m in CAPTCHA_CHALLENGE_MARKERS):
+        return "challenge"
+    if "captcha" not in low:
+        return ""
+    if any(m in low for m in CAPTCHA_WIDGET_MARKERS):
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
+                         text or "", flags=re.I | re.S)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
+            return "challenge"
+    note = f"{label} 'captcha' 문구 단독 매칭 오탐 의심(중단 없이 계속)"
+    if note not in CAPTCHA_SUSPECT_NOTES:
+        CAPTCHA_SUSPECT_NOTES.append(note)
+        print(note, flush=True)
+    return "suspect"
 # 로그인 상태로 볼 수 있는 긍정 신호(하나라도 있으면 인증 통과로 본다)
 AUTH_OK_MARKERS = ["로그아웃", "logout", "마이페이지", "신청한 캠페인",
                    "선정된 캠페인", "리뷰 대기", "신청 목록"]
@@ -84,6 +122,12 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
+    if CAPTCHA_SUSPECT_NOTES:
+        _note = "; ".join(CAPTCHA_SUSPECT_NOTES)
+        _base = reason or STOP_REASON
+        reason = f"{_base} | {_note}" if _base else _note
+        counts = {**(counts or {}),
+                  "captchaSuspect": len(CAPTCHA_SUSPECT_NOTES)}
     return {
         "platform": PLATFORM_NAME,
         "status": status,
@@ -232,6 +276,9 @@ def fetch(session, url, label, auth_required=False):
         if phrase.lower() in page.lower():
             stop(f"{label} 제한/캡차 문구('{phrase}')", kind="restricted")
             return ""
+    if captcha_challenge_or_suspect(page, label) == "challenge":
+        stop(f"{label} 실제 캡차 챌린지 감지", kind="restricted")
+        return ""
     if "login" in final_path:
         stop(f"{label} 로그인 페이지로 이동({final_path}) -> 인증 만료 추정. "
              "COMETOPLAY_AUTH 값을 갱신해 주세요.", kind="auth_expired")
