@@ -6,7 +6,10 @@
 쿠키 이름만 로그에 남긴다. 비밀값이 없으면 config_missing으로
 parseStatus만 전송하고 중단한다.
 
-- 신청 목록: 메인에서 마이페이지 링크를 발견해 시도하고, 실패하면 /mypage/widget 등 후보 경로를 순차 시도한다(로그인 없이 실주소 미확정, 첫 인증 실행에서 확정).
+- 신청 목록: /mypage 한 곳만 본다(2026-12-21 확정). 추측 경로는 메인으로
+  떨어져 공개 캠페인 카드를 신청으로 오인한 사고가 있어 쓰지 않는다.
+  화면의 신청한/선정된 캠페인 건수와 추출 카드 수가 일치할 때만
+  대조 완료로 기록하고, 어긋나면 신청목록 확인불가로 분리한다.
 - 후보 수집: 지역 필터 /taste?ct=지역&area1/area2 4개(인천/부천/부평, 일산/파주/고양/김포/포천, 서울 강서/목동/마곡, 서울 여의도/영등포/구로; 2026-12-20 목록 페이지에서 확인) (검색 최대 4회, 상세 최대 8건, 간격 8초)
 - 후보 기준: 블로그 방문형만(배송·재택·기자단·릴스·클립·인스타·유튜브 제외),
   지역(부천 원미구 제외·인천 연수/송도/강화/미추홀/남동/영종/검단 제외·
@@ -41,8 +44,11 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ["/mypage/widget", "/mypage", "/mypage/taste",
-                         "/mypage/campaigns", "/my/campaigns"]
+# /mypage/widget 등 추측 경로는 메인 페이지로 떨어진다. 로그인 상태
+# 메인에는 '나의 캠페인' 내비 문구와 공개 캠페인 카드가 함께 있어
+# 신청 목록으로 오인했다(2026-12-20 신청 32건 오기록). 실제 신청
+# 목록인 /mypage만 시도한다.
+APPLIED_PATH_CANDIDATES = ["/mypage"]
 SEARCH_URLS = [("인천/부천", "/taste?ct=" + quote("지역") + "&area1=" + quote("경기")
                + "&area2=" + quote("인천/부천/부평")),
                ("고양/김포", "/taste?ct=" + quote("지역") + "&area1=" + quote("경기")
@@ -525,10 +531,17 @@ def fetch(session, url, label, allow_404=False):
     return res.text
 
 
-def parse_cards(page):
-    """캠페인 상세 링크 주변 텍스트로 카드 구성(링크 앞 600자 포함)."""
+def parse_cards(page, applied=False):
+    """캠페인 상세 링크 주변 텍스트로 카드 구성(링크 앞 600자 포함).
+
+    applied=True면 링크부터 다음 링크 전까지만 본다. 앞 600자를
+    포함하면 옆 카드의 신청완료·신청취소 표식이 섞여 공개 카드를
+    신청 카드로 오인할 수 있다.
+    """
     matches = list(CARD_LINK_RE.finditer(page))
-    if CARD_CLASS_MARKER:
+    # 신청 목록에서는 카드 클래스 마커로 거르지 않는다. 하단 추천
+    # 카드에만 마커가 있으면 실제 신청 카드가 탈락한다.
+    if CARD_CLASS_MARKER and not applied:
         marked = [m for m in matches
                   if CARD_CLASS_MARKER in page[max(0, m.start() - 80):m.start()]]
         if marked:
@@ -538,7 +551,7 @@ def parse_cards(page):
         cid = m.group(2)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         prev_end = matches[i - 1].end() if i > 0 else 0
-        start = max(prev_end, m.start() - 600)
+        start = m.start() if applied else max(prev_end, m.start() - 600)
         inner = page[start:min(end, m.start() + 12000)]
         card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner)
         # 같은 캠페인이 중복되면 필드 단위로 병합한다(제공 있는 쪽 채택).
@@ -1027,29 +1040,68 @@ APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 
-def applied_page_evidence(page, cards):
-    """신청 목록 페이지라는 근거가 있으면 True.
+# 실제 신청 카드에만 있는 표식. 공개 캠페인 카드는 신청하기·
+# 신청 n/모집 표기가 있고 이 표식이 없다.
+APPLIED_CARD_MARKERS = ("신청완료", "신청취소", "발표일", "선정완료",
+                        "미선정", "리뷰등록완료", "등록완료")
 
-    '신청내역' 같은 메뉴 문구는 메인 내비게이션에도 있어 단독
-    근거로 쓰지 않는다. 카드 근거도 명시 상태 배지만 인정한다
-    (공개 카드 설명 속 '선정' 단어 오인 방지).
+
+def applied_summary_counts(page):
+    """마이페이지 상단 신청한/선정된/리뷰한 캠페인 건수.
+
+    실제 신청 목록 화면(2026-12-21 사용자 화면: 신청 01·선정 00·
+    리뷰 25)에만 있는 요약이다. 메인 페이지에는 없으므로 이 값이
+    없으면 신청 목록으로 인정하지 않는다.
     """
     text = clean(page or "")
-    specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
-                "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
-                "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
-                "마이 캠페인")
-    if any(m in text for m in specific):
-        return True
-    if cards and any(_explicit_status(c.get("text") or "") for c in cards):
-        return True
-    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보"))
-    if nav and any(m in text for m in ("신청내역", "신청 내역",
-                                       "신청 목록", "내 신청")):
-        return True
-    if nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
-        return True
-    return False
+    out = {}
+    for key, label in (("applied", "신청한 캠페인"),
+                       ("selected", "선정된 캠페인"),
+                       ("reviewed", "리뷰한 캠페인")):
+        m = re.search(re.escape(label) + r"\s*[:：]?\s*(\d{1,4})", text)
+        out[key] = int(m.group(1)) if m else None
+    return out
+
+
+def parse_applied_cards(page):
+    """신청 카드만 추출한다. 공개/추천 카드는 버린다."""
+    cards = []
+    for c in parse_cards(page, applied=True):
+        text = c.get("text") or ""
+        if not any(m in text for m in APPLIED_CARD_MARKERS):
+            continue
+        if "신청하기" in text and "신청완료" not in text:
+            continue
+        cards.append(c)
+    return cards
+
+
+def applied_status(text):
+    """신청 카드 상태. 명시 표식만 인정하고 기본값으로 선정 추정 금지."""
+    t = text or ""
+    if "미선정" in t:
+        return "미선정"
+    if "리뷰등록완료" in t or "등록완료" in t:
+        return "등록완료"
+    if "선정완료" in t or "체험중" in t:
+        return "선정(체험중)"
+    if "취소완료" in t:
+        return "취소"
+    return "신청중"
+
+
+def applied_page_evidence(page, cards):
+    """신청 목록 확정 근거: 건수 요약 + 추출 수 일치.
+
+    '나의 캠페인' 같은 내비 문구는 로그인 메인에도 있어 근거로
+    쓰지 않는다. 요약의 신청+선정 건수와 신청 표식이 있는 카드
+    수가 정확히 일치할 때만 대조 완료다. 어긋나면 확인불가로
+    분리해 가짜 신청 행이 시트에 들어가지 않게 한다.
+    """
+    counts = applied_summary_counts(page)
+    if counts["applied"] is None or counts["selected"] is None:
+        return False
+    return len(cards) == counts["applied"] + counts["selected"]
 
 
 def applied_has_blanks(items):
@@ -1186,17 +1238,10 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
-    home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
-    if STOP:
-        send_webhook(session, [], [], counts={"detailCalls": 0})
-        return
-    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
+    # 1단계: 내 신청 목록. /mypage 한 곳만 본다. 메인·추측 경로는
+    # 공개 카드를 신청으로 오인하므로 시도하지 않는다.
     paths = list(APPLIED_PATH_CANDIDATES)
-    for p in discover_applied_path(session, home):
-        if p not in paths:
-            paths.append(p)
-    print(f"신청 목록 후보 경로: {paths}", flush=True)
+    print(f"신청 목록 경로: {paths}", flush=True)
     page = None
     applied_cards = []
     applied_checked = False
@@ -1207,16 +1252,18 @@ def main():
             break
         if page is None:
             continue
-        cards = parse_cards(page) if page else []
+        cards = parse_applied_cards(page) if page else []
+        summary = applied_summary_counts(page) if page else {}
         if applied_page_evidence(page, cards):
-            print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
-                  "신청 목록 근거 확인)", flush=True)
+            print(f"신청 목록 확정: {path} (신청 {summary.get('applied')}건·"
+                  f"선정 {summary.get('selected')}건·추출 {len(cards)}건 일치)",
+                  flush=True)
             applied_cards = cards
             applied_checked = True
             break
-        print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
-              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
-              flush=True)
+        print(f"신청 목록 {path}: 건수 요약 {summary}와 추출 {len(cards)}건이 "
+              "일치하지 않아 신청목록 확인불가로 분리합니다"
+              "(신청 행을 만들지 않음).", flush=True)
         page = None
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
@@ -1235,7 +1282,7 @@ def main():
     applied_items = []
     removed_applied_ids = []
     for c in applied_cards:
-        if status_of(c["text"]) in EXCLUDED_APPLIED_STATUSES:
+        if applied_status(c["text"]) in EXCLUDED_APPLIED_STATUSES:
             if c["campaignId"]:
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
@@ -1244,7 +1291,7 @@ def main():
         a, r = c["applicants"], c["recruit"]
         applied_items.append({
             "platform": PLATFORM_NAME,
-            "status": status_of(c["text"]),
+            "status": applied_status(c["text"]),
             "region": c["region"],
             "storeName": c["name"],
             "benefit": clean_offer_value(c["offer"]),
@@ -1271,6 +1318,7 @@ def main():
     # 2단계: 후보 수집 (검색 최대 4회)
     candidates = {}
     search_calls = 0
+    search_cards_total = 0
     for label, path in SEARCH_URLS:
         if STOP or search_calls >= MAX_SEARCH_CALLS:
             break
@@ -1283,6 +1331,7 @@ def main():
             print(f"지역 검색 {label}: 응답 없음/404", flush=True)
             continue
         cards = parse_cards(page)
+        search_cards_total += len(cards)
         kept = 0
         for c in cards:
             if candidate_ok(c, applied_ids, candidates):
@@ -1365,7 +1414,7 @@ def main():
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
                          "searchCalls": search_calls,
-                         "searchCards": len(all_cards)})
+                         "searchCards": search_cards_total})
 
 
 if __name__ == "__main__":
