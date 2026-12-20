@@ -2,7 +2,7 @@
 
 신청 목록 대조:
 - 저장소 비밀값 GANGNAM_AUTH(사용자가 복사한 로그인 Cookie 값)가 있으면
-  Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
+  고정 토큰/장기 쿠키 우선으로 사용한다. 값은 코드·로그에 남기지 않는다.
   쿠키가 옛 주소(xn--939au0g4vj8sq.net) 발급이라 새 주소
   (gangnam-review.net)에서 세션이 인정되는지는 실행 로그로만 확인한다.
 - 신청 목록(나의 캠페인) 경로는 목록 페이지 HTML의 메뉴 링크
@@ -45,7 +45,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -268,6 +268,102 @@ def cookie_header_value(raw):
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         value = value[1:-1].strip()
     return value
+
+
+# --- 고정 인증(리뷰노트 방식) ---
+# 비밀값이 Bearer 토큰이면 Authorization으로 쓰고, Cookie 전체를 복사한
+# 경우에도 자동로그인/refresh 같은 장기 쿠키가 있으면 만료·교체되는
+# 세션 쿠키(PHPSESSID 등)를 빼고 장기 쿠키만으로 새 세션을 발급받는다.
+# 정적 Cookie 헤더 대신 쿠키 jar에 심어 응답 Set-Cookie 갱신도 따른다.
+# 값은 로그에 남기지 않고 쿠키 이름·인증 방식만 남긴다.
+_PERSISTENT_COOKIE_NAMES = {
+    "ck_mb_id", "ck_auto", "ck_auto_login",
+}
+_PERSISTENT_COOKIE_MARKERS = (
+    "refresh", "remember", "persistent", "auto_login", "autologin",
+    "keep_login", "long_lived", "longlived",
+)
+_SESSION_COOKIE_NAMES = {
+    "phpsessid", "jsessionid", "session", "sessionid", "session_id",
+    "connect.sid", "laravel_session", "ci_session", "access_token",
+    "accesstoken", "access-token",
+}
+_NOISE_COOKIE_PREFIXES = (
+    "_ga", "_gid", "_gat", "_fbp", "_fbc", "_gcl_", "__utm", "__secure-3p",
+    "amp_", "ph_", "_clck", "_clsk", "ttcsid", "_ttp",
+)
+
+
+def _is_persistent_cookie(name):
+    low = name.lower()
+    return low in _PERSISTENT_COOKIE_NAMES or any(
+        marker in low for marker in _PERSISTENT_COOKIE_MARKERS)
+
+
+def _is_session_cookie(name):
+    low = name.lower()
+    return low in _SESSION_COOKIE_NAMES or low.endswith("sessid")
+
+
+def _is_noise_cookie(name):
+    return name.lower().startswith(_NOISE_COOKIE_PREFIXES)
+
+
+def seed_fixed_auth(session, raw, base_url, env_name):
+    """비밀값을 고정 토큰/장기 쿠키 우선으로 세션에 심는다.
+
+    반환: (인증 방식, 전체 쿠키 이름, 실제 사용 쿠키 이름).
+    장기 쿠키가 없으면 세션 쿠키를 그대로 쓰되 jar에 심어
+    회차 안에서 서버가 Set-Cookie로 교체하면 그 값을 따른다.
+    """
+    value = (raw or "").strip()
+    for prefix in ("cookie:", "authorization:"):
+        if value.lower().startswith(prefix):
+            value = value[len(prefix):].strip()
+            break
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    if not value:
+        return "", [], []
+    if value.lower().startswith("bearer "):
+        session.headers["Authorization"] = value
+        return "bearer", [], []
+    pairs = []
+    for part in value.split(";"):
+        part = part.strip()
+        if "=" in part:
+            name, val = part.split("=", 1)
+            name = name.strip()
+            if name:
+                pairs.append((name, val.strip()))
+    if not pairs:
+        # 리뷰노트처럼 '=' 없는 고정 토큰만 넣은 경우
+        session.headers["Authorization"] = "Bearer " + value
+        return "bearer", [], []
+    names = [name for name, _ in pairs]
+    persistent = [name for name in names if _is_persistent_cookie(name)]
+    if persistent:
+        selected = [(n, v) for n, v in pairs
+                    if not _is_session_cookie(n) and not _is_noise_cookie(n)]
+        mode = "persistent-cookie"
+    else:
+        selected = [(n, v) for n, v in pairs if not _is_noise_cookie(n)]
+        mode = "session-cookie"
+    if not selected:
+        selected = pairs
+        mode = "session-cookie"
+    host = urlsplit(base_url).hostname or ""
+    for name, val in selected:
+        session.cookies.set(name, val, domain=host, path="/")
+    used = [name for name, _ in selected]
+    dropped = [name for name in names if name not in used]
+    print(f"{env_name} 고정 인증 방식={mode}, 쿠키 이름 {len(names)}개: "
+          f"{', '.join(names)} / 사용: {', '.join(used)}"
+          + (f" / 제외: {', '.join(dropped)}" if dropped else "")
+          + (" (장기 쿠키 없음: 세션 만료 시 재복사 필요)"
+             if mode == "session-cookie" else ""),
+          flush=True)
+    return mode, names, used
 
 
 def is_login_target(url):
@@ -981,13 +1077,7 @@ def main():
     })
     cookie = cookie_header_value(AUTH_RAW)
     if cookie:
-        session.headers.update({"Cookie": cookie})
-        names = [p.split("=", 1)[0].strip() for p in cookie.split(";")
-                 if "=" in p]
-        print("GANGNAM_AUTH 설정됨: Cookie 헤더로 신청 목록 대조를 시도합니다. "
-              f"쿠키 이름 {len(names)}개: {', '.join(names[:12])} "
-              "(옛 주소 발급 쿠키가 새 주소에서 인정되는지는 신청 목록 "
-              "응답으로 구분)", flush=True)
+        seed_fixed_auth(session, cookie, BASE_URL, "GANGNAM_AUTH")
     else:
         print("GANGNAM_AUTH가 없어 신청목록 확인불가로 목록만 파싱합니다.",
               flush=True)
