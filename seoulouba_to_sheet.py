@@ -40,7 +40,7 @@ REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ['/mypage/my_campaign.php']
 SEARCH_URLS = [('메인', '/')]
-CARD_LINK_RE = re.compile(r'href="((?:https://(?:www\.)?seoulouba\.co\.kr)?/campaign/\?c=(\d+)[^"]*)"')
+CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://(?:www\.)?seoulouba\.co\.kr)?/campaign/\?c=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
 
 INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
@@ -50,6 +50,9 @@ EXCLUDE_TOKENS = ["연수", "송도", "강화", "미추홀", "남동", "영종",
                   "서초", "강남", "은평"]
 EXCLUDE_TYPES = ["배송", "재택", "기자단", "릴스", "클립", "인스타",
                  "유튜브", "구매평", "제품", "페이백"]
+INCLUDE_TOKENS += ["등촌", "가양", "방화", "우장산", "까치산", "신길", "당산", "양평동", "부평", "계양", "청라", "검암", "가정동", "석남", "송내", "소사", "범박", "옥길", "역곡", "원종", "고강", "구래", "풍무", "사우", "걸포", "운양", "화정", "마두", "정발산", "주엽", "행신", "원흥", "삼송", "덕양"]
+EXCLUDE_TOKENS += ["주안", "용현", "학익", "구월", "간석", "만수", "동춘", "옥련", "운서", "당하", "논현", "상동", "중동", "춘의", "심곡", "도당", "약대"]
+EXCLUDE_TYPES += ["숏폼", "틱톡", "쇼츠", "스레드", "페이스북"]
 RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안문자",
                        "captcha", "Too Many Requests"]
 LOGIN_MARKERS = ["/login"]
@@ -63,6 +66,254 @@ STOP_REASON = ""
 
 def kst_now():
     return datetime.now(timezone(timedelta(hours=9)))
+
+
+# --- improve5 공통 견고성 헬퍼 (2026-12-20) ---
+_WEBHOOK_ATTEMPTED = False
+
+
+def _to_int(v):
+    """'1,234'·'12명'·12.0·None을 int/None으로. 실패하면 None(크래시 방지)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.search(r"-?[\d,]+", str(v))
+    if not m:
+        return None
+    try:
+        return int(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _s(v):
+    return "" if v is None else str(v).strip()
+
+
+def _registrable(host):
+    host = (host or "").lower().strip(".")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except Exception:
+        pass
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in (
+            "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr", "re.kr"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _same_site_url(url, base=None):
+    """인증 헤더를 보낼 수 있는 같은 사이트(등록 도메인) 주소인지."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url or "")
+        b = urlsplit(base or globals().get("BASE_URL", ""))
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    if not b.hostname:
+        return False
+    return _registrable(u.hostname) == _registrable(b.hostname)
+
+
+def _is_login_url(url):
+    """경로 구간이 login/signin일 때만 로그인으로 본다(?next=/login 오탐 방지)."""
+    from urllib.parse import urlsplit
+    try:
+        path = urlsplit(url or "").path.lower()
+    except Exception:
+        return False
+    segs = [s for s in re.split(r"[/._-]", path) if s]
+    return ("login" in segs or "signin" in segs
+            or ("sign" in segs and "in" in segs))
+
+
+def _fix_encoding(res):
+    """선언된 charset은 존중하고, 없을 때만 UTF-8 시도 후 추정한다.
+
+    기존 코드는 apparent_encoding으로 선언 charset까지 덮어써
+    EUC-KR 페이지를 깨뜨릴 수 있었고, 제한 문구 검사보다 늦게
+    인코딩을 바꿔 한글 문구 검사가 빗나갈 수 있었다.
+    """
+    try:
+        enc = (getattr(res, "encoding", None) or "").lower()
+        if enc and enc not in ("iso-8859-1", "latin-1", "ascii"):
+            return
+        content = getattr(res, "content", b"") or b""
+        try:
+            content[:200000].decode("utf-8")
+            res.encoding = "utf-8"
+        except Exception:
+            res.encoding = getattr(res, "apparent_encoding", None) or "cp949"
+    except Exception:
+        pass
+
+
+_CAPTCHA_CHALLENGE_MARKERS = (
+    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
+    "just a moment", "checking your browser", "verify you are human",
+    "are you a robot", "complete the captcha", "enter the captcha",
+    "captcha를 입력", "캡차를 입력", "캡차 입력", "사람인지 확인",
+    "로봇인지 확인", "unusual traffic")
+
+
+def _captcha_is_challenge(text):
+    """'captcha' 문구 단독은 오탐 의심, 실제 챌린지만 True."""
+    low = (text or "").lower()
+    if any(m in low for m in _CAPTCHA_CHALLENGE_MARKERS):
+        return True
+    if any(m in low for m in ("g-recaptcha", "h-captcha", "cf-turnstile")):
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
+                         text or "", flags=re.I | re.S)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
+            return True
+    return False
+
+
+def _follow_redirects(session, res, url, label):
+    """리다이렉트를 직접 따라가며 외부 도메인으로 인증 헤더가 새지 않게 한다.
+
+    requests는 수동 Cookie/Authorization 헤더를 교차 도메인
+    리다이렉트에도 그대로 실어 보낼 수 있다. 같은 사이트만
+    최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
+    이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
+    """
+    from urllib.parse import urljoin
+    seen = {url}
+    for _ in range(5):
+        if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
+            return res
+        loc = ""
+        try:
+            loc = res.headers.get("Location", "") or ""
+        except Exception:
+            loc = ""
+        if not loc:
+            return res
+        target = urljoin(getattr(res, "url", "") or url, loc)
+        if target in seen:
+            mark_stop("error", f"{label} 리다이렉트 루프 감지")
+            print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
+            return None
+        seen.add(target)
+        if not _same_site_url(target):
+            if _is_login_url(target) or "oauth" in target.lower():
+                mark_stop("auth_expired",
+                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정")
+                print(f"{label} 외부 로그인으로 이동 -> 인증 만료 추정, 중단",
+                      flush=True)
+            else:
+                print(f"{label} 외부 주소로 이동해 따라가지 않습니다"
+                      "(인증 헤더 보호).", flush=True)
+            return None
+        try:
+            res = session.get(target, timeout=(15, 90),
+                              allow_redirects=False)
+        except Exception as exc:
+            kind = "timeout" if type(exc).__name__.endswith("Timeout") \
+                else "error"
+            mark_stop(kind, f"{label} 리다이렉트 요청 실패"
+                            f"({type(exc).__name__})")
+            print(f"{label} 리다이렉트 요청 실패({type(exc).__name__}) "
+                  "-> 중단", flush=True)
+            return None
+        if "LAST_REQUEST_AT" in globals():
+            globals()["LAST_REQUEST_AT"] = time.time()
+    mark_stop("error", f"{label} 리다이렉트 5회 초과")
+    print(f"{label} 리다이렉트 5회 초과 -> 중단", flush=True)
+    return None
+
+
+_STATUS_LABELS = ("미선정", "리뷰등록완료", "등록완료", "취소완료", "취소",
+                  "선정완료", "선정", "체험중", "참여중", "진행중",
+                  "신청완료", "신청중", "종료", "완료")
+
+
+def _explicit_status(text):
+    """상태 배지/라벨로 보이는 표기만 상태로 인정한다.
+
+    가이드 문장 속 '선정 시', '취소 시 패널티' 같은 단어를
+    신청 상태로 오판하지 않기 위함이다.
+    """
+    t = text or ""
+    for line in t.splitlines():
+        s = line.strip().strip("[]()·- ")
+        s = re.sub(r"^(상태|진행상태|신청상태)\s*[:：]?\s*", "", s)
+        for label in _STATUS_LABELS:
+            if s == label:
+                return label
+            if s.endswith(label) and len(s) <= len(label) + 40 and \
+                    not re.search(r"안내|예정|대기|가능|정책|후$|시$",
+                                  s[:-len(label)]):
+                return label
+    m = re.search(r"\[\s*(미선정|등록완료|취소|선정|체험중|신청중|종료)\s*\]", t)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:상태|진행상태|신청상태)\s*[:：]\s*"
+                  r"(미선정|등록완료|취소|선정|체험중|신청중|종료)", t)
+    return m.group(1) if m else ""
+
+
+def _type_excluded_text(head, types):
+    """선택/가산점 언급(인스타 업로드 시 가산점 등)은 유형 제외로 안 본다."""
+    cleaned = re.sub(r"(인스타그램|인스타|릴스|클립|유튜브|틱톡|쇼츠)"
+                     r"[^\n]{0,24}(가산점|추가\s*포인트|선택|우대|가능)",
+                     " ", head or "")
+    return any(t in cleaned for t in types)
+
+
+def _is_closed_text(head):
+    return bool(re.search(
+        r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
+        r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+
+
+def _clean_cookie_header(raw):
+    """Cookie: 접두사(대소문자 무관)·감싼 따옴표·개행을 제거한다."""
+    v = (raw or "").strip().strip("'\"").strip()
+    v = re.sub(r"(?i)^cookie\s*:\s*", "", v)
+    v = v.replace("\r", " ").replace("\n", " ").strip().strip("'\"").strip()
+    return v.rstrip(";").strip()
+
+
+def _card_dday_days(text):
+    m = re.search(r"D\s*-\s*(\d{1,3})\b", text or "")
+    if m:
+        return int(m.group(1))
+    if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
+        return 0
+    m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    return int(m.group(1)) if m else 999
+
+
+def _applied_blank_count(items):
+    return sum(1 for it in items if it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime")))
+
+
+def _merge_cards(old, new):
+    """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
+    def score(c):
+        return (1 if _explicit_status(c.get("text") or "") else 0,
+                1 if c.get("applicants") is not None else 0,
+                len(c.get("name") or ""), len(c.get("offer") or ""))
+    keep, other = (new, old) if score(new) > score(old) else (old, new)
+    for k, v in other.items():
+        if not keep.get(k) and v:
+            keep[k] = v
+    if other.get("text") and other["text"] not in (keep.get("text") or ""):
+        # 상태 배지/신청자수가 한쪽에만 있을 수 있어 텍스트를 합친다.
+        keep["text"] = ((keep.get("text") or "") + "\n"
+                        + other["text"])[:6000]
+    return keep
+
 
 
 def mark_stop(kind, reason):
@@ -96,29 +347,38 @@ def send_webhook(session, applied_items, candidate_items, status=None,
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
     merged.update(counts or {})
-    session.headers.pop("Cookie", None)
-    session.headers.pop("Authorization", None)
+    global _WEBHOOK_ATTEMPTED
+    _saved_auth = {k: session.headers.pop(k)
+                   for k in ("Cookie", "Authorization")
+                   if k in session.headers}
+    _WEBHOOK_ATTEMPTED = True
+    if not WEBHOOK_URL.lower().startswith("https://"):
+        session.headers.update(_saved_auth)
+        raise ValueError("웹훅 URL이 https가 아니어서 전송 중단")
     hook = session.post(WEBHOOK_URL, json={
         "items": [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
-        "removedAppliedIds": ((removed_applied_ids or [])
+        "removedAppliedIds": (list(dict.fromkeys(str(x) for x in (removed_applied_ids or []) if str(x)))
                               if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged),
-    }, timeout=30)
+    }, timeout=60)
+    session.headers.update(_saved_auth)
     hook.raise_for_status()
     print("시트 반영 결과:", hook.text[:500], flush=True)
 
 
 def candidate_item(c, possible_time="", apply_end="", review_end="",
                    applied_checked=True, status="후보"):
-    a, r = c.get("applicants"), c.get("recruit")
+    a, r = _to_int(c.get("applicants")), _to_int(c.get("recruit"))
     return {
         "platform": PLATFORM_NAME,
         "status": status,
         "region": c.get("region", ""),
         "storeName": c.get("name", ""),
-        "benefit": c.get("offer", ""),
+        "benefit": (globals()["clean_offer_value"](c.get("offer", ""))
+                    if "clean_offer_value" in globals()
+                    else c.get("offer", "")),
         "possibleDays": "",
         "possibleTime": possible_time,
         "impossibleDays": "",
@@ -129,9 +389,9 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "campaignId": str(c.get("campaignId", "")),
         "businessGuide": c.get("guide", ""),
         "keywords": c.get("keywords", ""),
-        "applicants": a,
-        "recruit": r,
-        "competitionRatio": round(a / r, 1) if a and r else "",
+        "applicants": a if a is not None else "",
+        "recruit": r if r is not None else "",
+        "competitionRatio": round(a / r, 1) if a is not None and r else "",
         "timeConfirmed": bool(possible_time),
         "appliedChecked": applied_checked,
         "source": "parser",
@@ -147,21 +407,32 @@ def schedule_allowed(now):
     label = "주말" if weekend else "평일"
     mins = now.hour * 60 + now.minute
     for h, m in times:
-        if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
+        if h * 60 + m <= mins < h * 60 + m + SCHEDULE_WINDOW_MINUTES or \
+                h * 60 + m <= mins + 1440 < h * 60 + m + SCHEDULE_WINDOW_MINUTES:
             return True, f"KST {now:%Y-%m-%d %H:%M} 허용 ({label} {h:02d}:{m:02d} 실행)"
     allowed = ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
     return False, f"KST {now:%H:%M} ({label} 허용: {allowed} 창)"
 
 
 def clean(raw):
-    txt = re.sub(r"<script.*?</script>", " ", raw or "", flags=re.I | re.S)
-    txt = re.sub(r"<style.*?</style>", " ", txt, flags=re.I | re.S)
+    # 주석·스크립트·스타일·noscript·svg·template·head 본문이
+    # 업체명·상태·지역 추출에 섞이지 않게 먼저 제거하고,
+    # &nbsp;·전각 공백·제로폭 문자를 일반 공백으로 맞춘다.
+    txt = raw or ""
+    if isinstance(txt, list):
+        txt = "\n".join(str(x) for x in txt)
+    elif not isinstance(txt, str):
+        txt = str(txt)
+    txt = re.sub(r"<!--.*?-->", " ", txt, flags=re.S)
+    txt = re.sub(r"<(script|style|noscript|svg|template|head)\b[^>]*>.*?</\1>",
+                   " ", txt, flags=re.I | re.S)
     txt = re.sub(r"<img[^>]*>", " ", txt, flags=re.I)
     txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
     txt = re.sub(r"</p>|</div>|</li>|</tr>|</a>|</span>", "\n", txt, flags=re.I)
     txt = re.sub(r"<[^>]+>", " ", txt)
-    lines = [re.sub(r"[ \t]+", " ", l).strip()
-             for l in html.unescape(txt).splitlines()]
+    txt = html.unescape(txt).replace("\u00a0", " ").replace(
+        "\u3000", " ").replace("\u200b", "").replace("\ufeff", "")
+    lines = [re.sub(r"[ \t]+", " ", l).strip() for l in txt.splitlines()]
     return "\n".join(l for l in lines if l).strip()
 
 
@@ -171,13 +442,17 @@ def fetch(session, url, label, allow_404=False):
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
         return ""
-    wait = REQUEST_DELAY - (time.time() - LAST_REQUEST_AT)
+    if not _same_site_url(url):
+        print(f"{label} 외부 주소라 접속하지 않습니다(인증 헤더 보호).", flush=True)
+        return ""
+    wait = min(REQUEST_DELAY,
+               REQUEST_DELAY - (time.time() - LAST_REQUEST_AT))
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
     res = None
     for attempt in (1, 2):
         try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=True)
+            res = session.get(url, timeout=(15, 90), allow_redirects=False)
             break
         except requests.Timeout as exc:
             if attempt == 1:
@@ -193,21 +468,36 @@ def fetch(session, url, label, allow_404=False):
             print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
             return ""
     LAST_REQUEST_AT = time.time()
+    res = _follow_redirects(session, res, url, label)
+    if res is None:
+        return ""
+    _fix_encoding(res)
     final = res.url or ""
-    if res.status_code == 404 and allow_404:
+    if res.status_code in (404, 410) and allow_404:
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
     if res.status_code != 200:
-        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+        mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
                   f"{label} HTTP {res.status_code}")
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
-    if any(m in final for m in LOGIN_MARKERS):
+    if _is_login_url(final):
         mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               f"{AUTH_ENV_NAME} 값을 갱신해 주세요.", flush=True)
         return ""
+    if "captcha" in res.text.lower():
+        if _captcha_is_challenge(res.text):
+            mark_stop("restricted",
+                      f"{label} 실제 캡차 챌린지 감지")
+            print(f"{label} 실제 캡차 챌린지 감지 -> 중단, "
+                  "재시도 없음", flush=True)
+            return ""
+        print(f"{label} 'captcha' 문구 단독 매칭 오탐 의심"
+              "(중단 없이 계속)", flush=True)
     for phrase in RESTRICTION_PHRASES:
+        if phrase == "captcha":
+            continue
         if phrase.lower() in res.text.lower():
             _visible = re.sub(r"<(script|style)\\b[^>]*>.*?</\\1>", " ",
                               res.text, flags=re.I | re.S)
@@ -218,27 +508,40 @@ def fetch(session, url, label, allow_404=False):
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
                   flush=True)
             return ""
-    res.encoding = res.apparent_encoding or "utf-8"
+    _fix_encoding(res)
     return res.text
 
 
 
 def parse_json_cards(page):
-    """json=list 응답(리뷰어스 등)을 카드로 변환. 아니면 빈 목록."""
+    """json=list 응답(리뷰어스 등)을 카드로 변환. 아니면 빈 목록.
+
+    최상위가 리스트이거나 rows가 dict인 응답, 신청자수가
+    '1,234'·'12명' 문자열인 응답에서도 크래시 없이 읽는다.
+    """
     txt = (page or "").lstrip()
-    if not txt.startswith("{"):
+    if not txt.startswith(("{", "[")):
         return []
     try:
         import json as _json
         data = _json.loads(txt)
     except Exception:
         return []
-    rows = data.get("list") or data.get("data") or []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        rows = (data.get("list") or data.get("data") or data.get("items")
+                or data.get("campaigns") or [])
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+    else:
+        return []
     cards = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        cid = str(row.get("cp_id") or row.get("id") or "")
+        cid = str(row.get("cp_id") or row.get("campaignId")
+                  or row.get("cpId") or row.get("id") or "")
         if not cid:
             continue
         if str(row.get("cp_type") or "") not in ("", "2"):
@@ -247,15 +550,15 @@ def parse_json_cards(page):
         desc = clean(str(row.get("cp_description")
                          or row.get("description") or ""))
         text = f"블로그 방문형\n{title}\n{desc}"
-        card = card_dict(urljoin(BASE_URL, "/campaign/?c={cid}".format(cid=cid)),
+        card = card_dict(urljoin(BASE_URL, "/campaign.php?cp_id={cid}".format(cid=cid)),
                          cid, text)
         card["text"] = text
-        a = row.get("cp_order_cut") or row.get("applicants")
-        r = row.get("cp_recruit_cut") or row.get("recruit")
-        if a is not None:
-            card["applicants"] = int(a)
-        if r is not None:
-            card["recruit"] = int(r)
+        card["applicants"] = _to_int(row.get("cp_order_cut")
+                                     if row.get("cp_order_cut") is not None
+                                     else row.get("applicants"))
+        card["recruit"] = _to_int(row.get("cp_recruit_cut")
+                                  if row.get("cp_recruit_cut") is not None
+                                  else row.get("recruit"))
         cards.append(card)
     return cards
 
@@ -272,26 +575,28 @@ def parse_cards(page):
         cid = m.group(2)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         inner = page[m.start():min(end, m.start() + 12000)]
-        card = card_dict(urljoin(BASE_URL, m.group(1)), cid, inner)
-        # 같은 캠페인이 캐러셀·목록에 중복되면 신청자수가 있는 쪽을 쓴다.
-        if cid not in by_id or (by_id[cid]["applicants"] is None
-                                and card["applicants"] is not None):
-            by_id[cid] = card
+        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner)
+        # 같은 캠페인이 캐러셀·목록에 중복되면 병합한다(상태 배지 보존).
+        by_id[cid] = _merge_cards(by_id[cid], card) if cid in by_id else card
     return list(by_id.values())
 
 
 def card_dict(link, cid, inner):
-    inner = re.sub(r'^href="[^"]*">', "", inner)
+    inner = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>", "", inner)
     text = clean(inner)
     # title 속성(디너의여왕·링블 h3)이 있으면 제목으로 우선 쓴다.
-    attr = re.search(r'title="([^"]{2,120})"', inner)
+    attr = re.search(r"title\s*=\s*[\'\"]([^\'\"]{2,120})[\'\"]", inner)
     if attr:
         text = html.unescape(attr.group(1)) + "\n" + text
     title_m = re.search(r"\[\s*([^\]]{1,30})\]\s*([^\n]{1,80})", text)
     region = title_m.group(1).strip() if title_m else ""
+    if region in ("블로그", "방문형", "배송형", "기자단", "인스타",
+                  "릴스", "클립", "유튜브", "맛집", "카페", "뷰티",
+                  "생활", "제품", "서비스"):
+        region = ""  # 유형/카테고리 bracket은 지역이 아니다
     name = title_m.group(2).strip() if title_m else ""
     name = re.sub(r"\s*신청하기\s*$", "", name)
-    name = re.sub(r'^href="[^"]*">\s*', "", name).strip()
+    name = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>\s*", "", name).strip()
     name = re.split(r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d|\s+\[\d[\d,]*원", name)[0].strip()
     if not name:
         skip = ("블로그", "방문형", "배송형", "기자단", "인스타", "릴스",
@@ -319,13 +624,29 @@ def card_dict(link, cid, inner):
            or re.search(r"([\d,]+)\s*/\s*([\d,]+)\s*명\s*신청", text))
     applicants = int(cnt.group(1).replace(",", "")) if cnt else None
     recruit = int(cnt.group(2).replace(",", "")) if cnt else None
+    if applicants is None:
+        rev = (re.search(r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*"
+                         r"신청\s*([\d,]+)", text)
+               or re.search(r"([\d,]+)\s*명\s*신청중\s*/\s*"
+                            r"([\d,]+)\s*명\s*모집", text)
+               or re.search(r"신청자\s*([\d,]+)\s*명[^\n]{0,20}?"
+                            r"모집\s*([\d,]+)\s*명", text))
+        if rev:
+            if rev.re.pattern.startswith("모집"):
+                recruit = int(rev.group(1).replace(",", ""))
+                applicants = int(rev.group(2).replace(",", ""))
+            else:
+                applicants = int(rev.group(1).replace(",", ""))
+                recruit = int(rev.group(2).replace(",", ""))
     # 제공 내역: 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄
     offer = ""
     lines = text.splitlines()
     for i, line in enumerate(lines):
         if name and name[:20] in line:
             for nxt in lines[i + 1:i + 4]:
-                if not re.search(r"신청|마감|남음|Only", nxt) and len(nxt) >= 4:
+                if not re.search(r"신청|마감|남음|Only|블로그|방문형|"
+                                 r"배송형|기자단", nxt) and len(nxt) >= 4 \
+                        and nxt != region:
                     offer = nxt[:120]
                     break
             break
@@ -343,9 +664,14 @@ CAPITAL_TOKENS = ["서울", "경기", "인천", "수원", "성남", "용인", "�
                   "동작", "서대문", "중구", "시청", "신림", "건대", "잠실"]
 
 
-def region_kind(text):
-    """포함/추천/제외/지역밖. 제외 지역은 추천에도 넣지 않는다."""
-    if any(t in text for t in EXCLUDE_TOKENS):
+def region_kind(text, exclude_text=None):
+    """포함/추천/제외/지역밖. 제외 지역은 추천에도 넣지 않는다.
+
+    제외 판정은 지역/제목 앞부분(exclude_text)만 본다. 설명 속
+    다른 지점 언급(강남점에서도 사용 가능 등)으로 제외하지 않는다.
+    """
+    if any(t in (exclude_text if exclude_text is not None else text)
+           for t in EXCLUDE_TOKENS):
         return "제외"
     if any(t in text for t in INCLUDE_TOKENS):
         return "포함"
@@ -359,80 +685,135 @@ def region_ok(text):
 
 
 def _fmt_deadline_date(y, m, d):
-    """연도가 있으면 ISO로 보존하고, 없으면 M/D로 둔다(앱스크립트가 연도 보정)."""
+    """연도가 있으면 ISO로 보존하고, 없으면 M/D로 둔다(앱스크립트가 연도 보정).
+
+    2월 30일 같은 존재하지 않는 날짜는 버린다.
+    """
     m, d = int(m), int(d)
-    if not (1 <= m <= 12 and 1 <= d <= 31):
-        return ""
     if y:
         y = int(y)
         if y < 100:
             y += 2000
+        try:
+            datetime(y, m, d)
+        except ValueError:
+            return ""
         return f"{y:04d}-{m:02d}-{d:02d}"
+    try:
+        datetime(2028, m, d)  # 윤년 기준 2/29 허용, 2/30·4/31 차단
+    except ValueError:
+        return ""
     return f"{m}/{d}"
 
 
 def extract_deadline(text, keywords):
     """키워드 뒤 구간에서 마감 날짜 추출.
 
-    - 기간 표기(신청기간 A ~ B)면 마지막 날짜 B가 마감이다.
-    - 연도가 표기돼 있으면 버리지 않고 ISO로 반환한다(연도 오류 방지).
-    - "12월 21일" 한글 표기도 지원한다.
+    - 라벨과 날짜가 다른 줄로 갈린 표 구조도 본다(다음 줄).
+    - 리뷰 마감 구간에 신청 마감 날짜가 섞이면 그 앞에서 끊는다
+      (기존 코드는 리뷰 키워드일 때 끊지 않아 마지막 날짜를
+      리뷰 마감으로 오인할 수 있었다).
+    - 기간 표기(A ~ B)일 때만 마지막 날짜, 아니면 첫 날짜가 마감이다.
     """
     text = text or ""
+    date_re = re.compile(
+        r"(?<!\d)(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?(?!\d)")
     for kw in keywords:
+        if "리뷰" in kw or "후기" in kw:
+            cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
+        elif "신청" in kw or "모집" in kw:
+            cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
+        else:
+            cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감"
         for km in re.finditer(re.escape(kw), text):
-            seg = text[km.end():km.end() + 90].split("\n")[0]
-            # 다음 라벨(리뷰/신청 등)이 나오면 그 앞까지만 본다.
-            seg = re.split(r"리뷰\s*(마감|등록|기간)|후기\s*마감|신청\s*(마감|기간)|"
-                           r"모집\s*(마감|기간)", seg)[0] if "리뷰" not in kw \
-                and "후기" not in kw else seg
-            dates = list(re.finditer(
-                r"(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?",
-                seg))
-            dates = [d for d in dates
-                     if 1 <= int(d.group(2)) <= 12 and 1 <= int(d.group(3)) <= 31]
-            if not dates:
+            rest = re.split(cut_re, text[km.end():km.end() + 180])[0]
+            lines = rest.split("\n")
+            seg = lines[0]
+            dates = [d for d in date_re.finditer(seg)
+                     if _fmt_deadline_date(d.group(1), d.group(2), d.group(3))]
+            if not dates and len(lines) > 1:
+                nxt = lines[1]
+                if not re.search(r"리뷰|신청|모집|체험|방문|키워드|가이드", nxt):
+                    seg = nxt
+                    dates = [d for d in date_re.finditer(seg)
+                             if _fmt_deadline_date(d.group(1), d.group(2),
+                                                   d.group(3))]
+            if not dates or dates[0].start() > 30:
                 continue
-            # 키워드와 첫 날짜 사이가 너무 멀면 다른 항목 날짜일 수 있다.
-            if dates[0].start() > 25:
-                continue
-            last = dates[-1]
-            y = last.group(1)
-            if not y and len(dates) >= 2 and dates[0].group(1):
-                # 기간 끝 날짜에 연도가 없으면 시작 연도를 쓰되,
-                # 월이 거꾸로 가면(12월 -> 1월) 다음 해로 본다.
+            pick = dates[0]
+            if len(dates) >= 2 and re.search(
+                    r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
+                pick = dates[-1]
+            y = pick.group(1)
+            if not y and len(dates) >= 2 and dates[0].group(1) \
+                    and pick is dates[-1]:
                 y = int(dates[0].group(1))
                 if y < 100:
                     y += 2000
-                if int(last.group(2)) < int(dates[0].group(2)):
+                if int(pick.group(2)) < int(dates[0].group(2)):
                     y += 1
-            return _fmt_deadline_date(y, last.group(2), last.group(3))
+            return _fmt_deadline_date(y, pick.group(2), pick.group(3))
     return ""
 
 TIME_RANGE_RE = re.compile(
-    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)(?:\s*[~\-·,/]\s*"
-    r"(?:월|화|수|목|금|토|일))?\s*)?"
-    r"(오전|오후)?\s*(\d{1,2})[:시]\s*(\d{2})?\s*분?\s*[~\-–—]\s*"
-    r"(오전|오후)?\s*(\d{1,2})[:시]\s*(\d{2})?\s*분?")
+    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)"
+    r"(?:\s*[~\-·,/]\s*(월|화|수|목|금|토|일))?\s*)?"
+    r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)"
+    r"\s*[~\-–—]\s*"
+    r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)")
 
 
 def extract_experience_time(text):
-    for line in text.splitlines():
-        if any(t in line for t in ("체험", "방문", "운영", "예약", "이용",
-                                   "영업시간", "가능 시간", "가능시간")):
-            m = TIME_RANGE_RE.search(line)
-            if m:
-                def hm(ampm, h, minute):
-                    h = int(h)
-                    if ampm == "오후" and h < 12:
-                        h += 12
-                    if ampm == "오전" and h == 12:
-                        h = 0
-                    return f"{h:02d}:{int(minute or 0):02d}"
-                day = m.group(1) or ""
-                rng = (f"{hm(m.group(2), m.group(3), m.group(4))}~"
-                       f"{hm(m.group(5), m.group(6), m.group(7))}")
-                return f"{day} {rng}".strip()
+    """체험 가능 시간 추출.
+
+    - 라벨 줄 다음 줄의 시간, 요일만 있는 줄의 시간도 본다.
+    - '오후 5시~9시'의 끝 시간에 오후를 이어받아 17:00~21:00으로.
+    - '월~금' 요일 범위를 버리지 않는다. 25시 같은 값은 버린다.
+    """
+    lines = (text or "").splitlines()
+    triggers = ("체험", "방문", "운영", "예약", "이용",
+                "영업시간", "가능 시간", "가능시간")
+    for i, line in enumerate(lines):
+        cands = []
+        if any(t in line for t in triggers):
+            cands.append(line)
+            if i + 1 < len(lines) and not re.search(
+                    r"리뷰|신청\s*마감|모집\s*마감|키워드", lines[i + 1]):
+                cands.append(lines[i + 1])
+        elif re.match(r"\s*(월|화|수|목|금|토|일|평일|주말|매일)", line) \
+                and not re.search(r"마감|신청|리뷰|모집", line):
+            cands.append(line)
+        for cand in cands:
+            m = TIME_RANGE_RE.search(cand)
+            if not m:
+                continue
+            (day1, day2, ampm1, h1, min1, half1,
+             ampm2, h2, min2, half2) = m.groups()
+            h1, h2 = int(h1), int(h2)
+            minute1 = 30 if half1 else int(min1 or 0)
+            minute2 = 30 if half2 else int(min2 or 0)
+            if h1 > 24 or h2 > 24 or minute1 >= 60 or minute2 >= 60:
+                continue
+            raw1, raw2 = h1, h2
+            if ampm1 == "오후" and h1 < 12:
+                h1 += 12
+            if ampm1 == "오전" and h1 == 12:
+                h1 = 0
+            if ampm2 == "오후" and h2 < 12:
+                h2 += 12
+            elif ampm2 == "오전" and h2 == 12:
+                h2 = 0
+            elif not ampm2 and ampm1 and raw2 < 12:
+                # 오후 5시~9시 -> 21시, 오전 11시~1시 -> 13시.
+                # 오후 11시~1시(심야 영업)는 01시 그대로 둔다.
+                if not (ampm1 == "오후" and raw1 >= 10 and raw2 <= 3):
+                    if h1 >= 12 or raw2 <= raw1:
+                        h2 += 12
+            day = day1 or ""
+            if day and day2:
+                day = f"{day}~{day2}"
+            rng = f"{h1:02d}:{minute1:02d}~{h2:02d}:{minute2:02d}"
+            return f"{day} {rng}".strip()
     return ""
 
 
@@ -449,26 +830,38 @@ def extract_offer(text, fallback=""):
 
 
 def extract_period_end(text, labels):
-    """'라벨 기간 A ~ B'에서 B 날짜 추출 (연도 보존, 12월->1월이면 +1년)."""
+    """'라벨 기간 A ~ B'에서 B 날짜 추출 (연도 보존, 12월->1월이면 +1년).
+
+    라벨 첫 등장 위치에 날짜가 없으면 다음 등장 위치와 다음 줄까지 본다.
+    """
+    text = text or ""
+    date_re = re.compile(
+        r"(?<!\d)(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?(?!\d)")
     for label in labels:
-        idx = (text or "").find(label)
-        if idx < 0:
-            continue
-        seg = text[idx:idx + 140].split("\n")[0]
-        dates = [(y, int(m), int(d)) for y, m, d in re.findall(
-            r"(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?", seg)
-            if 1 <= int(m) <= 12 and 1 <= int(d) <= 31]
-        if len(dates) >= 2:
-            (y1, m1, _), (y2, m2, d2) = dates[0], dates[-1]
-            y = y2 or y1
-            if y:
-                y = int(y) + (2000 if int(y) < 100 else 0)
-                if not y2 and m2 < m1:
-                    y += 1
-            return _fmt_deadline_date(y, m2, d2)
-        if len(dates) == 1 and "마감" in label:
-            y, m, d = dates[0]
-            return _fmt_deadline_date(y, m, d)
+        for km in re.finditer(re.escape(label), text):
+            seg = text[km.start():km.start() + 200]
+            lines = seg.split("\n")
+            cand = lines[0]
+            dates = [d for d in date_re.finditer(cand)
+                     if _fmt_deadline_date(d.group(1), d.group(2), d.group(3))]
+            if len(dates) < 2 and len(lines) > 1 and \
+                    not re.search(r"리뷰|신청|모집|체험|키워드", lines[1]):
+                cand = cand + " " + lines[1]
+                dates = [d for d in date_re.finditer(cand)
+                         if _fmt_deadline_date(d.group(1), d.group(2),
+                                               d.group(3))]
+            if len(dates) >= 2:
+                first, last = dates[0], dates[-1]
+                y = last.group(1) or first.group(1)
+                if y:
+                    y = int(y) + (2000 if int(y) < 100 else 0)
+                    if not last.group(1) and \
+                            int(last.group(2)) < int(first.group(2)):
+                        y += 1
+                return _fmt_deadline_date(y, last.group(2), last.group(3))
+            if len(dates) == 1 and "마감" in label:
+                d = dates[0]
+                return _fmt_deadline_date(d.group(1), d.group(2), d.group(3))
     return ""
 
 # --- 빈칸 보완 추출 (2026-12-20 개선3) ---
@@ -481,11 +874,16 @@ _OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권
 def clean_offer_value(v):
     """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
-    if len(v) < 3 or len(v) > 200 or v.startswith("href="):
+    if len(v) < 3 or v.startswith("href="):
         return ""
+    if len(v) > 200:
+        v = v[:200].rstrip() if _OFFER_GOOD.search(v) else ""
+        if not v:
+            return ""
     if any(g in v for g in _OFFER_GARBAGE) and not _OFFER_GOOD.search(v):
         return ""
-    if v.count(",") >= 3 and not _OFFER_GOOD.search(v):
+    if v.count(",") >= 3 and len(v) > 80 and \
+            not _OFFER_GOOD.search(v):
         return ""
     if re.search(r"(입니다|합니다|바랍니다|주세요)\.?$", v) and \
             not _OFFER_GOOD.search(v):
@@ -507,7 +905,14 @@ def extract_offer_v2(text, fallback=""):
             rest = line[m.end():].strip(" :/-")
             cands = ([rest] if rest else []) + lines[i + 1:i + 4]
             for cand in cands:
-                if re.search(r"신청|마감|키워드|가이드|필수 확인", cand):
+                if re.search(r"신청|마감|키워드|가이드|필수 확인", cand) or \
+                        re.match(r"(체험\s*시간|가능\s*시간|방문\s*시간|"
+                                 r"운영\s*시간|연락처|주소|위치|예약|"
+                                 r"리뷰\s*기간|신청\s*기간)\b", cand) or \
+                        re.fullmatch(r"(월|화|수|목|금|토|일|평일|주말|매일)?"
+                                     r"[\s~\-·,/월화수목금토일]*"
+                                     r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2}",
+                                     cand):
                     continue
                 val = clean_offer_value(cand)
                 if val:
@@ -521,24 +926,33 @@ def extract_offer_v2(text, fallback=""):
 
 
 def extract_dday_deadline(text):
-    """'신청 마감까지 8일' 'D-3' '3일 남음' 상대 표기를 ISO 날짜로."""
+    """상대 마감 표기를 ISO 날짜로. 리뷰 마감 D-day는 신청 마감으로 안 본다."""
     text = text or ""
-    m = (re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
-         or re.search(r"D\s*-\s*(\d{1,3})\b", text)
-         or re.search(r"(\d{1,3})\s*일\s*(?:남음|남았)", text))
-    if not m:
-        return ""
-    try:
-        return (kst_now().date() + timedelta(days=int(m.group(1)))).isoformat()
-    except Exception:
-        return ""
+    today = kst_now().date()
+    if re.search(r"오늘\s*마감|D\s*-\s*day\b", text, re.I):
+        return today.isoformat()
+    m = re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
+    if m:
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    for m in re.finditer(r"D\s*-\s*(\d{1,3})\b", text):
+        before = text[max(0, m.start() - 14):m.start()]
+        if re.search(r"리뷰|후기|체험\s*종료", before):
+            continue
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    for m in re.finditer(r"(\d{1,3})\s*일\s*(?:남음|남았)", text):
+        before = text[max(0, m.start() - 14):m.start()]
+        if re.search(r"리뷰|후기|체험", before):
+            continue
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    return ""
 
 
 def extract_keywords_detail(text):
     lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
     for i, line in enumerate(lines):
         if "키워드" in line and ("필수" in line or "포함" in line
-                                 or line.rstrip().endswith(":")):
+                                 or line.rstrip().endswith(":")
+                                 or len(line.strip()) <= 12):
             for cand in [line.split(":", 1)[-1]] + lines[i + 1:i + 3]:
                 cand = cand.strip(" :-/")
                 if (3 <= len(cand) <= 120 and "키워드" not in cand
@@ -554,7 +968,9 @@ def extract_guide_detail(text):
                      r"이용\s*안내|주의사항", line):
             parts = []
             for nxt in lines[i + 1:i + 6]:
-                if re.search(r"키워드|리뷰\s*마감|신청\s*마감|체험\s*시간", nxt):
+                if re.search(r"키워드|리뷰\s*마감|신청\s*마감|체험\s*시간|"
+                             r"제공\s*내역|연락처|주소|위치|신청\s*기간|"
+                             r"리뷰\s*기간|체험\s*기간", nxt):
                     break
                 parts.append(nxt)
             val = " ".join(parts).strip()
@@ -564,12 +980,24 @@ def extract_guide_detail(text):
 
 
 def extract_contact_detail(text):
-    """예약/문의/연락처 라벨 근처 전화번호만 채택한다."""
-    for line in (text or "").splitlines():
+    """예약/문의/연락처 라벨 근처 전화번호만 채택한다.
+
+    0507 안심번호가 '07-...'로 잘려 나가는 문제, 대표번호
+    (15xx/16xx/18xx), 점 구분, +82 표기, 라벨 다음 줄 번호를 처리한다.
+    """
+    phone_re = re.compile(
+        r"(?<!\d)(?:\+82[- ]?)?"
+        r"(050\d|0\d{1,2})[- .]?(\d{3,4})[- .]?(\d{4})(?!\d)"
+        r"|(?<!\d)(1[5-8]\d{2})[- .]?(\d{4})(?!\d)")
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
         if re.search(r"예약|문의|연락처|전화", line):
-            m = re.search(r"0\d{1,2}[- ]\d{3,4}[- ]\d{4}", line)
-            if m:
-                return m.group(0)
+            for cand in [line] + lines[i + 1:i + 2]:
+                m = phone_re.search(cand)
+                if m:
+                    if m.group(4):
+                        return f"{m.group(4)}-{m.group(5)}"
+                    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
     return ""
 
 
@@ -577,7 +1005,8 @@ def enrich_card_from_detail(c, text):
     """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
     c["offer"] = extract_offer_v2(text, c.get("offer", ""))
     if not c.get("experience_time"):
-        c["experience_time"] = extract_experience_time(text)
+        c["experience_time"] = (extract_experience_time(text)
+                                or extract_experience_time(c["text"]))
     if not c.get("apply_end"):
         c["apply_end"] = (extract_deadline(
             text, ["신청기간", "신청 마감", "모집 마감", "마감"])
@@ -600,13 +1029,16 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     매 회차 같은 건만 확인하는 일을 막는다.
     """
     import hashlib as _hl
-    blanks = [it for it in applied_items if it.get("link") and (
+    blanks = [it for it in applied_items if it.get("link") and
+              it.get("status") not in ("종료",) and (
         not it.get("benefit") or not it.get("reviewEndAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime"))]
     today = kst_now().strftime("%Y-%m-%d")
     blanks.sort(key=lambda it: (
         0 if "선정" in str(it.get("status", "")) else 1,
+        -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime")
+             if not it.get(k)),
         _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
     for it in blanks:
         if detail_calls >= max_calls or STOP:
@@ -639,11 +1071,31 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
 
 
 def status_of(text):
-    # 미선정이 선정보다 먼저다(부분 문자열 오판 방지).
-    for label in ["미선정", "취소", "등록완료", "선정", "신청중", "종료"]:
-        if label in (text or ""):
-            return "선정(체험중)" if label == "선정" else label
-    return "신청중"
+    """명시 상태 배지를 우선하고, 없으면 앞부분에서만 추정한다.
+
+    가이드 문장의 '선정 시 개별 연락', '취소 시 패널티'를
+    선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
+    """
+    t = text or ""
+    label = _explicit_status(t)
+    if not label:
+        head = t[:300]
+        head = re.sub(r"선정\s*(예정|대기|후보|시|되면|후|자)", " ", head)
+        head = re.sub(r"취소\s*(가능|시|하면|정책|수수료)", " ", head)
+        head = re.sub(r"(등록완료|종료)\s*(후|시|하면|일|예정)", " ", head)
+        for cand in _STATUS_LABELS:
+            if cand in head:
+                label = cand
+                break
+    if label in ("선정", "선정완료", "체험중", "참여중", "진행중"):
+        return "선정(체험중)"
+    if label == "취소완료":
+        return "취소"
+    if label in ("리뷰등록완료", "완료"):
+        return "등록완료"
+    if label == "신청완료":
+        return "신청중"
+    return label or "신청중"
 
 
 # 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
@@ -667,15 +1119,26 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 
 def applied_page_evidence(page, cards):
-    """신청 목록 페이지라는 근거가 있으면 True."""
-    text = clean(page or "")  # 스크립트·href 속 표식은 근거로 안 침
-    if any(m in text for m in APPLIED_STRONG_MARKERS):
+    """신청 목록 페이지라는 근거가 있으면 True.
+
+    '신청내역' 같은 메뉴 문구는 메인 내비게이션에도 있어 단독
+    근거로 쓰지 않는다. 카드 근거도 명시 상태 배지만 인정한다
+    (공개 카드 설명 속 '선정' 단어 오인 방지).
+    """
+    text = clean(page or "")
+    specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
+                "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
+                "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
+                "마이 캠페인")
+    if any(m in text for m in specific):
         return True
-    if cards and any(m in (c.get("text") or "")
-                     for c in cards for m in APPLIED_CARD_STATUS_MARKERS):
+    if cards and any(_explicit_status(c.get("text") or "") for c in cards):
         return True
-    if any(m in text for m in APPLIED_EMPTY_MARKERS) and any(
-            m in text for m in ("마이페이지", "로그아웃", "내 정보")):
+    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보"))
+    if nav and any(m in text for m in ("신청내역", "신청 내역",
+                                       "신청 목록", "내 신청")):
+        return True
+    if nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
         return True
     return False
 
@@ -699,14 +1162,17 @@ def candidate_status(c, applied_ids, seen_ids):
     if not c["link"] or not c["name"]:
         return ""
     head = c["text"][:600]
-    if any(t in head for t in EXCLUDE_TYPES):
+    if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
-    if "모집마감" in head or "종료되었습니다" in head:
+    if _is_closed_text(head):
         return ""
     a, r = c["applicants"], c["recruit"]
-    if not a or not r:
+    kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
+                       exclude_text=f"{c['region']} {head[:80]}")
+    if not a or (not r and a < 300):
         return ""
-    kind = region_kind(f"{c['region']} {c['name']} {head[:200]}")
+    if not r:
+        return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
     if kind == "추천" and a / r >= 20:
@@ -723,11 +1189,12 @@ def fallback_candidate(cards, applied_ids, seen_ids):
         if not c["link"] or not c["name"]:
             continue
         head = c["text"][:600]
-        if any(t in head for t in EXCLUDE_TYPES):
+        if _type_excluded_text(head, EXCLUDE_TYPES):
             continue
-        if "모집마감" in head or "종료되었습니다" in head:
+        if _is_closed_text(head):
             continue
-        kind = region_kind(f"{c['region']} {c['name']} {head[:200]}")
+        kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
+                           exclude_text=f"{c['region']} {head[:80]}")
         if kind not in ("포함", "추천"):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
@@ -740,18 +1207,39 @@ def fallback_candidate(cards, applied_ids, seen_ids):
 
 
 def discover_applied_path(session, page):
-    """마이페이지/신청 목록 링크를 페이지에서 찾아 후보 앞에 둔다."""
+    """마이페이지/신청 목록 링크를 페이지에서 찾아 후보로 둔다.
+
+    외부 도메인·프로토콜 상대 주소(//evil/...)는 인증 쿠키가
+    새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
+    않으며, &amp;를 풀고 중복을 제거한다.
+    """
     found = []
-    for href in re.findall(r'href="([^"]+)"', page or ""):
+    for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
+        href = html.unescape(href).strip()
         low = href.lower()
-        if any(k in low for k in ("mypage", "/my/", "/my?", "apply",
-                                  "application", "campaigns")) \
-                and "login" not in low and "logout" not in low \
-                and "sess_destroy" not in low:
-            path = href if href.startswith("/") else "/" + href.split("/", 3)[-1] \
-                if href.startswith("http") else href
-            if path not in found:
-                found.append(path)
+        if any(k in low for k in ("login", "logout", "sess_destroy",
+                                  "register", "javascript:")):
+            continue
+        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
+                                      "application", "applied")):
+            continue
+        if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
+            continue
+        if href.startswith("//"):
+            continue
+        if href.startswith("http"):
+            if not _same_site_url(href):
+                continue
+            from urllib.parse import urlsplit
+            parts = urlsplit(href)
+            path = parts.path + (("?" + parts.query) if parts.query else "")
+        elif href.startswith("/"):
+            path = href
+        else:
+            path = "/" + href
+        path = path.split("#")[0]
+        if path and path not in found:
+            found.append(path)
     return found[:4]
 
 
@@ -778,11 +1266,7 @@ def main():
         send_webhook(requests.Session(), [], [], status="config_missing",
                      reason=f"{AUTH_ENV_NAME} 미설정/빈값")
         return
-    cookie = AUTH_RAW
-    for prefix in ("cookie:", "Cookie:"):
-        if cookie.startswith(prefix):
-            cookie = cookie[len(prefix):].strip()
-            break
+    cookie = _clean_cookie_header(AUTH_RAW)
     names = [p.split("=", 1)[0].strip() for p in cookie.split(";") if "=" in p]
     print(f"{AUTH_ENV_NAME} 쿠키 이름 {len(names)}개: {', '.join(names)}",
           flush=True)
@@ -801,8 +1285,9 @@ def main():
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    paths = discover_applied_path(session, home)
-    for p in APPLIED_PATH_CANDIDATES:
+    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
+    paths = list(APPLIED_PATH_CANDIDATES)
+    for p in discover_applied_path(session, home):
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
@@ -849,7 +1334,7 @@ def main():
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
         if not c["name"]:
-            continue
+            c["name"] = "(업체명 확인불가)"  # 신청 대조 기록은 보존
         a, r = c["applicants"], c["recruit"]
         applied_items.append({
             "platform": PLATFORM_NAME,
@@ -872,7 +1357,7 @@ def main():
             "keywords": extract_keywords_detail(c["text"]),
             "applicants": a,
             "recruit": r,
-            "competitionRatio": round(a / r, 1) if a and r else "",
+            "competitionRatio": round(a / r, 1) if a is not None and r else "",
         })
 
     # 2단계: 후보 수집 (검색 최대 4회)
@@ -913,11 +1398,11 @@ def main():
     ordered = sorted(
         candidates.values(),
         key=lambda c: (c.get("cand_status") != "후보",
+                       0 if _card_dday_days(c["text"]) <= 3 else 1,
                        -((c["applicants"] or 0) / (c["recruit"] or 1))))
     detail_calls = 0
-    candidate_detail_cap = (MAX_DETAIL_CALLS - 2
-                            if applied_has_blanks(applied_items)
-                            else MAX_DETAIL_CALLS)
+    candidate_detail_cap = MAX_DETAIL_CALLS - min(
+        2, _applied_blank_count(applied_items))
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break
@@ -926,8 +1411,9 @@ def main():
         if STOP:
             break
         text = clean(detail)
-        c["offer"] = extract_offer(text, c.get("offer", ""))
-        c["experience_time"] = extract_experience_time(text)
+        c["offer"] = extract_offer_v2(text, c.get("offer", ""))
+        c["experience_time"] = (extract_experience_time(text)
+                                or extract_experience_time(c["text"]))
         c["apply_end"] = (
             extract_period_end(text, ["신청기간", "모집 및 선정 기간",
                                       "모집기간", "신청 기간",
@@ -967,8 +1453,28 @@ def main():
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
-                         "searchCalls": search_calls})
+                         "searchCalls": search_calls,
+                         "searchCards": len(all_cards)})
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _exc:
+        # 예상 못 한 크래시도 조회 기록에 남긴다(비밀값·예외문구 제외).
+        print(f"예상 못 한 오류({type(_exc).__name__}) -> "
+              "parseStatus error 전송 시도", flush=True)
+        if WEBHOOK_URL and not _WEBHOOK_ATTEMPTED:
+            try:
+                if not PARSE_STARTED_AT:
+                    PARSE_STARTED_AT = (
+                        globals().get("kst_now") or
+                        globals().get("get_kst_now"))().strftime(
+                        "%Y-%m-%dT%H:%M:%S+09:00")
+                send_webhook(requests.Session(), [], [],
+                             status="error",
+                             reason=f"예상 못 한 오류 "
+                                    f"({type(_exc).__name__})")
+            except Exception:
+                pass
+        raise

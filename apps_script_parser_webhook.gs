@@ -42,6 +42,11 @@
  * yyyy-MM-dd로 정규화한다(12월 기준 1월 마감은 다음 해). 스크립트 락을
  * 제한 시간 안에 못 잡으면 락 없이 쓰지 않고 parserError로 알린다.
  *
+ * 2026-12-20 밤 추가: 자리표시·오래된 payload가 실제 값을 덮지 않고,
+ * ID·링크 없는 후보도 업체명 키로 반영하며, 단계별 오류를 격리해
+ * 조회 기록까지 남긴다. 지표 미래 날짜·범위 밖 값을 거부하고,
+ * 같은 날짜 갱신 때 알 수 없는 열을 보존한다.
+ *
  * candidateItems/parseStatus가 없는 기존 payload(메일 파서 등)는
  * 시트에 접근하지 않고 0건 결과만 돌려주므로 기존 동작이 바뀌지 않는다.
  * 이 함수 안에서 오류가 나도 예외를 밖으로 던지지 않으므로
@@ -140,7 +145,31 @@ function handleParserPayload_(data) {
     detailIgnored: [],
     parserError: ''
   };
-  if (!data || typeof data !== 'object') return result;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return result;
+
+  // 형식이 틀린 배열 필드는 조용히 무시하지 않고 parserError로 알린다.
+  var typeErrors = [];
+  ['candidateItems', 'appliedItems', 'removedAppliedIds', 'metricItems',
+   'detailItems'].forEach(function (key) {
+    if (data[key] !== undefined && data[key] !== null &&
+        !Array.isArray(data[key])) {
+      typeErrors.push(key + ' 형식 오류(배열 아님)');
+      data = Object.assign({}, data);
+      data[key] = [];
+    }
+  });
+  // 비정상적으로 큰 payload가 실행 시간·시트를 폭주시키지 않게 상한을 둔다.
+  var PAYLOAD_CAP_ = 2000;
+  ['candidateItems', 'appliedItems', 'metricItems', 'detailItems']
+    .forEach(function (key) {
+      if (Array.isArray(data[key]) && data[key].length > PAYLOAD_CAP_) {
+        typeErrors.push(key + ' ' + data[key].length + '건 중 ' +
+          PAYLOAD_CAP_ + '건만 반영(상한)');
+        data = Object.assign({}, data);
+        data[key] = data[key].slice(0, PAYLOAD_CAP_);
+      }
+    });
+  if (typeErrors.length) result.parserError = typeErrors.join('; ');
 
   var hasCandidates = Array.isArray(data.candidateItems);
   var hasApplied = (Array.isArray(data.appliedItems) && data.appliedItems.length > 0) ||
@@ -190,30 +219,52 @@ function handleParserPayload_(data) {
     return result;
   }
 
+  var stageErrors = typeErrors.slice();
+  function runStage_(label, fn) {
+    // 한 단계가 실패해도 나머지 단계(특히 조회 기록)는 계속 반영한다.
+    try { fn(); } catch (e) {
+      stageErrors.push(label + ': ' +
+        String(e && e.message ? e.message : e).slice(0, 200));
+    }
+  }
   try {
     var ss = SpreadsheetApp.openById(PARSER_SPREADSHEET_ID_);
     if (hasCandidates && data.candidateItems.length) {
-      var c = upsertParserCandidates_(ss, data.candidateItems);
-      result.candidateAdded = c.added;
-      result.candidateUpdated = c.updated;
-      result.candidateSkipped = c.skipped;
+      runStage_('후보 병합', function () {
+        var c = upsertParserCandidates_(ss, data.candidateItems);
+        result.candidateAdded = c.added;
+        result.candidateUpdated = c.updated;
+        result.candidateSkipped = c.skipped;
+      });
     }
     if (hasApplied) {
       // 신청 목록에 있는 캠페인은 후보 행을 '신청함'으로 표시해
       // 다음 보고 리스트에 신청분이 남지 않게 한다.
-      result.appliedMarked = markParserApplied_(ss, data);
-      result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
+      runStage_('신청 표시', function () {
+        result.appliedMarked = markParserApplied_(ss, data);
+      });
+      runStage_('신청내역 빈칸 채움', function () {
+        result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
+      });
     }
-    result.garbageCleaned = cleanParserGarbage_(ss);
+    // 지표·상태 전용 payload에서는 후보/신청내역 전체 스캔을 하지 않는다.
+    if (hasCandidates || hasApplied) {
+      runStage_('쓰레기 정리', function () {
+        result.garbageCleaned = cleanParserGarbage_(ss);
+      });
+    }
     if (hasCandidates || hasApplied || hasStatus) {
       // 병합된 행뿐 아니라 기존 행의 빈칸·낡은 파생 열(추천/보완/만료/
       // 날짜 확인/링크·시간/신청목록 대조)과 M/D 날짜까지 한 번에 고친다.
       // 신청 표시(markParserApplied_) 뒤에 돌아 신청함이 추천에서 빠진다.
-      var derived = refreshParserCandidateDerived_(ss);
-      result.candidateDerivedUpdated = derived.rowsChanged;
-      result.datesNormalized = derived.dateCellsChanged;
+      runStage_('파생 열 재계산', function () {
+        var derived = refreshParserCandidateDerived_(ss);
+        result.candidateDerivedUpdated = derived.rowsChanged;
+        result.datesNormalized = derived.dateCellsChanged;
+      });
     }
     if (hasMetrics || hasDetails) {
+      runStage_('블로그 지표', function () {
       var m = upsertParserMetrics_(ss,
         hasMetrics ? data.metricItems : [],
         hasDetails ? data.detailItems : []);
@@ -228,16 +279,22 @@ function handleParserPayload_(data) {
       result.detailUnchanged = m.detailUnchanged;
       result.detailChanges = m.detailChanges;
       result.detailIgnored = m.detailIgnored;
+      });
     }
     if (hasStatus) {
-      var p = appendParserStatus_(ss, data.parseStatus, result);
-      result.parseStatusAppended = p.appended;
-      result.parseStatusDuplicate = p.duplicate;
+      runStage_('조회 기록', function () {
+        var p = appendParserStatus_(ss, data.parseStatus, result);
+        result.parseStatusAppended = p.appended;
+        result.parseStatusDuplicate = p.duplicate;
+      });
     }
   } catch (err) {
     // 기존 웹훅 응답을 깨지 않도록 오류는 응답 필드로만 알린다.
-    result.parserError = String(err && err.message ? err.message : err).slice(0, 300);
+    stageErrors.push(String(err && err.message ? err.message : err).slice(0, 200));
   } finally {
+    if (stageErrors.length) {
+      result.parserError = stageErrors.join('; ').slice(0, 500);
+    }
     if (lock) {
       try { lock.releaseLock(); } catch (e) {}
     }
@@ -276,31 +333,35 @@ function upsertParserCandidates_(ss, items) {
     if (!item || typeof item !== 'object') { skipped++; return; }
     var platform = parserText_(item.platform);
     var campaignId = parserText_(item.campaignId);
-    var link = parserText_(item.link);
-    if (!platform || (!campaignId && !link)) { skipped++; return; }
-
-    var keys = parserItemKeys_(platform, campaignId, link);
-    // 같은 payload 안 중복은 첫 건만 반영한다.
-    if (keys.some(function (key) { return key in seenInPayload; })) {
+    var link = parserCleanLink_(item.link);
+    var storeName = parserCleanName_(item.storeName);
+    // ID·링크가 없어도 플랫폼+업체명(+지역)이 있으면 링크 미확보 후보로
+    // 반영한다(운영 규칙: 링크 확인불가도 리스트에서 빼지 않음).
+    if (!platform || (!campaignId && !parserIsHttpLink_(link) && !storeName)) {
       skipped++;
       return;
     }
-    keys.forEach(function (key) { seenInPayload[key] = true; });
 
+    var keys = parserItemKeys_(platform, campaignId, link, storeName,
+      parserText_(item.region));
     var rowIdx = -1;
     for (var k = 0; k < keys.length; k++) {
       if (keys[k] in index) { rowIdx = index[keys[k]]; break; }
     }
+    var isPayloadDuplicate = keys.some(function (key) {
+      return key in seenInPayload;
+    });
+    keys.forEach(function (key) { seenInPayload[key] = true; });
 
     if (rowIdx >= 0) {
+      // 같은 payload 안 중복도 버리지 않고 같은 행에 병합해
+      // 뒤 건에만 있는 제공·시간·링크 정보를 살린다.
       var changed = parserMergeCandidateRow_(rows[rowIdx], col, item);
-      if (changed.length) {
+      if (changed.length && rowIdx < lastRow - 1) {
         // 바뀐 셀만 써서 기존 수식·서식을 최대한 보존한다.
-        changed.forEach(function (cIdx) {
-          sheet.getRange(rowIdx + 2, cIdx + 1).setValue(rows[rowIdx][cIdx]);
-        });
+        parserWriteChangedCells_(sheet, rowIdx + 2, rows[rowIdx], changed);
       }
-      updated++;
+      if (isPayloadDuplicate) skipped++; else updated++;
     } else {
       var newRow = new Array(width).fill('');
       parserMergeCandidateRow_(newRow, col, item);
@@ -330,18 +391,33 @@ function parserMergeCandidateRow_(row, col, item) {
     if (!(header in col)) return;
     if (value === '' || value === null || value === undefined) return;
     var i = col[header];
+    // '확인 불가' 같은 자리표시 값이 이미 확보된 실제 값을 덮지 않게 한다.
+    if (parserIsPlaceholder_(value) && !parserIsPlaceholder_(row[i]) &&
+        parserText_(row[i])) return;
     if (String(row[i]) !== String(value)) {
       row[i] = value;
       if (changed.indexOf(i) < 0) changed.push(i);
     }
   }
+  // 오래된 payload(확인 일시가 기존보다 과거)가 최신 값을 되돌리지 않게
+  // 필드 병합을 건너뛰고 파생 열 재계산만 한다.
+  var incomingCheckedAt = parserText_(item.checkedAt);
+  var existingCheckedAt = parserRowText_(row, col, '확인 일시');
+  var incomingCheckedMs = incomingCheckedAt
+    ? new Date(incomingCheckedAt).getTime() : NaN;
+  var existingCheckedMs = existingCheckedAt
+    ? new Date(existingCheckedAt).getTime() : NaN;
+  if (!isNaN(incomingCheckedMs) && !isNaN(existingCheckedMs) &&
+      incomingCheckedMs < existingCheckedMs) {
+    return parserRecomputeCandidateDerived_(row, col, '');
+  }
 
   var prevStatus = '신청 상태' in col ? parserText_(row[col['신청 상태']]) : '';
   var prevCheck = '신청목록 대조' in col ? parserText_(row[col['신청목록 대조']]) : '';
 
-  var applicants = parserNumber_(item.applicants);
-  var recruit = parserNumber_(item.recruit);
-  var ratio = parserNumber_(item.competitionRatio);
+  var applicants = parserCount_(item.applicants);
+  var recruit = parserCount_(item.recruit);
+  var ratio = parserCount_(item.competitionRatio);
   if (ratio === '' && applicants !== '' && recruit) {
     ratio = Math.round((applicants / recruit) * 10) / 10;
   }
@@ -364,8 +440,13 @@ function parserMergeCandidateRow_(row, col, item) {
   set('연락처', parserText_(item.contact));
   set('체험 가이드', parserText_(item.businessGuide));
   set('키워드', parserText_(item.keywords));
-  set('출처', parserText_(item.source) || 'parser');
-  set('확인 일시', parserText_(item.checkedAt));
+  // 출처를 안 보낸 payload가 수동 기록 등 기존 출처를 'parser'로 덮지 않는다.
+  if (parserText_(item.source)) set('출처', parserText_(item.source));
+  else if (!parserRowText_(row, col, '출처')) set('출처', 'parser');
+  // 해석할 수 없는 확인 일시는 저장하지 않는다(회차 라벨도 지어내지 않음).
+  if (incomingCheckedAt && !isNaN(incomingCheckedMs)) {
+    set('확인 일시', incomingCheckedAt);
+  }
 
   // 신청 상태·대조: appliedChecked는 3상태로 본다.
   //   true  = 이번 실행에서 신청 목록과 대조함
@@ -384,11 +465,10 @@ function parserMergeCandidateRow_(row, col, item) {
     incomingClosed = status;
   } else if (status === '후보') {
     parserHint = '후보';
+  } else if (status.replace(/\s+/g, '') === '미신청') {
+    parserHint = '미신청';
   }
-  var checked = item.appliedChecked === true || item.appliedChecked === 'true'
-    ? true
-    : (item.appliedChecked === false || item.appliedChecked === 'false'
-        ? false : null);
+  var checked = parserTriState_(item.appliedChecked);
 
   var finalStatus;
   if (parserIsAppliedStatus_(prevStatus)) {
@@ -399,7 +479,7 @@ function parserMergeCandidateRow_(row, col, item) {
     finalStatus = status;
   } else if (incomingClosed) {
     finalStatus = incomingClosed;
-  } else if (checked === true) {
+  } else if (checked === true || parserHint === '미신청') {
     finalStatus = '미신청';
   } else if (prevStatus === '미신청' || prevStatus === '종료' ||
              prevStatus === '미선정' || prevStatus === '만료') {
@@ -419,7 +499,9 @@ function parserMergeCandidateRow_(row, col, item) {
   }
   set('신청목록 대조', finalCheck);
 
-  set('마지막 확인 회차', parserRoundLabel_(item.checkedAt));
+  if (!incomingCheckedAt || !isNaN(incomingCheckedMs)) {
+    set('마지막 확인 회차', parserRoundLabel_(item.checkedAt));
+  }
 
   // 파생 열 재계산(날짜 정규화 포함). 바뀐 열을 합친다.
   parserRecomputeCandidateDerived_(row, col, parserHint).forEach(function (i) {
@@ -430,9 +512,42 @@ function parserMergeCandidateRow_(row, col, item) {
 
 // 신청함·선정 등 '이미 신청한' 상태인지. 이 상태는 후보 payload로 덮지 않는다.
 function parserIsAppliedStatus_(status) {
-  var s = parserText_(status);
-  return s === '신청함' || s === '신청완료' || s.indexOf('선정') === 0 ||
-    s === '체험중' || s === '리뷰완료';
+  var s = parserText_(status).replace(/\s+/g, '');
+  return s === '신청함' || s === '신청완료' || s === '신청중' ||
+    s.indexOf('선정') === 0 || s === '체험중' || s === '리뷰완료' ||
+    s === '방문완료';
+}
+
+// 자리표시(미확인) 값인지. 실제 값을 덮거나 '채워진 값'으로 세지 않는다.
+function parserIsPlaceholder_(v) {
+  var s = parserText_(v).replace(/\s+/g, '');
+  return !s || s === '-' || s === '#' || s === '확인불가' || s === '미확인' ||
+    s === '링크확인불가' || s === '시간확인불가' || s === '없음(미확인)' ||
+    s === 'null' || s === 'undefined' || s === 'NaN';
+}
+
+function parserIsHttpLink_(v) {
+  return /^https?:\/\/[^\s]+$/i.test(parserText_(v));
+}
+
+// appliedChecked 3상태: true/false/알 수 없음(null)
+function parserTriState_(v) {
+  if (v === true || v === 1) return true;
+  if (v === false || v === 0) return false;
+  var s = parserText_(v).toLowerCase();
+  if (s === 'true' || s === '1' || s === '예' || s === 'y' || s === 'yes') {
+    return true;
+  }
+  if (s === 'false' || s === '0' || s === '아니오' || s === 'n' || s === 'no') {
+    return false;
+  }
+  return null;
+}
+
+// 신청자수·모집인원·경쟁률: 쉼표·단위 표기를 받고 음수는 버린다.
+function parserCount_(v) {
+  var n = parserNumber_(v);
+  return n === '' || n < 0 ? '' : n;
 }
 
 // 파생 열처럼 빈 값으로 비워야 할 때도 있는 열을 강제로 반영한다.
@@ -457,7 +572,11 @@ function parserRegionKind_(region, storeName) {
     '원미', '종로', '용산', '천호', '광진', '성북', '동작', '서초', '강남', '은평',
     '재택'];
   var includeTokens = ['인천', '부천', '김포', '고양', '일산', '강서', '마곡',
-    '화곡', '발산', '영등포', '여의도', '문래'];
+    '화곡', '발산', '영등포', '여의도', '문래',
+    // 구·동 이름만 적힌 지역 표기 보완(포함 지역 안의 지명만)
+    '부평', '계양', '청라', '소사', '오정', '역곡', '송내', '등촌', '염창',
+    '방화', '우장산', '까치산', '당산', '선유도', '장기', '구래', '운양',
+    '풍무', '대화', '주엽', '정발산', '화정', '행신'];
   var capitalTokens = ['서울', '경기', '인천', '수원', '성남', '용인', '화성',
     '안양', '안산', '평택', '의정부', '파주', '시흥', '광명', '군포', '하남',
     '오산', '양주', '구리', '안성', '포천', '의왕', '양평', '여주', '동두천',
@@ -491,33 +610,42 @@ function parserRegionKind_(region, storeName) {
 
 // 행의 경쟁률·신청자수를 숫자로 읽는다. 경쟁률 열이 비면 신청/모집으로 계산.
 function parserCandidateRatio_(row, col) {
-  var applicants = parserNumber_(
-    parserRowText_(row, col, '신청자수').replace(/,/g, ''));
-  var recruit = parserNumber_(
-    parserRowText_(row, col, '모집인원').replace(/,/g, ''));
+  var applicants = parserCount_(parserRowText_(row, col, '신청자수'));
+  var recruit = parserCount_(parserRowText_(row, col, '모집인원'));
   var ratioText = parserRowText_(row, col, '경쟁률');
-  var m = ratioText.match(/([\d.]+)\s*[:대]/);
-  var ratio = m ? Number(m[1]) : '';
+  var m = ratioText.match(/([\d,]+(?:\.\d+)?)\s*(?:[:대]|\/\s*1)/) ||
+    ratioText.match(/^([\d,]+(?:\.\d+)?)$/);
+  var ratio = m ? Number(m[1].replace(/,/g, '')) : '';
   if ((ratio === '' || isNaN(ratio)) && applicants !== '' && recruit) {
     ratio = Math.round((applicants / recruit) * 10) / 10;
   }
-  return { ratio: ratio === '' || isNaN(ratio) ? '' : ratio, applicants: applicants };
+  return {
+    ratio: ratio === '' || isNaN(ratio) || ratio < 0 ? '' : ratio,
+    applicants: applicants, recruit: recruit
+  };
 }
 
 // '14:00~15:00', '오후 5시 ~ 오후 8시', '11:30~13:30' 등 시간 구간을 분 단위로.
 function parserParseTimeRanges_(text) {
   var ranges = [];
-  var re = /(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?\s*(?:~|-|–|부터)\s*(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?/g;
+  // '17:00~21:00', '오후 5시~8시', '오후5~8시', '5pm~8pm', '17시부터 21시까지'
+  var re = /(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?\s*(am|pm)?\s*(?:~|-|–|부터)\s*(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)?\s*(am|pm)?/gi;
   var m;
   while ((m = re.exec(text)) !== null) {
     function toMin(ampm, h, min) {
       h = Number(h); min = Number(min || 0);
-      if (ampm === '오후' && h < 12) h += 12;
-      if (ampm === '오전' && h === 12) h = 0;
+      if (h > 24 || min > 59 || (h === 24 && min > 0)) return -1;
+      if ((ampm === '오후' || ampm === 'pm') && h < 12) h += 12;
+      if ((ampm === '오전' || ampm === 'am') && h === 12) h = 0;
       return h * 60 + min;
     }
-    var start = toMin(m[1], m[2], m[3] || m[4]);
-    var end = toMin(m[5], m[6], m[7] || m[8]);
+    var startAmpm = m[1] || (m[5] ? m[5].toLowerCase() : '');
+    var endAmpm = m[6] || (m[10] ? m[10].toLowerCase() : '');
+    // '오후 5~8시'처럼 뒤에만 시가 붙은 경우 앞쪽 오전/오후를 뒤에도 적용
+    if (!endAmpm && startAmpm && Number(m[7]) <= 12) endAmpm = startAmpm;
+    var start = toMin(startAmpm, m[2], m[3] || m[4]);
+    var end = toMin(endAmpm, m[7], m[8] || m[9]);
+    if (start < 0 || end < 0) continue;
     if (end <= start) {
       // '오후 5시~8시'는 20시, '17:00~2:00'은 새벽 2시로 본다.
       end += (end < 12 * 60 && end + 12 * 60 > start) ? 12 * 60 : 24 * 60;
@@ -542,18 +670,32 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
 
   var text = (parserText_(possibleDays) + ' ' + parserText_(timeText)).trim();
   var daily = /매일|연중|상시/.test(text);
-  var weekdayFlag = text.indexOf('평일') >= 0;
-  var weekendFlag = text.indexOf('주말') >= 0;
+  var weekdayFlag = false;
+  var weekendFlag = false;
+  var weekendBlocked = false;
+  var weekdayBlocked = false;
 
-  // '금·토 불가', '일 휴무', '월 제외' 절은 불가 요일로 분리한다.
+  // '금·토 불가', '일 휴무', '주말 불가', '평일만' 절을 분리한다.
+  // 브레이크타임 구간은 체험 가능 시간이 아니므로 시간 판정에서 뺀다.
   var rest = [];
+  var timeForRanges = parserText_(timeText);
   text.split(/[,;]/).forEach(function (clause) {
+    if (/브레이크|휴게|준비시간/.test(clause)) {
+      timeForRanges = timeForRanges.replace(clause.trim(), ' ');
+      return;
+    }
     if (/불가|휴무|제외/.test(clause)) {
+      if (clause.indexOf('주말') >= 0) weekendBlocked = true;
+      if (clause.indexOf('평일') >= 0) weekdayBlocked = true;
       addDays(impossible, clause.replace(/매일|평일|주말/g, ''));
     } else {
+      if (clause.indexOf('평일') >= 0) weekdayFlag = true;
+      if (clause.indexOf('주말') >= 0) weekendFlag = true;
       rest.push(clause);
     }
   });
+  if (/주말\s*만/.test(text)) weekdayBlocked = true;
+  if (/평일\s*만/.test(text)) weekendBlocked = true;
   var restText = rest.join(' ').replace(/매일|평일|주말/g, ' ');
   // 요일 구간(월~수, 화~일, 월-토) 전개
   var rangeRe = /([월화수목금토일])\s*[~\-–]\s*([월화수목금토일])/g;
@@ -571,17 +713,20 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
   var hasPossible = Object.keys(possible).length > 0;
   var weekendPossible = weekendFlag || possible['토'] || possible['일'] ||
     daily || (!hasPossible && !weekdayFlag);
-  if (impossible['토'] && impossible['일']) weekendPossible = false;
+  if (weekendBlocked || (impossible['토'] && impossible['일'])) {
+    weekendPossible = false;
+  }
   if (weekdayFlag && !weekendFlag && !possible['토'] && !possible['일']) {
     weekendPossible = false;
   }
   var weekdayPossible = weekdayFlag || daily || !hasPossible ||
     ['월', '화', '수', '목', '금'].some(function (d) { return possible[d]; });
-  if (['월', '화', '수', '목', '금'].every(function (d) { return impossible[d]; })) {
+  if (weekdayBlocked ||
+      ['월', '화', '수', '목', '금'].every(function (d) { return impossible[d]; })) {
     weekdayPossible = false;
   }
 
-  var ranges = parserParseTimeRanges_(parserText_(timeText));
+  var ranges = parserParseTimeRanges_(timeForRanges);
   if (ranges.length) {
     if (weekendPossible) return { kind: '적합', reason: '주말 가능' };
     var evening = ranges.some(function (r) { return r[1] > 18 * 60; });
@@ -663,6 +808,9 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var dateMissing = [];
   if (!applyIso && !alwaysOpen) dateMissing.push('신청 마감 확인 불가');
   if (!reviewIso) dateMissing.push('리뷰 마감 확인 불가');
+  if (applyIso && reviewIso && reviewIso < applyIso) {
+    dateMissing.push('리뷰 마감이 신청 마감보다 빠름(확인 필요)');
+  }
   parserForceSet_(row, col, changed, '날짜 확인',
     dateMissing.length ? dateMissing.join(', ')
       : (alwaysOpen ? '확인 완료(상시모집)' : '확인 완료'));
@@ -673,8 +821,8 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     parserForceSet_(row, col, changed, '링크', link);
   }
   var timeText = parserRowText_(row, col, '체험시간');
-  var hasLink = link.indexOf('http') === 0;
-  var hasTime = !!timeText && timeText !== '확인 불가' && timeText !== '미확인';
+  var hasLink = parserIsHttpLink_(link);
+  var hasTime = !parserIsPlaceholder_(timeText);
   parserForceSet_(row, col, changed, '링크·시간 확보 여부',
     (hasLink ? '링크 확보' : '링크 미확보') + ', ' +
     (hasTime ? '시간 확보' : '시간 미확보'));
@@ -687,15 +835,25 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var region = parserRegionKind_(parserRowText_(row, col, '지역'),
     parserRowText_(row, col, '업체명'));
   var cr = parserCandidateRatio_(row, col);
+  // 신청자수·모집인원이 둘 다 있으면 경쟁률 셀을 그 값으로 동기화하고
+  // 쉼표·단위가 붙은 숫자 셀을 숫자로 통일한다(낡은 경쟁률 방지).
+  if (cr.applicants !== '' && cr.recruit) {
+    var syncedRatio = Math.round((cr.applicants / cr.recruit) * 10) / 10;
+    parserForceSet_(row, col, changed, '경쟁률', syncedRatio.toFixed(1) + ':1');
+    parserForceSet_(row, col, changed, '신청자수', cr.applicants);
+    parserForceSet_(row, col, changed, '모집인원', cr.recruit);
+    cr.ratio = syncedRatio;
+  }
   var timeClass = parserTimeClass_(timeText,
     parserRowText_(row, col, '가능 요일'),
     parserRowText_(row, col, '불가 요일'));
 
   // 보완 필요: 비어 있거나 확인이 안 된 항목을 명시한다(없으면 '없음').
   var needs = [];
-  if (!parserRowText_(row, col, '업체명')) needs.push('업체명');
-  if (!parserRowText_(row, col, '지역')) needs.push('지역');
-  if (!parserRowText_(row, col, '제공')) needs.push('제공');
+  if (parserIsPlaceholder_(parserRowText_(row, col, '업체명'))) needs.push('업체명');
+  if (parserIsPlaceholder_(parserRowText_(row, col, '지역'))) needs.push('지역');
+  // '확인 불가'로 적힌 제공도 보완 필요로 센다(채워진 값으로 보지 않음).
+  if (parserIsPlaceholder_(parserRowText_(row, col, '제공'))) needs.push('제공');
   if (!hasTime) needs.push('체험시간');
   if (!applyIso && !alwaysOpen) needs.push('신청 마감');
   if (!reviewIso) needs.push('리뷰 마감');
@@ -766,6 +924,14 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     reason = region.kind + '(' + region.token + '), ' + ratioText +
       (applicantsText ? ', ' + applicantsText : '');
   }
+  // 신청 마감 임박도(D-day)를 사유에 붙여 보고에서 바로 보이게 한다.
+  if (applyIso && expiry !== '만료') {
+    var dday = Math.round(
+      (new Date(applyIso + 'T00:00:00') - today) / 86400000);
+    if (dday >= 0 && dday <= 14) {
+      reason += ' / 신청 마감 ' + applyIso + ' (D-' + dday + ')';
+    }
+  }
   if (parserHint === '후보' && recommend.indexOf('추천') < 0 &&
       recommend.indexOf('제외') !== 0) {
     reason += ' / 파서 후보 표시와 시트 기준 불일치';
@@ -801,19 +967,34 @@ function refreshParserCandidateDerived_(ss) {
       if (cIdx === col['신청 마감'] || cIdx === col['리뷰 마감']) {
         dateCellsChanged++;
       }
-      sheet.getRange(i + 2, cIdx + 1).setValue(row[cIdx]);
     });
+    parserWriteChangedCells_(sheet, i + 2, row, changed);
   });
   return { rowsChanged: rowsChanged, dateCellsChanged: dateCellsChanged };
 }
 
-function parserItemKeys_(platform, campaignId, link) {
+function parserNameKey_(platform, storeName, region) {
+  var name = parserCleanName_(storeName).replace(/\s+/g, '').toLowerCase();
+  if (!name) return '';
+  var reg = parserText_(region).replace(/\s+/g, '');
+  return platform + '|name:' + name + (reg ? '|' + reg : '');
+}
+
+function parserItemKeys_(platform, campaignId, link, storeName, region) {
   var keys = [];
   if (campaignId) keys.push(platform + '|id:' + campaignId);
-  if (link) {
+  if (parserIsHttpLink_(link)) {
     keys.push(platform + '|link:' + parserNormalizeLink_(link));
     var idFromLink = parserIdFromLink_(link);
     if (idFromLink) keys.push(platform + '|id:' + idFromLink);
+  }
+  // 업체명 키는 ID·링크가 없는 item에서만 쓴다. ID가 있는 새 캠페인이
+  // 같은 업체의 옛 행에 잘못 합쳐지는 것을 막기 위함이다.
+  if (!keys.length && storeName) {
+    var nk = parserNameKey_(platform, storeName, region);
+    if (nk) keys.push(nk);
+    var nkNoRegion = parserNameKey_(platform, storeName, '');
+    if (nkNoRegion && nkNoRegion !== nk) keys.push(nkNoRegion);
   }
   return keys;
 }
@@ -823,44 +1004,93 @@ function parserRowKeys_(row, col) {
   if (!platform) return [];
   var campaignId = '캠페인ID' in col ? parserText_(row[col['캠페인ID']]) : '';
   var link = '링크' in col ? parserText_(row[col['링크']]) : '';
-  return parserItemKeys_(platform, campaignId, link);
+  var keys = parserItemKeys_(platform, campaignId, link);
+  // 기존 행은 업체명 키도 등록해 ID·링크 없는 item이 찾아올 수 있게 한다.
+  var storeName = '업체명' in col ? parserText_(row[col['업체명']]) : '';
+  var region = '지역' in col ? parserText_(row[col['지역']]) : '';
+  [parserNameKey_(platform, storeName, region),
+   parserNameKey_(platform, storeName, '')].forEach(function (k) {
+    if (k && keys.indexOf(k) < 0) keys.push(k);
+  });
+  return keys;
 }
 
 function parserNormalizeLink_(link) {
-  var s = String(link).trim().toLowerCase();
+  var s = parserCleanLink_(link).toLowerCase();
   s = s.split('#')[0];
-  // 추적용 쿼리(wtu_from 등)만 제거하고 의미 있는 쿼리는 남긴다.
-  s = s.replace(/([?&])(wtu_from|utm_[^=&]+)=[^&]*/g, '$1')
-       .replace(/\?&/, '?').replace(/[?&]$/, '');
-  return s.replace(/\/$/, '');
+  // http/https·www 차이는 같은 캠페인으로 본다.
+  s = s.replace(/^http:\/\//, 'https://').replace(/^(https:\/\/)www\./, '$1');
+  var qIdx = s.indexOf('?');
+  var base = qIdx >= 0 ? s.slice(0, qIdx) : s;
+  var query = qIdx >= 0 ? s.slice(qIdx + 1) : '';
+  base = base.replace(/\/+$/, '');
+  if (!query) return base;
+  // 추적용 쿼리만 제거하고 의미 있는 쿼리는 순서와 무관하게 비교한다.
+  var kept = query.split('&').filter(function (pair) {
+    var key = pair.split('=')[0];
+    return pair && !/^(wtu_from|utm_|fbclid|gclid|ref|referer|source)/.test(key);
+  }).sort();
+  return kept.length ? base + '?' + kept.join('&') : base;
 }
 
 function parserIdFromLink_(link) {
   var s = String(link);
-  var q = s.match(/[?&](?:cp_id|number|id|c)=(\d{3,})/);
+  var q = s.match(
+    /[?&](?:cp_id|campaign_id|campaignId|number|idx|seq|no|id|c)=(\d{3,})/i);
   if (q) return q[1];
   var path = s.split('?')[0].replace(/\/$/, '');
-  var m = path.match(/(\d{3,})$/);
-  return m ? m[1] : '';
+  var m = path.match(/\/(\d{3,})$/);
+  if (!m) return '';
+  // 연도(2026)나 날짜(20261220) 같은 경로 조각은 캠페인 ID로 보지 않는다.
+  if (/^(19|20)\d{2}$/.test(m[1])) return '';
+  if (/^(19|20)\d{6}$/.test(m[1])) return '';
+  return m[1];
+}
+
+// HTML 엔티티·태그·제로폭 문자를 걷어낸다.
+function parserStripHtml_(v) {
+  return parserText_(v)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/[\u200b-\u200d\ufeff]/g, '')
+    .replace(/\s+/g, ' ').trim();
 }
 
 function parserCleanName_(v) {
-  return parserText_(v).replace(/^href="[^"]*">\s*/, '').trim();
+  var s = parserText_(v).replace(/^href=(?:"[^"]*"|'[^']*')>\s*/, '');
+  return parserStripHtml_(s);
 }
 
 function parserCleanLink_(v) {
   var s = parserText_(v);
-  var m = s.match(/href="([^"]+)"/);
-  return m ? m[1] : s;
+  var m = s.match(/href=(?:"([^"]+)"|'([^']+)')/);
+  if (m) s = m[1] || m[2];
+  var md = s.match(/\]\((https?:\/\/[^)\s]+)\)/);
+  if (md) s = md[1];
+  s = s.replace(/&amp;/gi, '&').replace(/[),.;]+$/, '').trim();
+  // javascript:/data: 등 링크가 아닌 값은 버린다.
+  if (/^(javascript|data|vbscript):/i.test(s)) return '';
+  return s;
 }
 
 function parserCleanOffer_(v) {
-  var s = parserText_(v).replace(/\s+/g, ' ');
-  if (s.length < 3 || s.length > 200 || s.indexOf('href=') === 0) return '';
-  var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권/.test(s);
+  var s = parserStripHtml_(v);
+  if (!s || s.indexOf('href=') === 0 || parserIsPlaceholder_(s)) return '';
+  var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권|\d+인/.test(s);
+  // 짧아도 '2인' 같은 실제 제공은 살리고, 안내문 패턴만 쓰레기로 본다.
+  if (s.length < 3 && !good) return '';
   if (!good && (/확인하시어|환불해야|신청해주시기|유의사항/.test(s) ||
-      (s.split(',').length - 1 >= 3))) return '';
+      s.length > 200 || (s.split(',').length - 1 >= 3))) return '';
   return s;
+}
+
+// 명백한 안내문 쓰레기인지(기존 셀을 지울 때 쓰는 엄격한 기준).
+function parserIsOfferGarbage_(v) {
+  var s = parserText_(v);
+  return /^href=/.test(s) ||
+    /확인하시어|환불해야|신청해주시기|유의사항을 확인/.test(s);
 }
 
 // 신청내역 빈칸을 appliedItems/candidateItems 상세 값으로 채운다(빈칸만).
@@ -888,7 +1118,8 @@ function fillParserAppliedBlanks_(ss, data) {
   items.forEach(function (item) {
     if (!item || typeof item !== 'object') return;
     var keys = parserItemKeys_(parserText_(item.platform),
-      parserText_(item.campaignId), parserCleanLink_(item.link));
+      parserText_(item.campaignId), parserCleanLink_(item.link),
+      parserCleanName_(item.storeName), parserText_(item.region));
     var rowIdx = -1;
     for (var k = 0; k < keys.length; k++) {
       if (keys[k] in index) { rowIdx = index[keys[k]]; break; }
@@ -902,18 +1133,21 @@ function fillParserAppliedBlanks_(ss, data) {
       if (pair[0] === '마감일' && val) {
         val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
       }
-      if (!cur && val) {
+      // 빈칸뿐 아니라 '확인 불가' 자리표시도 실제 값으로 채운다.
+      if (parserIsPlaceholder_(cur) && val && !parserIsPlaceholder_(val)) {
         sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(val);
         rows[rowIdx][col[pair[0]]] = val;
         filled++;
       }
     });
-    // 업체명/링크 쓰레기 접두사 정리
+    // 업체명/링크: 빈칸·자리표시 채움 + 쓰레기 접두사 정리
     [['업체명', parserCleanName_(item.storeName)],
      ['링크', parserCleanLink_(item.link)]].forEach(function (pair) {
       if (!(pair[0] in col) || !pair[1]) return;
+      if (pair[0] === '링크' && !parserIsHttpLink_(pair[1])) return;
       var cur = parserText_(rows[rowIdx][col[pair[0]]]);
-      if (cur && cur !== pair[1] && /^href=/.test(cur)) {
+      if (cur !== pair[1] &&
+          (parserIsPlaceholder_(cur) || /^href=/.test(cur))) {
         sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(pair[1]);
         rows[rowIdx][col[pair[0]]] = pair[1];
         filled++;
@@ -947,7 +1181,8 @@ function cleanParserGarbage_(ss) {
         });
       if (spec[2] in col) {
         var curOffer = parserText_(row[col[spec[2]]]);
-        if (curOffer && !parserCleanOffer_(curOffer)) {
+        // 짧거나 긴 제공을 임의로 지우지 않는다. 명백한 안내문만 비운다.
+        if (curOffer && parserIsOfferGarbage_(curOffer)) {
           sheet.getRange(i + 2, col[spec[2]] + 1).setValue('');
           changed++;
         }
@@ -1036,6 +1271,12 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
       date = Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd');
     } else {
       date = parserMetricDate_(item.date);
+      if (date && date > Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd')) {
+        // 미래 날짜 행이 '최신 행' 비교 기준을 오염시키지 않게 거부한다.
+        ignored.push(platform + ': 미래 날짜 "' + date + '" 거부');
+        queueDetails(platform, '', item, item.detailItems);
+        return;
+      }
       if (!date) {
         ignored.push(platform + ': 날짜 형식 오류 "' + parserText_(item.date) + '" 거부');
         // 상세 항목은 자체 날짜가 있으면 살릴 수 있어 날짜 없이 큐에 넣는다.
@@ -1045,11 +1286,13 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
     }
     queueDetails(platform, date, item, item.detailItems);
 
-    // 비교 기준: 같은 플랫폼 행 중 날짜가 가장 큰 행(동률이면 뒤쪽 행).
+    // 비교 기준: 같은 플랫폼에서 이번 날짜 이하 중 가장 최근 행.
+    // 과거 날짜 보충(backfill)이 최신 행과 비교·덮어쓰지 않게 한다.
     var prevIdx = -1, prevDate = '';
     rows.forEach(function (row, i) {
       if (parserMetricPlatform_(row[col['플랫폼']]) !== platform) return;
       var rowDate = parserMetricDate_(row[col['날짜']]);
+      if (!rowDate || rowDate > date) return;
       if (prevIdx < 0 || rowDate >= prevDate) { prevIdx = i; prevDate = rowDate; }
     });
     var prev = prevIdx >= 0 ? rows[prevIdx] : null;
@@ -1060,6 +1303,16 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
       var v = item[f[1]];
       if (v === '' || v === null || v === undefined) return;
       var newVal = f[1] === 'grade' ? parserText_(v) : parserMetricNormalized_(v);
+      // 범위 밖 숫자(상위% 150, 순위 0, 음수 방문자 등)는 저장하지 않는다.
+      if (typeof newVal === 'number') {
+        var isPercentile = /상위%$/.test(f[0]);
+        if ((isPercentile && (newVal < 0 || newVal > 100)) ||
+            (f[0] === '순위' && newVal < 1) ||
+            (!isPercentile && newVal < 0)) {
+          ignored.push(platform + ': ' + f[0] + ' 범위 밖 값 ' + newVal + ' 무시');
+          return;
+        }
+      }
       values[f[0]] = newVal;
       if (!prev) return;
       var oldRaw = prev[col[f[0]]];
@@ -1108,8 +1361,15 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
       (prev ? parserText_(prev[col['지표기준']]) : ''));
 
     if (sameDate) {
-      sheet.getRange(prevIdx + 2, 1, 1, width).setValues([row]);
-      rows[prevIdx] = row;
+      // 행 전체를 덮지 않고 아는 열의 셀만 써서 다른 열 수식·값을 보존한다.
+      var metricChanged = [];
+      row.forEach(function (v, i) {
+        if (v !== '' && String(rows[prevIdx][i]) !== String(v)) {
+          rows[prevIdx][i] = v;
+          metricChanged.push(i);
+        }
+      });
+      parserWriteChangedCells_(sheet, prevIdx + 2, rows[prevIdx], metricChanged);
       updated++;
     } else {
       sheet.appendRow(row);
@@ -1176,6 +1436,11 @@ function upsertParserMetricDetails_(ss, queue, ignored) {
         return;
       }
     }
+    if (date > Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd')) {
+      result.ignored.push(q.platform + ' ' + name +
+        ': 미래 날짜 "' + date + '" 거부');
+      return;
+    }
     entries.push({
       platform: q.platform,
       date: date,
@@ -1210,6 +1475,7 @@ function upsertParserMetricDetails_(ss, queue, ignored) {
       if (parserMetricPlatform_(row[col['플랫폼']]) !== e.platform) return;
       if (parserText_(row[col['항목명']]) !== e.name) return;
       var rowDate = parserMetricDate_(row[col['날짜']]);
+      if (!rowDate || rowDate > e.date) return;
       if (prevIdx < 0 || rowDate >= prevDate) { prevIdx = i; prevDate = rowDate; }
     });
     var prev = prevIdx >= 0 ? rows[prevIdx] : null;
@@ -1248,8 +1514,14 @@ function upsertParserMetricDetails_(ss, queue, ignored) {
     set('출처 링크', e.sourceUrl || (sameDate ? parserText_(prev[col['출처 링크']]) : ''));
 
     if (sameDate) {
-      sheet.getRange(prevIdx + 2, 1, 1, width).setValues([row]);
-      rows[prevIdx] = row;
+      var detailChanged = [];
+      row.forEach(function (v, i) {
+        if (v !== '' && String(rows[prevIdx][i]) !== String(v)) {
+          rows[prevIdx][i] = v;
+          detailChanged.push(i);
+        }
+      });
+      parserWriteChangedCells_(sheet, prevIdx + 2, rows[prevIdx], detailChanged);
       result.updated++;
     } else {
       sheet.appendRow(row);
@@ -1268,9 +1540,10 @@ function parserMetricNumber_(v) {
   if (typeof v === 'number') return isNaN(v) ? '' : v;
   var s = parserText_(v).replace(/,/g, '').replace(/\s+/g, '');
   if (!s) return '';
-  s = s.replace(/^상위/, '')
+  s = s.replace(/^상위/, '').replace(/이내$/, '')
        .replace(/%$/, '').replace(/점$/, '')
-       .replace(/위$/, '').replace(/명$/, '').replace(/개$/, '');
+       .replace(/위$/, '').replace(/명$/, '').replace(/개$/, '')
+       .replace(/\/100$/, '').replace(/^\+/, '');
   if (!/^-?\d+(\.\d+)?$/.test(s)) return '';
   var n = Number(s);
   return isNaN(n) ? '' : n;
@@ -1313,14 +1586,26 @@ function appendParserStatus_(ss, st, candidateResult) {
   var platform = parserText_(st.platform);
   var status = parserText_(st.status) || 'ok';
   var reason = parserText_(st.reason).slice(0, 300);
-  var counts = (st.counts && typeof st.counts === 'object') ? st.counts : {};
+  var rawCounts = (st.counts && typeof st.counts === 'object') ? st.counts : {};
+  var counts = {};
+  Object.keys(rawCounts).forEach(function (key) {
+    var v = rawCounts[key];
+    // 건수는 음수 아닌 정수만, 인증 상태 같은 문자열은 그대로 둔다.
+    counts[key] = (typeof v === 'number' || /^\d+$/.test(parserText_(v)))
+      ? Math.max(0, Math.floor(Number(v))) : v;
+  });
   var finishedAt = parserText_(st.finishedAt);
   var startedAt = parserText_(st.startedAt);
 
-  // 같은 실행(finishedAt)이 이미 기록됐으면 중복 append하지 않는다.
-  var dedupeMark = 'finishedAt=' + finishedAt;
+  // 같은 실행이 이미 기록됐으면 중복 append하지 않는다.
+  // finishedAt이 없으면 startedAt+상태+후보 수 조합으로 대신 판정한다.
+  var dedupeMark = finishedAt
+    ? 'finishedAt=' + finishedAt
+    : (startedAt ? 'startedAt=' + startedAt + '|status=' + status +
+        '|candidates=' + (counts.candidates != null ? counts.candidates : '')
+      : '');
   var lastRow = sheet.getLastRow();
-  if (finishedAt && lastRow >= 2) {
+  if (dedupeMark && lastRow >= 2) {
     var from = Math.max(2, lastRow - 49); // 최근 50행만 확인
     var recent = sheet.getRange(from, 1, lastRow - from + 1, width).getValues();
     for (var i = 0; i < recent.length; i++) {
@@ -1356,6 +1641,12 @@ function appendParserStatus_(ss, st, candidateResult) {
     loginResult = '대조 불가(설정 누락)';
   } else if (status === 'skipped_window') {
     loginResult = '대조 불가(실행 창 스킵)';
+  } else if (status === 'restricted') {
+    loginResult = '대조 불가(제한·캡차 신호로 중단)';
+  } else if (status === 'timeout') {
+    loginResult = '대조 불가(연결 타임아웃)';
+  } else if (status === 'not_found') {
+    loginResult = '대조 불가(신청 목록 주소 확인 불가)';
   } else {
     loginResult = '대조 불가(중단)';
   }
@@ -1370,9 +1661,12 @@ function appendParserStatus_(ss, st, candidateResult) {
                  '·갱신 ' + candidateResult.candidateUpdated +
                  '·건너뜀 ' + candidateResult.candidateSkipped);
   if (st.forced) noteParts.push('수동 강제 실행');
-  if (finishedAt) noteParts.push(dedupeMark);
+  if (dedupeMark) noteParts.push(dedupeMark);
 
   var urlMatch = reason.match(/https?:\/\/[^\s)]+/);
+  // 시도 주소의 쿼리(토큰 등이 섞일 수 있음)는 기록하지 않는다.
+  var attemptUrl = urlMatch
+    ? urlMatch[0].split('?')[0].replace(/[.,;]+$/, '') : '';
 
   var values = {
     '조회 일시': parserPeriodLabel_(startedAt, finishedAt),
@@ -1382,7 +1676,7 @@ function appendParserStatus_(ss, st, candidateResult) {
     '로그인 대조 결과': loginResult,
     '후보 수': counts.candidates != null ? counts.candidates : '',
     '이상 징조': anomaly,
-    '시도 주소(실패 시)': status === 'ok' ? '' : (urlMatch ? urlMatch[0] : ''),
+    '시도 주소(실패 시)': status === 'ok' ? '' : attemptUrl,
     '비고': noteParts.join(' / ')
   };
 
@@ -1404,12 +1698,44 @@ function parserReadHeaders_(sheet) {
 
 function parserEnsureHeaders_(sheet, extraHeaders) {
   var headers = parserReadHeaders_(sheet);
+  // 뒤쪽 빈 헤더 셀은 없는 것으로 보고 그 자리부터 채운다(빈 열 방지).
+  var lastNamed = headers.length;
+  while (lastNamed > 0 && !headers[lastNamed - 1]) lastNamed--;
+  headers = headers.slice(0, lastNamed);
   var missing = extraHeaders.filter(function (h) { return headers.indexOf(h) < 0; });
   if (missing.length) {
+    var needCols = headers.length + missing.length;
+    if (sheet.getMaxColumns && sheet.getMaxColumns() < needCols &&
+        sheet.insertColumnsAfter) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(),
+        needCols - sheet.getMaxColumns());
+    }
     sheet.getRange(1, headers.length + 1, 1, missing.length).setValues([missing]);
     headers = headers.concat(missing);
   }
   return headers;
+}
+
+// 바뀐 셀만, 연속 구간은 한 번의 setValues로 쓴다.
+// 셀 단위 API 호출을 줄이면서 안 바뀐 셀(수식 포함)은 건드리지 않는다.
+function parserWriteChangedCells_(sheet, rowNumber, row, changedIdx) {
+  if (!changedIdx || !changedIdx.length) return 0;
+  var idx = changedIdx.slice().sort(function (a, b) { return a - b; });
+  var calls = 0;
+  var start = idx[0], prev = idx[0];
+  function flush(end) {
+    var values = [row.slice(start, end + 1)];
+    sheet.getRange(rowNumber, start + 1, 1, end - start + 1)
+      .setValues(values);
+    calls++;
+  }
+  for (var i = 1; i < idx.length; i++) {
+    if (idx[i] === prev + 1) { prev = idx[i]; continue; }
+    flush(prev);
+    start = prev = idx[i];
+  }
+  flush(prev);
+  return calls;
 }
 
 function parserHeaderMap_(headers) {
@@ -1424,7 +1750,11 @@ function parserText_(v) {
 
 function parserNumber_(v) {
   if (v === null || v === undefined || v === '') return '';
-  var n = Number(v);
+  if (typeof v === 'number') return isNaN(v) ? '' : v;
+  var s = parserText_(v).replace(/,/g, '').replace(/\s+/g, '')
+    .replace(/(명|개|건|%)$/, '').replace(/^\+/, '');
+  if (!/^-?\d+(\.\d+)?$/.test(s)) return '';
+  var n = Number(s);
   return isNaN(n) ? '' : n;
 }
 
@@ -1434,8 +1764,11 @@ function parserDateOnly_(v) {
       ? '' : Utilities.formatDate(v, PARSER_TZ_, 'yyyy-MM-dd');
   }
   var s = parserText_(v);
-  var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
-  return m ? m[1] : s;
+  var m = s.match(/^(\d{4})[-.\/](\d{1,2})[-.\/](\d{1,2})/);
+  if (m) {
+    return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  }
+  return s;
 }
 
 /* ---------------- 날짜 연도 보정 + 신청 반영 ----------------
@@ -1459,8 +1792,10 @@ function parserIsoDate_(y, m, d) {
 }
 
 function parserNormalizeOneDate_(v, today, preserveExpired) {
-  var s = parserDateOnly_(v);
-  if (!s) return '';
+  var s = parserDateOnly_(v)
+    .replace(/\s*\([월화수목금토일]\)\s*(까지)?$/, '')
+    .replace(/\s*까지$/, '').trim();
+  if (!s || parserIsPlaceholder_(s)) return '';
   var iso = s.match(/^(\d{4})[-.\/](\d{1,2})[-.\/](\d{1,2})$/) ||
     s.match(/^(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일$/);
   if (!iso) {
@@ -1476,7 +1811,8 @@ function parserNormalizeOneDate_(v, today, preserveExpired) {
     // 새로 받은 날짜가 30일 넘게 과거면 연도 표기 오류로 보고 +1년.
     // 기존 행 재계산(preserveExpired)에서는 진짜 만료를 되살리지 않는다.
     if (!preserveExpired && diffDays > 30 && diffDays < 330) y += 1;
-    return parserIsoDate_(y, m, d) || s;
+    // 2026-02-30 같은 달력에 없는 날짜는 그대로 저장하지 않는다.
+    return parserIsoDate_(y, m, d);
   }
   var md = s.match(/^(\d{1,2})[.\/](\d{1,2})$/) ||
     s.match(/^(\d{1,2})월\s*(\d{1,2})일$/);
@@ -1487,7 +1823,7 @@ function parserNormalizeOneDate_(v, today, preserveExpired) {
     var mm = Number(md[1]), dd = Number(md[2]);
     var cand = new Date(yy, mm - 1, dd);
     if (Math.round((today - cand) / 86400000) > 30) yy += 1;
-    return parserIsoDate_(yy, mm, dd) || s;
+    return parserIsoDate_(yy, mm, dd);
   }
   return s;
 }
@@ -1526,7 +1862,8 @@ function markParserApplied_(ss, data) {
   (data.appliedItems || []).forEach(function (item) {
     if (!item || typeof item !== 'object') return;
     parserItemKeys_(parserText_(item.platform) || platform,
-      parserText_(item.campaignId), parserText_(item.link))
+      parserText_(item.campaignId), parserCleanLink_(item.link),
+      parserCleanName_(item.storeName), parserText_(item.region))
       .forEach(function (k) { keys.push(k); });
   });
   // removedAppliedIds는 신청 목록 대조 성공 회차에서만 처리한다.
@@ -1543,7 +1880,9 @@ function markParserApplied_(ss, data) {
     if (!(key in index) || done[index[key]]) return;
     done[index[key]] = true;
     var i = index[key];
-    if (parserText_(rows[i][col['신청 상태']]) !== '신청함') {
+    var curStatus = parserText_(rows[i][col['신청 상태']]);
+    // 선정·체험중·리뷰완료를 '신청함'으로 강등하지 않는다.
+    if (!parserIsAppliedStatus_(curStatus)) {
       sheet.getRange(i + 2, col['신청 상태'] + 1).setValue('신청함');
       marked++;
     }
@@ -1556,8 +1895,11 @@ function markParserApplied_(ss, data) {
 }
 
 function parserRoundLabel_(iso) {
-  var d = iso ? new Date(iso) : new Date();
-  if (isNaN(d.getTime())) d = new Date();
+  if (!iso) {
+    return Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd') + ' 파싱';
+  }
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
   return Utilities.formatDate(d, PARSER_TZ_, 'yyyy-MM-dd') + ' 파싱';
 }
 

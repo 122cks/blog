@@ -37,9 +37,11 @@ REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (14, 45))
 REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (15, 45))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 45
 # 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
-DEFAULT_MAX_DETAIL_CALLS = min(
-    int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 5
-)
+try:
+    DEFAULT_MAX_DETAIL_CALLS = min(max(int(os.environ.get(
+        "REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 0), 5)
+except ValueError:
+    DEFAULT_MAX_DETAIL_CALLS = 5
 DETAIL_REQUEST_DELAY = 10.0
 # 실패하면 그 회차의 리뷰노트 요청을 전부 멈춘다. 실패한 요청을 반복하지 않는다.
 STOP_REQUESTS = False
@@ -49,6 +51,254 @@ PARSE_STARTED_AT = ""
 PROFILE_METRIC = {}
 STOP_KIND = ""
 STOP_REASON = ""
+
+
+# --- improve5 공통 견고성 헬퍼 (2026-12-20) ---
+_WEBHOOK_ATTEMPTED = False
+
+
+def _to_int(v):
+    """'1,234'·'12명'·12.0·None을 int/None으로. 실패하면 None(크래시 방지)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.search(r"-?[\d,]+", str(v))
+    if not m:
+        return None
+    try:
+        return int(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _s(v):
+    return "" if v is None else str(v).strip()
+
+
+def _registrable(host):
+    host = (host or "").lower().strip(".")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except Exception:
+        pass
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in (
+            "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr", "re.kr"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _same_site_url(url, base=None):
+    """인증 헤더를 보낼 수 있는 같은 사이트(등록 도메인) 주소인지."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url or "")
+        b = urlsplit(base or globals().get("BASE_URL", ""))
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    if not b.hostname:
+        return False
+    return _registrable(u.hostname) == _registrable(b.hostname)
+
+
+def _is_login_url(url):
+    """경로 구간이 login/signin일 때만 로그인으로 본다(?next=/login 오탐 방지)."""
+    from urllib.parse import urlsplit
+    try:
+        path = urlsplit(url or "").path.lower()
+    except Exception:
+        return False
+    segs = [s for s in re.split(r"[/._-]", path) if s]
+    return ("login" in segs or "signin" in segs
+            or ("sign" in segs and "in" in segs))
+
+
+def _fix_encoding(res):
+    """선언된 charset은 존중하고, 없을 때만 UTF-8 시도 후 추정한다.
+
+    기존 코드는 apparent_encoding으로 선언 charset까지 덮어써
+    EUC-KR 페이지를 깨뜨릴 수 있었고, 제한 문구 검사보다 늦게
+    인코딩을 바꿔 한글 문구 검사가 빗나갈 수 있었다.
+    """
+    try:
+        enc = (getattr(res, "encoding", None) or "").lower()
+        if enc and enc not in ("iso-8859-1", "latin-1", "ascii"):
+            return
+        content = getattr(res, "content", b"") or b""
+        try:
+            content[:200000].decode("utf-8")
+            res.encoding = "utf-8"
+        except Exception:
+            res.encoding = getattr(res, "apparent_encoding", None) or "cp949"
+    except Exception:
+        pass
+
+
+_CAPTCHA_CHALLENGE_MARKERS = (
+    "cf-challenge", "challenge-platform", "/cdn-cgi/challenge",
+    "just a moment", "checking your browser", "verify you are human",
+    "are you a robot", "complete the captcha", "enter the captcha",
+    "captcha를 입력", "캡차를 입력", "캡차 입력", "사람인지 확인",
+    "로봇인지 확인", "unusual traffic")
+
+
+def _captcha_is_challenge(text):
+    """'captcha' 문구 단독은 오탐 의심, 실제 챌린지만 True."""
+    low = (text or "").lower()
+    if any(m in low for m in _CAPTCHA_CHALLENGE_MARKERS):
+        return True
+    if any(m in low for m in ("g-recaptcha", "h-captcha", "cf-turnstile")):
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ",
+                         text or "", flags=re.I | re.S)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        if len(re.sub(r"\s+", " ", visible).strip()) < 300:
+            return True
+    return False
+
+
+def _follow_redirects(session, res, url, label):
+    """리다이렉트를 직접 따라가며 외부 도메인으로 인증 헤더가 새지 않게 한다.
+
+    requests는 수동 Cookie/Authorization 헤더를 교차 도메인
+    리다이렉트에도 그대로 실어 보낼 수 있다. 같은 사이트만
+    최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
+    이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
+    """
+    from urllib.parse import urljoin
+    seen = {url}
+    for _ in range(5):
+        if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
+            return res
+        loc = ""
+        try:
+            loc = res.headers.get("Location", "") or ""
+        except Exception:
+            loc = ""
+        if not loc:
+            return res
+        target = urljoin(getattr(res, "url", "") or url, loc)
+        if target in seen:
+            mark_stop("error", f"{label} 리다이렉트 루프 감지")
+            print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
+            return None
+        seen.add(target)
+        if not _same_site_url(target):
+            if _is_login_url(target) or "oauth" in target.lower():
+                mark_stop("auth_expired",
+                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정")
+                print(f"{label} 외부 로그인으로 이동 -> 인증 만료 추정, 중단",
+                      flush=True)
+            else:
+                print(f"{label} 외부 주소로 이동해 따라가지 않습니다"
+                      "(인증 헤더 보호).", flush=True)
+            return None
+        try:
+            res = session.get(target, timeout=(15, 90),
+                              allow_redirects=False)
+        except Exception as exc:
+            kind = "timeout" if type(exc).__name__.endswith("Timeout") \
+                else "error"
+            mark_stop(kind, f"{label} 리다이렉트 요청 실패"
+                            f"({type(exc).__name__})")
+            print(f"{label} 리다이렉트 요청 실패({type(exc).__name__}) "
+                  "-> 중단", flush=True)
+            return None
+        if "LAST_REQUEST_AT" in globals():
+            globals()["LAST_REQUEST_AT"] = time.time()
+    mark_stop("error", f"{label} 리다이렉트 5회 초과")
+    print(f"{label} 리다이렉트 5회 초과 -> 중단", flush=True)
+    return None
+
+
+_STATUS_LABELS = ("미선정", "리뷰등록완료", "등록완료", "취소완료", "취소",
+                  "선정완료", "선정", "체험중", "참여중", "진행중",
+                  "신청완료", "신청중", "종료", "완료")
+
+
+def _explicit_status(text):
+    """상태 배지/라벨로 보이는 표기만 상태로 인정한다.
+
+    가이드 문장 속 '선정 시', '취소 시 패널티' 같은 단어를
+    신청 상태로 오판하지 않기 위함이다.
+    """
+    t = text or ""
+    for line in t.splitlines():
+        s = line.strip().strip("[]()·- ")
+        s = re.sub(r"^(상태|진행상태|신청상태)\s*[:：]?\s*", "", s)
+        for label in _STATUS_LABELS:
+            if s == label:
+                return label
+            if s.endswith(label) and len(s) <= len(label) + 40 and \
+                    not re.search(r"안내|예정|대기|가능|정책|후$|시$",
+                                  s[:-len(label)]):
+                return label
+    m = re.search(r"\[\s*(미선정|등록완료|취소|선정|체험중|신청중|종료)\s*\]", t)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:상태|진행상태|신청상태)\s*[:：]\s*"
+                  r"(미선정|등록완료|취소|선정|체험중|신청중|종료)", t)
+    return m.group(1) if m else ""
+
+
+def _type_excluded_text(head, types):
+    """선택/가산점 언급(인스타 업로드 시 가산점 등)은 유형 제외로 안 본다."""
+    cleaned = re.sub(r"(인스타그램|인스타|릴스|클립|유튜브|틱톡|쇼츠)"
+                     r"[^\n]{0,24}(가산점|추가\s*포인트|선택|우대|가능)",
+                     " ", head or "")
+    return any(t in cleaned for t in types)
+
+
+def _is_closed_text(head):
+    return bool(re.search(
+        r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
+        r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+
+
+def _clean_cookie_header(raw):
+    """Cookie: 접두사(대소문자 무관)·감싼 따옴표·개행을 제거한다."""
+    v = (raw or "").strip().strip("'\"").strip()
+    v = re.sub(r"(?i)^cookie\s*:\s*", "", v)
+    v = v.replace("\r", " ").replace("\n", " ").strip().strip("'\"").strip()
+    return v.rstrip(";").strip()
+
+
+def _card_dday_days(text):
+    m = re.search(r"D\s*-\s*(\d{1,3})\b", text or "")
+    if m:
+        return int(m.group(1))
+    if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
+        return 0
+    m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    return int(m.group(1)) if m else 999
+
+
+def _applied_blank_count(items):
+    return sum(1 for it in items if it.get("link") and (
+        not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("businessGuide") or not it.get("keywords")
+        or not it.get("contact") or not it.get("possibleTime")))
+
+
+def _merge_cards(old, new):
+    """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
+    def score(c):
+        return (1 if _explicit_status(c.get("text") or "") else 0,
+                1 if c.get("applicants") is not None else 0,
+                len(c.get("name") or ""), len(c.get("offer") or ""))
+    keep, other = (new, old) if score(new) > score(old) else (old, new)
+    for k, v in other.items():
+        if not keep.get(k) and v:
+            keep[k] = v
+    if other.get("text") and other["text"] not in (keep.get("text") or ""):
+        # 상태 배지/신청자수가 한쪽에만 있을 수 있어 텍스트를 합친다.
+        keep["text"] = ((keep.get("text") or "") + "\n"
+                        + other["text"])[:6000]
+    return keep
+
 
 
 def mark_stop(kind, reason):
@@ -89,30 +339,39 @@ def send_webhook(session, applied_items, candidate_items, status=None,
     merged_counts = {"applied": len(applied_items),
                       "candidates": len(candidate_items)}
     merged_counts.update(counts or {})
-    session.headers.pop("Cookie", None)
-    session.headers.pop("Authorization", None)
+    global _WEBHOOK_ATTEMPTED
+    _saved_auth = {k: session.headers.pop(k)
+                   for k in ("Cookie", "Authorization")
+                   if k in session.headers}
+    _WEBHOOK_ATTEMPTED = True
+    if not WEBHOOK_URL.lower().startswith("https://"):
+        session.headers.update(_saved_auth)
+        raise ValueError("웹훅 URL이 https가 아니어서 전송 중단")
     hook = session.post(WEBHOOK_URL, json={
         "items": items or [],
         "appliedItems": applied_items,
         "candidateItems": candidate_items,
         "metricItems": metric_items or [],
-        "removedAppliedIds": ((removed_applied_ids or [])
+        "removedAppliedIds": (list(dict.fromkeys(str(x) for x in (removed_applied_ids or []) if str(x)))
                               if applied_checked else []),
         "parseStatus": parse_status_payload(status, reason, merged_counts),
-    }, timeout=30)
+    }, timeout=60)
+    session.headers.update(_saved_auth)
     hook.raise_for_status()
     print("시트 반영 결과:", hook.text[:500], flush=True)
 
 
 def candidate_item(c, status="후보", possible_time="", apply_end="",
                    review_end="", impossible_days="", applied_checked=True):
-    a, r = c.get("applicants"), c.get("recruit")
+    a, r = _to_int(c.get("applicants")), _to_int(c.get("recruit"))
     return {
         "platform": PLATFORM_NAME,
         "status": status,
         "region": c.get("region", ""),
         "storeName": c.get("name") or c.get("storeName", ""),
-        "benefit": c.get("offer") or c.get("benefit", ""),
+        "benefit": (globals()["clean_offer_value"](c.get("offer") or c.get("benefit", ""))
+                    if "clean_offer_value" in globals()
+                    else (c.get("offer") or c.get("benefit", ""))),
         "possibleDays": c.get("possibleDays", ""),
         "possibleTime": possible_time,
         "impossibleDays": impossible_days,
@@ -123,16 +382,16 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "campaignId": str(c.get("campaignId", "")),
         "businessGuide": c.get("businessGuide", ""),
         "keywords": c.get("keywords", ""),
-        "applicants": a,
-        "recruit": r,
-        "competitionRatio": round(a / r, 1) if a and r else "",
+        "applicants": a if a is not None else "",
+        "recruit": r if r is not None else "",
+        "competitionRatio": round(a / r, 1) if a is not None and r else "",
         "timeConfirmed": bool(possible_time) and possible_time != "확인 불가",
         "appliedChecked": applied_checked,
         "source": "parser",
         "checkedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
     }
 
-LIST_PAGE_DELAY = 2.0
+LIST_PAGE_DELAY = 10.0
 
 TIME_FIELD_KEYS = [
     "scheduleInformation",
@@ -221,49 +480,76 @@ def is_reviewnote_schedule_allowed(kst_now):
 
 
 def format_date(iso_str):
-    if not iso_str:
+    """ISO/epoch 날짜를 KST 날짜로. 시간대 없는 값은 날짜 그대로 쓴다.
+
+    기존 코드는 naive datetime을 시스템 시간대로 해석해 변환해
+    저녁 시각이 다음 날로 밀릴 수 있었다.
+    """
+    if iso_str is None or iso_str == "":
         return ""
+    if isinstance(iso_str, (int, float)):
+        ts = float(iso_str)
+        if ts > 1e11:  # 밀리초 epoch
+            ts /= 1000
+        try:
+            return datetime.fromtimestamp(
+                ts, timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+        except Exception:
+            return ""
+    s = str(iso_str).strip()
     try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        kst = dt.astimezone(timezone(timedelta(hours=9)))
-        return f"{kst.year:04d}-{kst.month:02d}-{kst.day:02d}"
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except Exception:
-        return str(iso_str)[:10]
+        m = re.match(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", s)
+        if m:
+            try:
+                return datetime(int(m.group(1)), int(m.group(2)),
+                                int(m.group(3))).strftime("%Y-%m-%d")
+            except ValueError:
+                return ""
+        return s[:10]
+    if dt.tzinfo is None:
+        return dt.strftime("%Y-%m-%d")
+    return dt.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
 
 
 def clean_text(raw):
-    if isinstance(raw, list):
-        raw = "\n".join(str(x).strip() for x in raw if str(x).strip())
-    if not isinstance(raw, str):
-        return ""
-    text = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
-    text = re.sub(r"</p>|</div>|</li>", "\n", text, flags=re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
-    lines = [line for line in lines if line]
-    return "\n".join(lines).strip()
+    # 주석·스크립트·스타일·noscript·svg·template·head 본문이
+    # 업체명·상태·지역 추출에 섞이지 않게 먼저 제거하고,
+    # &nbsp;·전각 공백·제로폭 문자를 일반 공백으로 맞춘다.
+    txt = raw or ""
+    if isinstance(txt, list):
+        txt = "\n".join(str(x) for x in txt)
+    elif not isinstance(txt, str):
+        txt = str(txt)
+    txt = re.sub(r"<!--.*?-->", " ", txt, flags=re.S)
+    txt = re.sub(r"<(script|style|noscript|svg|template|head)\b[^>]*>.*?</\1>",
+                   " ", txt, flags=re.I | re.S)
+    txt = re.sub(r"<img[^>]*>", " ", txt, flags=re.I)
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
+    txt = re.sub(r"</p>|</div>|</li>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt).replace("\u00a0", " ").replace(
+        "\u3000", " ").replace("\u200b", "").replace("\ufeff", "")
+    lines = [re.sub(r"[ \t]+", " ", l).strip() for l in txt.splitlines()]
+    return "\n".join(l for l in lines if l).strip()
 
 
 def build_headers(auth_raw):
-    auth_val = auth_raw
-    for prefix in ("cookie:", "Cookie:", "authorization:", "Authorization:"):
-        if auth_val.startswith(prefix):
-            auth_val = auth_val[len(prefix):].strip()
-
+    auth_val = (auth_raw or "").strip().strip("'\"").strip()
+    auth_val = re.sub(r"(?i)^(cookie|authorization)\s*:\s*", "", auth_val)
+    auth_val = auth_val.replace("\r", " ").replace("\n", " ").strip()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "application/json, text/plain, */*",
         "Referer": MY_CAMPAIGN_REFERER,
     }
-
     if auth_val.lower().startswith("bearer "):
         headers["Authorization"] = auth_val
     elif "=" in auth_val:
-        headers["Cookie"] = auth_val
-    else:
+        headers["Cookie"] = auth_val.rstrip(";").strip()
+    elif auth_val:
         headers["Authorization"] = f"Bearer {auth_val}"
-
     return headers
 
 
@@ -297,13 +583,18 @@ def normalize_campaign_record(raw):
 
 
 def fetch_json(session, url):
+    if not _same_site_url(url, "https://www.reviewnote.co.kr"):
+        mark_stop("error", "리뷰노트 API 주소가 reviewnote.co.kr이 아니어서 중단")
+        print("리뷰노트 API 외부 주소 -> 인증 헤더 보호를 위해 중단", flush=True)
+        return {}
     if STOP_REQUESTS:
         print("이전 요청 실패로 이번 회차 리뷰노트 요청을 중단합니다.", flush=True)
         return {}
     res = None
     for attempt in (1, 2):
         try:
-            res = session.get(url, timeout=(15, 90))
+            res = session.get(url, timeout=(15, 90),
+                              allow_redirects=False)
             break
         except requests.Timeout as exc:
             if attempt == 1:
@@ -318,11 +609,15 @@ def fetch_json(session, url):
             mark_stop("error", f"목록 API 요청 실패({type(exc).__name__})")
             print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
             return {}
-    if res.status_code in (401, 403):
+    if res.status_code in (301, 302, 303, 307, 308, 401):
         mark_stop("auth_expired",
-                  f"리뷰노트 인증 만료 또는 오류 (HTTP {res.status_code})")
+                  f"리뷰노트 인증 만료 추정 (HTTP {res.status_code})")
         print(f"목록 API 인증 오류 HTTP {res.status_code} -> 이번 회차 중단. "
               "REVIEWNOTE_AUTH 값을 갱신해 주세요.", flush=True)
+        return {}
+    if res.status_code == 403:
+        mark_stop("restricted", "목록 API 403 제한 감지")
+        print("목록 API 403 제한 감지 -> 이번 회차 추가 요청 중단", flush=True)
         return {}
     if res.status_code == 429:
         mark_stop("restricted", "목록 API 429 제한 감지")
@@ -369,11 +664,16 @@ def metric_due(now):
 def fetch_profile_active_ids(session, profile_url):
     if not profile_url or STOP_REQUESTS:
         return set()
-    time.sleep(0.8)
+    if not _same_site_url(profile_url, "https://www.reviewnote.co.kr"):
+        print("프로필 주소가 reviewnote.co.kr이 아니어서 조회하지 않습니다.",
+              flush=True)
+        return set()
+    time.sleep(DETAIL_REQUEST_DELAY)
     res = None
     for attempt in (1, 2):
         try:
-            res = session.get(profile_url, timeout=(15, 90))
+            res = session.get(profile_url, timeout=(15, 90),
+                              allow_redirects=False)
             break
         except requests.Timeout as exc:
             if attempt == 1:
@@ -389,10 +689,11 @@ def fetch_profile_active_ids(session, profile_url):
             print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
             return set()
     if res.status_code != 200:
-        mark_stop("restricted" if res.status_code in (403, 429) else "error",
+        mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
                   f"프로필 조회 HTTP {res.status_code}")
         print(f"프로필 조회 HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return set()
+    _fix_encoding(res)
     global PROFILE_METRIC
     PROFILE_METRIC = extract_profile_metric(res.text)
     if PROFILE_METRIC:
@@ -405,12 +706,13 @@ def fetch_profile_active_ids(session, profile_url):
     return ids
 
 def update_query_params(url, updates):
+    """중복 쿼리 파라미터(region=서울&region=경기 등)를 버리지 않는다."""
     parts = urlsplit(url)
-    params = dict(parse_qsl(parts.query, keep_blank_values=True))
-    for k, v in updates.items():
-        params[k] = str(v)
-    new_query = urlencode(params, doseq=True)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+              if k not in updates]
+    params += [(k, str(v)) for k, v in updates.items()]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(params), parts.fragment))
 
 
 def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT):
@@ -487,11 +789,14 @@ def fetch_campaign_detail_once(session, cid):
     if not cid:
         return {}, "no-id"
 
-    url = f"https://www.reviewnote.co.kr/api/campaign?id={cid}"
+    from urllib.parse import quote as _quote
+    url = ("https://www.reviewnote.co.kr/api/campaign?id="
+           + _quote(str(cid), safe=""))
     time.sleep(DETAIL_REQUEST_DELAY)
     for attempt in (1, 2):
         try:
-            res = session.get(url, timeout=(15, 90))
+            res = session.get(url, timeout=(15, 90),
+                              allow_redirects=False)
             break
         except requests.Timeout as exc:
             if attempt == 1:
@@ -511,6 +816,8 @@ def fetch_campaign_detail_once(session, cid):
             inner = data.get("data") if isinstance(data.get("data"), dict) else data
             if isinstance(inner, dict) and inner:
                 return inner, "200"
+    if res.status_code in (301, 302, 303, 307, 308):
+        return {}, "401"
     return {}, str(res.status_code)
 
 
@@ -679,9 +986,9 @@ def map_status_label(campaign, profile_active_ids=None):
 
 
 def parse_region(c):
-    city = (c.get("city") or "").strip()
+    city = _s(c.get("city"))
     sido_obj = c.get("sido")
-    sido_name = (sido_obj.get("name") or "").strip() if isinstance(sido_obj, dict) else ""
+    sido_name = _s(sido_obj.get("name")) if isinstance(sido_obj, dict) else ""
     return f"{city} {sido_name}".strip()
 
 
@@ -693,6 +1000,9 @@ EXCLUDED_REGION_TOKENS = [
     "은평", "연수", "송도", "강화", "미추홀", "남동", "영종", "검단",
     "원미",
 ]
+EXCLUDED_REGION_TOKENS += ["주안", "용현", "학익", "구월", "간석", "만수",
+                           "동춘", "옥련", "운서", "당하", "논현", "상동",
+                           "중동", "춘의", "심곡", "강남"]
 
 
 def candidate_region_kind(c):
@@ -701,9 +1011,9 @@ def candidate_region_kind(c):
     목록 카드의 city(서울/경기/인천)와 sido.name(강서구/부천시/계양구)
     만으로 판정한다. 상세 접속은 하지 않는다.
     """
-    city = (c.get("city") or "").strip()
+    city = _s(c.get("city"))
     sido_obj = c.get("sido")
-    sido = (sido_obj.get("name") or "").strip() if isinstance(sido_obj, dict) else ""
+    sido = _s(sido_obj.get("name")) if isinstance(sido_obj, dict) else ""
     region = f"{city} {sido}".strip()
     if any(tok in sido for tok in EXCLUDED_REGION_TOKENS):
         return "제외", region
@@ -744,15 +1054,15 @@ def fetch_candidates(session, applied_ids):
                 continue
             seen.add(str(cid))
             # 블로그 방문형만. 배송형·기자단·클립/릴스/인스타 제외.
-            if (c.get("channel") or "").upper() != "BLOG":
+            if str(c.get("channel") or "").upper() != "BLOG":
                 continue
-            if (c.get("sort") or "").upper() != "VISIT":
+            if str(c.get("sort") or "").upper() != "VISIT":
                 continue
-            applicants = c.get("applicantCount")
-            recruit = c.get("infNum")
-            if not isinstance(applicants, (int, float)) or not recruit:
+            applicants = _to_int(c.get("applicantCount"))
+            recruit = _to_int(c.get("infNum"))
+            if applicants is None or (not recruit and applicants < 300):
                 continue
-            ratio = applicants / recruit
+            ratio = applicants / recruit if recruit else 999.0
             kind, region = candidate_region_kind(c)
             if kind == "포함":
                 if ratio < 5 and applicants < 300:
@@ -772,11 +1082,11 @@ def fetch_candidates(session, applied_ids):
                     "campaignId": cid,
                     "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
                     "region": region,
-                    "name": (c.get("title") or "").strip(),
-                    "offer": (c.get("offer") or c.get("benefit")
-                              or c.get("provide") or "").strip(),
-                    "applicants": int(applicants),
-                    "recruit": int(recruit),
+                    "name": _s(c.get("title")),
+                    "offer": _s(c.get("offer") or c.get("benefit")
+                                or c.get("provide")),
+                    "applicants": applicants,
+                    "recruit": recruit,
                     "contact": extract_contact(c),
                     "businessGuide": guide_text,
                     "keywords": extract_keywords(c, guide_text=guide_text),
@@ -873,13 +1183,13 @@ def main():
             if not any(isinstance(a, dict) and a.get("status") == "APPROVED" for a in applies):
                 continue
 
-        store_name = (c.get("title") or "").strip()
+        store_name = _s(c.get("title"))
         if not store_name:
             continue
 
         cid = c.get("id")
         link = f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else ""
-        channel = (c.get("channel") or "").upper()
+        channel = str(c.get("channel") or "").upper()
         target_sheet = "릴스 체험단" if channel in ("INSTAGRAM", "REELS", "CLIP", "SHORTS") else "블로그 체험단"
 
         avail_time = extract_available_time(c)
@@ -897,13 +1207,15 @@ def main():
             "storeName": store_name,
             "deadline": format_date(c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
             "availableTime": avail_time,
-            "benefit": (c.get("offer") or detail.get("offer") or "").strip(),
+            "benefit": _s(c.get("offer") or detail.get("offer")),
             "note": "체험중",
             "link": link,
             "contact": contact,
         })
 
     print("2. 신청내역 목록 조회 중...", flush=True)
+    if not STOP_REQUESTS:
+        time.sleep(LIST_PAGE_DELAY)  # 직전 요청과 간격 유지
     applied_raw = fetch_campaigns_paginated(session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT)
     # 신청 목록 API가 중단 없이 끝났을 때만 대조완료로 보고
     # removedAppliedIds를 보낸다(실패 회차 오삭제 방지).
@@ -925,7 +1237,7 @@ def main():
     removed_applied_ids = []
 
     for c in merged_campaigns:
-        store_name = (c.get("title") or "").strip()
+        store_name = _s(c.get("title"))
         if not store_name:
             continue
 
@@ -936,11 +1248,11 @@ def main():
                 removed_applied_ids.append(str(cid))
             continue
 
-        possible_days = (c.get("possibleDays") or "").strip()
+        possible_days = _s(c.get("possibleDays"))
         possible_time = extract_available_time(c)
-        impossible_days = (c.get("impossibleDays") or "").strip()
+        impossible_days = _s(c.get("impossibleDays"))
         contact = extract_contact(c)
-        offer = (c.get("offer") or "").strip()
+        offer = _s(c.get("offer"))
         apply_end = c.get("applyEndAt")
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
         business_guide = extract_business_guide(c)
@@ -949,11 +1261,11 @@ def main():
         detail = {}
         if cid and not rate_limited and (not possible_time or not contact or not business_guide):
             detail = get_detail(cid)
-            possible_days = possible_days or (detail.get("possibleDays") or "").strip()
+            possible_days = possible_days or _s(detail.get("possibleDays"))
             possible_time = possible_time or extract_available_time(detail)
-            impossible_days = impossible_days or (detail.get("impossibleDays") or "").strip()
+            impossible_days = impossible_days or _s(detail.get("impossibleDays"))
             contact = contact or extract_contact(detail)
-            offer = offer or (detail.get("offer") or "").strip()
+            offer = offer or _s(detail.get("offer"))
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
             business_guide = extract_business_guide(c, detail)
@@ -1017,4 +1329,23 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _exc:
+        # 예상 못 한 크래시도 조회 기록에 남긴다(비밀값·예외문구 제외).
+        print(f"예상 못 한 오류({type(_exc).__name__}) -> "
+              "parseStatus error 전송 시도", flush=True)
+        if WEBHOOK_URL and not _WEBHOOK_ATTEMPTED:
+            try:
+                if not PARSE_STARTED_AT:
+                    PARSE_STARTED_AT = (
+                        globals().get("kst_now") or
+                        globals().get("get_kst_now"))().strftime(
+                        "%Y-%m-%dT%H:%M:%S+09:00")
+                send_webhook(requests.Session(), [], [],
+                             status="error",
+                             reason=f"예상 못 한 오류 "
+                                    f"({type(_exc).__name__})")
+            except Exception:
+                pass
+        raise
