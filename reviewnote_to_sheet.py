@@ -24,7 +24,7 @@ MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 # 429 방지: 하루 2번만 허용한다(2026-12-20 재설계).
-# 평일 05:45/14:45, 주말 08:45/15:45 KST부터 10분 창만 허용한다.
+# 평일 05:45/14:45, 주말 08:45/15:45 KST부터 45분 창 허용한다.
 # 후보 수집(2026-12-20 추가): 공개 목록 API(/api/v2/campaigns) 최대
 # 2페이지(page=0,1), 간격 10초, 상세 접속 없이 목록 카드 정보만으로
 # 후보를 뽑는다. 체험시간은 확인 불가로 표시한다. 실패하면 그 회차
@@ -35,7 +35,7 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 제외 지역(종로·용산·연수 등)은 추천에도 넣지 않는다.
 REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (14, 45))
 REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (15, 45))
-REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 10
+REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 45
 # 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
 DEFAULT_MAX_DETAIL_CALLS = min(
     int(os.environ.get("REVIEWNOTE_DETAIL_LIMIT", "5").strip() or "5"), 5
@@ -60,6 +60,11 @@ def mark_stop(kind, reason):
 
 
 def parse_status_payload(status=None, reason="", counts=None):
+    # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
+    if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
+            and status in (None, "not_found"):
+        status = STOP_KIND
+        reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP_REQUESTS else "ok")
     return {
@@ -220,7 +225,7 @@ def format_date(iso_str):
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
         kst = dt.astimezone(timezone(timedelta(hours=9)))
-        return f"{kst.month}/{kst.day}"
+        return f"{kst.year:04d}-{kst.month:02d}-{kst.day:02d}"
     except Exception:
         return str(iso_str)[:10]
 
@@ -792,7 +797,14 @@ def main():
     PARSE_STARTED_AT = kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = is_reviewnote_schedule_allowed(kst_now)
     if not allowed:
-        print(f"리뷰노트 스케줄 실행 건너뜀 ({reason})", flush=True)
+        print(f"스케줄 실행 건너뜀 ({reason})", flush=True)
+        if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and WEBHOOK_URL:
+            try:
+                send_webhook(requests.Session(), [], [],
+                             status="skipped_window",
+                             reason=f"예약 실행이 허용 창을 벗어나 스킵: {reason}")
+            except Exception as exc:
+                print(f"스킵 기록 전송 실패: {type(exc).__name__}", flush=True)
         return
 
     if not WEBHOOK_URL:

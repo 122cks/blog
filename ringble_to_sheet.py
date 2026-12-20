@@ -11,7 +11,7 @@ parseStatus만 전송하고 중단한다.
 - 후보 기준: 블로그 방문형만(배송·재택·기자단·릴스·클립·인스타·유튜브 제외),
   지역(부천 원미구 제외·인천 연수/송도/강화/미추홀/남동/영종/검단 제외·
   서울 강서/영등포·김포·고양), 경쟁률 5:1 이상 또는 신청 300명 이상.
-- 실행 창: 평일 05:30·14:30 / 주말 08:30·15:30 KST부터 10분. 수동 검증은
+- 실행 창: 평일 05:30·14:30 / 주말 08:30·15:30 KST부터 45분. 수동 검증은
   RINGBLE_FORCE_RUN=1. candidateItems/parseStatus/appliedItems 전송,
   웹훅 전송 시 인증 헤더 제거.
 - 타임아웃 연결 15초·응답 90초, 30초 대기 후 1회 재시도.
@@ -35,7 +35,7 @@ PLATFORM_NAME = "링블"
 
 SCHEDULE_WEEKDAY_KST = ((5, 30), (14, 30))
 SCHEDULE_WEEKEND_KST = ((8, 30), (15, 30))
-SCHEDULE_WINDOW_MINUTES = 10
+SCHEDULE_WINDOW_MINUTES = 45
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
@@ -77,6 +77,11 @@ def mark_stop(kind, reason):
 
 
 def parse_status_payload(status=None, reason="", counts=None):
+    # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
+    if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
+            and status in (None, "not_found"):
+        status = STOP_KIND
+        reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
     return {
@@ -207,7 +212,12 @@ def fetch(session, url, label, allow_404=False):
         return ""
     for phrase in RESTRICTION_PHRASES:
         if phrase.lower() in res.text.lower():
-            mark_stop("restricted", f"{label} 제한/캡차 문구('{phrase}')")
+            _visible = re.sub(r"<(script|style)\\b[^>]*>.*?</\\1>", " ",
+                              res.text, flags=re.I | re.S)
+            _suspect = (" (스크립트 내 문구만 매칭, 오탐 의심)"
+                        if phrase.lower() not in _visible.lower() else "")
+            mark_stop("restricted",
+                      f"{label} 제한/캡차 문구('{phrase}'){_suspect}")
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
                   flush=True)
             return ""
@@ -278,16 +288,56 @@ def region_ok(text):
     return any(t in text for t in INCLUDE_TOKENS)
 
 
-def extract_deadline(text, keywords):
-    for kw in keywords:
-        m = re.search(kw + r"[^\d]{0,12}(\d{4})[-./](\d{1,2})[-./](\d{1,2})", text)
-        if m:
-            return f"{int(m.group(2))}/{int(m.group(3))}"
-        m = re.search(kw + r"[^\d]{0,12}(\d{1,2})[-./](\d{1,2})", text)
-        if m:
-            return f"{int(m.group(1))}/{int(m.group(2))}"
-    return ""
+def _fmt_deadline_date(y, m, d):
+    """연도가 있으면 ISO로 보존하고, 없으면 M/D로 둔다(앱스크립트가 연도 보정)."""
+    m, d = int(m), int(d)
+    if not (1 <= m <= 12 and 1 <= d <= 31):
+        return ""
+    if y:
+        y = int(y)
+        if y < 100:
+            y += 2000
+        return f"{y:04d}-{m:02d}-{d:02d}"
+    return f"{m}/{d}"
 
+
+def extract_deadline(text, keywords):
+    """키워드 뒤 구간에서 마감 날짜 추출.
+
+    - 기간 표기(신청기간 A ~ B)면 마지막 날짜 B가 마감이다.
+    - 연도가 표기돼 있으면 버리지 않고 ISO로 반환한다(연도 오류 방지).
+    - "12월 21일" 한글 표기도 지원한다.
+    """
+    text = text or ""
+    for kw in keywords:
+        for km in re.finditer(re.escape(kw), text):
+            seg = text[km.end():km.end() + 90].split("\n")[0]
+            # 다음 라벨(리뷰/신청 등)이 나오면 그 앞까지만 본다.
+            seg = re.split(r"리뷰\s*(마감|등록|기간)|후기\s*마감|신청\s*(마감|기간)|"
+                           r"모집\s*(마감|기간)", seg)[0] if "리뷰" not in kw \
+                and "후기" not in kw else seg
+            dates = list(re.finditer(
+                r"(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?",
+                seg))
+            dates = [d for d in dates
+                     if 1 <= int(d.group(2)) <= 12 and 1 <= int(d.group(3)) <= 31]
+            if not dates:
+                continue
+            # 키워드와 첫 날짜 사이가 너무 멀면 다른 항목 날짜일 수 있다.
+            if dates[0].start() > 25:
+                continue
+            last = dates[-1]
+            y = last.group(1)
+            if not y and len(dates) >= 2 and dates[0].group(1):
+                # 기간 끝 날짜에 연도가 없으면 시작 연도를 쓰되,
+                # 월이 거꾸로 가면(12월 -> 1월) 다음 해로 본다.
+                y = int(dates[0].group(1))
+                if y < 100:
+                    y += 2000
+                if int(last.group(2)) < int(dates[0].group(2)):
+                    y += 1
+            return _fmt_deadline_date(y, last.group(2), last.group(3))
+    return ""
 
 TIME_RANGE_RE = re.compile(
     r"(?:(월|화|수|목|금|토|일|매일|평일|주말)(?:\s*[~\-·,/]\s*"
@@ -359,7 +409,14 @@ def main():
     PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
     if not allowed:
-        print(f"{PLATFORM_NAME} 스케줄 실행 건너뜀 ({reason})", flush=True)
+        print(f"스케줄 실행 건너뜀 ({reason})", flush=True)
+        if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and WEBHOOK_URL:
+            try:
+                send_webhook(requests.Session(), [], [],
+                             status="skipped_window",
+                             reason=f"예약 실행이 허용 창을 벗어나 스킵: {reason}")
+            except Exception as exc:
+                print(f"스킵 기록 전송 실패: {type(exc).__name__}", flush=True)
         return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
@@ -367,7 +424,7 @@ def main():
     if not AUTH_RAW:
         print(f"{AUTH_ENV_NAME}가 설정되지 않아 건너뜁니다.", flush=True)
         send_webhook(requests.Session(), [], [], status="config_missing",
-                     reason=f"{AUTH_ENV_NAME} 미설정")
+                     reason=f"{AUTH_ENV_NAME} 미설정/빈값")
         return
     cookie = AUTH_RAW
     for prefix in ("cookie:", "Cookie:"):

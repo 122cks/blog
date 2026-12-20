@@ -14,6 +14,8 @@
  *      result.candidateAdded = parserResult.candidateAdded;
  *      result.candidateUpdated = parserResult.candidateUpdated;
  *      result.candidateSkipped = parserResult.candidateSkipped;
+ *      result.appliedMarked = parserResult.appliedMarked;
+ *      result.datesNormalized = parserResult.datesNormalized;
  *      result.parseStatusAppended = parserResult.parseStatusAppended;
  *      result.metricAdded = parserResult.metricAdded;
  *      result.metricUpdated = parserResult.metricUpdated;
@@ -97,6 +99,8 @@ function handleParserPayload_(data) {
     candidateAdded: 0,
     candidateUpdated: 0,
     candidateSkipped: 0,
+    appliedMarked: 0,
+    datesNormalized: 0,
     parseStatusAppended: 0,
     parseStatusDuplicate: 0,
     metricAdded: 0,
@@ -115,10 +119,12 @@ function handleParserPayload_(data) {
   if (!data || typeof data !== 'object') return result;
 
   var hasCandidates = Array.isArray(data.candidateItems);
+  var hasApplied = (Array.isArray(data.appliedItems) && data.appliedItems.length > 0) ||
+    (Array.isArray(data.removedAppliedIds) && data.removedAppliedIds.length > 0);
   var hasStatus = !!(data.parseStatus && typeof data.parseStatus === 'object');
   var hasMetrics = Array.isArray(data.metricItems) && data.metricItems.length > 0;
   var hasDetails = Array.isArray(data.detailItems) && data.detailItems.length > 0;
-  if (!hasCandidates && !hasStatus && !hasMetrics && !hasDetails) return result;
+  if (!hasCandidates && !hasStatus && !hasMetrics && !hasDetails && !hasApplied) return result;
 
   var lock = null;
   try {
@@ -136,6 +142,13 @@ function handleParserPayload_(data) {
       result.candidateUpdated = c.updated;
       result.candidateSkipped = c.skipped;
     }
+    if (hasApplied) {
+      // 신청 목록에 있는 캠페인은 후보 행을 '신청함'으로 표시해
+      // 다음 보고 리스트에 신청분이 남지 않게 한다.
+      result.appliedMarked = markParserApplied_(ss, data);
+    }
+    // 이미 시트에 굳은 과거 연도 마감(2026-01-12 등)도 쌍 보정으로 고친다.
+    result.datesNormalized = normalizeParserCandidateDates_(ss);
     if (hasMetrics || hasDetails) {
       var m = upsertParserMetrics_(ss,
         hasMetrics ? data.metricItems : [],
@@ -271,8 +284,9 @@ function parserMergeCandidateRow_(row, col, item) {
   set('모집인원', recruit);
   set('경쟁률', ratio === '' ? '' : Number(ratio).toFixed(1) + ':1');
   set('체험시간', parserText_(item.possibleTime));
-  set('신청 마감', parserDateOnly_(item.applyEndAt));
-  set('리뷰 마감', parserDateOnly_(item.reviewEndAt));
+  var pair = parserNormalizeDatePair_(item.applyEndAt, item.reviewEndAt);
+  set('신청 마감', pair[0]);
+  set('리뷰 마감', pair[1]);
   set('링크', parserText_(item.link));
   set('캠페인ID', parserText_(item.campaignId));
   set('가능 요일', parserText_(item.possibleDays));
@@ -735,7 +749,8 @@ function appendParserStatus_(ss, st, candidateResult) {
     auth_expired: '인증 만료 추정',
     restricted: '제한·캡차 신호',
     not_found: '신청 목록 주소 확인 불가',
-    config_missing: '설정 누락(비밀값 없음)',
+    config_missing: '설정 누락(비밀값 미설정/빈값)',
+    skipped_window: '예약 실행 창 벗어나 스킵',
     stopped: '중단',
     error: '오류'
   };
@@ -750,6 +765,8 @@ function appendParserStatus_(ss, st, candidateResult) {
     loginResult = '대조 불가(인증 만료 추정)';
   } else if (status === 'config_missing') {
     loginResult = '대조 불가(설정 누락)';
+  } else if (status === 'skipped_window') {
+    loginResult = '대조 불가(실행 창 스킵)';
   } else {
     loginResult = '대조 불가(중단)';
   }
@@ -826,6 +843,141 @@ function parserDateOnly_(v) {
   var s = parserText_(v);
   var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
   return m ? m[1] : s;
+}
+
+/* ---------------- 날짜 연도 보정 + 신청 반영 ----------------
+ * 파서가 연도를 버리고 M/D만 보내거나, 12월 신청·1월 리뷰에서
+ * 리뷰 마감이 올해 1월로 굳는 문제를 단일 관문에서 고친다.
+ * - M/D: 올해로 놓고 30일 넘게 과거면 내년
+ * - ISO인데 30일 넘게 과거이고 330일 이내면 연도 오류로 보고 +1년
+ * - 리뷰 마감 < 신청 마감이면 리뷰 마감 +1년 (최대 1회)
+ */
+function parserTodayKst_() {
+  var s = Utilities.formatDate(new Date(), PARSER_TZ_, 'yyyy-MM-dd');
+  var p = s.split('-');
+  return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+}
+
+function parserIsoDate_(y, m, d) {
+  if (m < 1 || m > 12 || d < 1 || d > 31) return '';
+  var dt = new Date(y, m - 1, d);
+  if (dt.getMonth() !== m - 1 || dt.getDate() !== d) return '';
+  return y + '-' + ('0' + m).slice(-2) + '-' + ('0' + d).slice(-2);
+}
+
+function parserNormalizeOneDate_(v, today) {
+  var s = parserDateOnly_(v);
+  if (!s) return '';
+  var iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    var y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+    var dt = new Date(y, m - 1, d);
+    var diffDays = Math.round((today - dt) / 86400000);
+    if (diffDays > 30 && diffDays < 330) y += 1;
+    return parserIsoDate_(y, m, d) || s;
+  }
+  var md = s.match(/^(\d{1,2})[./](\d{1,2})$/);
+  if (md) {
+    var yy = today.getFullYear();
+    var mm = Number(md[1]), dd = Number(md[2]);
+    var cand = new Date(yy, mm - 1, dd);
+    if (Math.round((today - cand) / 86400000) > 30) yy += 1;
+    return parserIsoDate_(yy, mm, dd) || s;
+  }
+  return s;
+}
+
+function parserNormalizeDatePair_(applyEnd, reviewEnd) {
+  var today = parserTodayKst_();
+  var a = parserNormalizeOneDate_(applyEnd, today);
+  var r = parserNormalizeOneDate_(reviewEnd, today);
+  var am = a.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  var rm = r.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (am && rm && r < a) {
+    var fixed = parserIsoDate_(Number(rm[1]) + 1, Number(rm[2]), Number(rm[3]));
+    // 보정 후 간격이 180일을 넘으면 날짜 자체가 의심스러워 그대로 둔다.
+    if (fixed && (new Date(fixed) - new Date(a)) / 86400000 <= 180) r = fixed;
+  }
+  return [a, r];
+}
+
+// 후보 상태 기존 행의 마감 연도 오류를 고친다(만료 행 제외).
+// 바뀐 셀 수를 돌려준다. 플랫폼 접속 없이 시트 안에서만 동작한다.
+function normalizeParserCandidateDates_(ss) {
+  var sheet = ss.getSheetByName(PARSER_CANDIDATE_SHEET_);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var headers = parserReadHeaders_(sheet);
+  var col = parserHeaderMap_(headers);
+  if (!('신청 마감' in col) || !('리뷰 마감' in col)) return 0;
+  var width = headers.length;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  var changed = 0;
+  rows.forEach(function (row, i) {
+    var status = '신청 상태' in col ? parserText_(row[col['신청 상태']]) : '';
+    if (status === '만료') return;
+    // 진짜 만료 행을 되살리지 않는다: 신청 마감이 30일 넘게 지났고
+    // 리뷰<신청 모순도 없으면 건드리지 않는다.
+    var curA = parserDateOnly_(row[col['신청 마감']]);
+    var curR = parserDateOnly_(row[col['리뷰 마감']]);
+    var today = parserTodayKst_();
+    if (/^\d{4}-/.test(curA) &&
+        (today - new Date(curA)) / 86400000 > 30 &&
+        !(curR && curR < curA)) return;
+    var pair = parserNormalizeDatePair_(
+      row[col['신청 마감']], row[col['리뷰 마감']]);
+    [['신청 마감', pair[0]], ['리뷰 마감', pair[1]]].forEach(function (kv) {
+      var cur = parserDateOnly_(row[col[kv[0]]]);
+      if (kv[1] && cur && cur !== kv[1]) {
+        sheet.getRange(i + 2, col[kv[0]] + 1).setValue(kv[1]);
+        changed++;
+      }
+    });
+  });
+  return changed;
+}
+
+// appliedItems/removedAppliedIds에 있는 후보 행을 '신청함'으로 표시한다.
+function markParserApplied_(ss, data) {
+  var sheet = ss.getSheetByName(PARSER_CANDIDATE_SHEET_);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var headers = parserReadHeaders_(sheet);
+  var col = parserHeaderMap_(headers);
+  if (!('신청 상태' in col)) return 0;
+  var width = headers.length;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  var index = {};
+  rows.forEach(function (row, i) {
+    parserRowKeys_(row, col).forEach(function (key) {
+      if (!(key in index)) index[key] = i;
+    });
+  });
+  var platform = data.parseStatus ? parserText_(data.parseStatus.platform) : '';
+  var keys = [];
+  (data.appliedItems || []).forEach(function (item) {
+    if (!item || typeof item !== 'object') return;
+    parserItemKeys_(parserText_(item.platform) || platform,
+      parserText_(item.campaignId), parserText_(item.link))
+      .forEach(function (k) { keys.push(k); });
+  });
+  (data.removedAppliedIds || []).forEach(function (id) {
+    if (platform && id) keys.push(platform + '|id:' + id);
+  });
+  var marked = 0;
+  var done = {};
+  keys.forEach(function (key) {
+    if (!(key in index) || done[index[key]]) return;
+    done[index[key]] = true;
+    var i = index[key];
+    if (parserText_(rows[i][col['신청 상태']]) !== '신청함') {
+      sheet.getRange(i + 2, col['신청 상태'] + 1).setValue('신청함');
+      marked++;
+    }
+    if ('신청목록 대조' in col &&
+        parserText_(rows[i][col['신청목록 대조']]) !== '대조 완료') {
+      sheet.getRange(i + 2, col['신청목록 대조'] + 1).setValue('대조 완료');
+    }
+  });
+  return marked;
 }
 
 function parserRoundLabel_(iso) {

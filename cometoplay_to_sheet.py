@@ -15,7 +15,7 @@
 - 후보 기준: 서울 강서·영등포, 부천(원미구 제외), 인천(연수·송도·
   강화·미추홀·남동·영종·검단 제외), 김포, 고양. 경쟁률 5:1 이상
   또는 신청 300명 이상, 방문형만(배송형·재택·기자단 제외).
-- 실행 창: 평일 07:00·16:00 / 주말 10:00·17:00 KST부터 10분.
+- 실행 창: 평일 07:00·16:00 / 주말 10:00·17:00 KST부터 45분.
   수동 검증은 COMETOPLAY_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(연결 타임아웃 등 중단 회차 포함).
 - 인증 실패·요청 실패·제한 문구 시 그 회차 중단, 재시도 없음.
@@ -36,10 +36,10 @@ APPLIED_URL = BASE_URL + "/review_wait_list.php"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("COMETOPLAY_AUTH", "").strip()
 
-# 실행 창(2026-12-20 재설계): 평일 07:00, 16:00 / 주말 10:00, 17:00 KST부터 10분
+# 실행 창(2026-12-20 재설계): 평일 07:00, 16:00 / 주말 10:00, 17:00 KST부터 45분
 SCHEDULE_WEEKDAY_KST = ((7, 0), (16, 0))
 SCHEDULE_WEEKEND_KST = ((10, 0), (17, 0))
-SCHEDULE_WINDOW_MINUTES = 10
+SCHEDULE_WINDOW_MINUTES = 45
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 10.0  # 서버 지연 배려: 요청 간격 여유 있게
@@ -77,6 +77,11 @@ def mark_stop(kind, reason):
 
 
 def parse_status_payload(status=None, reason="", counts=None):
+    # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
+    if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
+            and status in (None, "not_found"):
+        status = STOP_KIND
+        reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
     return {
@@ -356,7 +361,14 @@ def main():
     PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
     if not allowed:
-        print(f"놀러와 스케줄 실행 건너뜀 ({reason})", flush=True)
+        print(f"스케줄 실행 건너뜀 ({reason})", flush=True)
+        if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and WEBHOOK_URL:
+            try:
+                send_webhook(requests.Session(), [], [],
+                             status="skipped_window",
+                             reason=f"예약 실행이 허용 창을 벗어나 스킵: {reason}")
+            except Exception as exc:
+                print(f"스킵 기록 전송 실패: {type(exc).__name__}", flush=True)
         return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)

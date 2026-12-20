@@ -81,10 +81,10 @@ LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
 SEARCH_REGIONS = ([""] * len(LIST_URLS) if _env_urls
                   else DEFAULT_SEARCH_REGIONS[:len(LIST_URLS)])
 
-# 실행 창(2026-12-20 재설계): 평일 06:15, 15:15 / 주말 09:15, 16:15 KST부터 10분
+# 실행 창(2026-12-20 재설계): 평일 06:15, 15:15 / 주말 09:15, 16:15 KST부터 45분
 SCHEDULE_WEEKDAY_KST = ((6, 15), (15, 15))
 SCHEDULE_WEEKEND_KST = ((9, 15), (16, 15))
-SCHEDULE_WINDOW_MINUTES = 10
+SCHEDULE_WINDOW_MINUTES = 45
 MAX_DETAIL_CALLS = min(int(os.environ.get("GANGNAM_DETAIL_LIMIT", "5").strip() or "5"), 5)
 DETAIL_REQUEST_DELAY = 10.0
 LIST_PAGE_DELAY = 10.0
@@ -106,6 +106,11 @@ def mark_stop(kind, reason):
 
 
 def parse_status_payload(status=None, reason="", counts=None):
+    # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
+    if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
+            and status in (None, "not_found"):
+        status = STOP_KIND
+        reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP_REQUESTS else "ok")
     return {
@@ -208,7 +213,8 @@ def clean_text(raw):
     text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text,
                   flags=re.I | re.S)
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
-    text = re.sub(r"</p>|</div>|</li>|</tr>", "\n", text, flags=re.I)
+    text = re.sub(r"</p>|</div>|</li>|</tr>|</dt>|</dd>|</span>|</a>",
+                  "\n", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
@@ -324,14 +330,28 @@ _DETAIL_LINK_RE = re.compile(
 )
 
 
-def _class_text(page_html, class_name):
-    """class가 정확히 일치하는 첫 요소의 텍스트(목록·상세 공통 tit/sub_tit)."""
-    m = re.search(
-        r'<\w+\b[^>]*class=["\'][^"\']*\b' + re.escape(class_name) +
-        r'\b[^"\']*["\'][^>]*>(.*?)</\w+>',
-        page_html or "", re.I | re.S)
-    return clean_text(m.group(1)) if m else ""
 
+def _class_texts(page_html, class_name):
+    """class가 일치하는 모든 요소의 텍스트 목록.
+
+    중첩 태그(<p class="tit"><span>[부천]</span> 업체명</p>)에서
+    첫 닫는 태그에 잘리지 않게 같은 태그 닫힘까지 캡처한다.
+    """
+    cleaned = re.sub(r"<!--.*?-->", " ", page_html or "", flags=re.S)
+    out = []
+    for m in re.finditer(
+            r"<(\w+)\b[^>]*class=[\"'][^\"']*\b" + re.escape(class_name) +
+            r"\b[^\"']*[\"'][^>]*>(.*?)</\1>", cleaned, re.I | re.S):
+        txt = clean_text(m.group(2))
+        if txt:
+            out.append(txt)
+    return out
+
+
+def _class_text(page_html, class_name):
+    """class가 일치하는 첫 요소의 텍스트(목록·상세 공통 tit/sub_tit)."""
+    texts = _class_texts(page_html, class_name)
+    return texts[0] if texts else ""
 
 def store_name_of(title):
     """'[경기 김포] 여울지숲속캠핑장' -> '여울지숲속캠핑장'."""
@@ -357,6 +377,13 @@ def parse_campaign_links(page_html, page_url):
             continue
         href, cid = m.group(1), m.group(2)
         if cid in found:
+            prev = found[cid]
+            if not store_name_of(prev.get("cardTitle", "")):
+                prev["cardTitle"] = _class_text(block, "tit")
+            if not prev.get("cardBenefit"):
+                prev["cardBenefit"] = _class_text(block, "sub_tit")
+            if len(clean_text(block)) > len(prev.get("cardText", "")):
+                prev["cardText"] = clean_text(block)
             continue
         found[cid] = {
             "campaignId": cid,
@@ -397,16 +424,56 @@ def extract_counts(text):
     return applicants, recruit
 
 
-def extract_deadline(text, keywords):
-    for kw in keywords:
-        m = re.search(kw + r"[^\d]{0,10}(\d{4})[-./](\d{1,2})[-./](\d{1,2})", text)
-        if m:
-            return f"{int(m.group(2))}/{int(m.group(3))}"
-        m = re.search(kw + r"[^\d]{0,10}(\d{1,2})[-./](\d{1,2})", text)
-        if m:
-            return f"{int(m.group(1))}/{int(m.group(2))}"
-    return ""
+def _fmt_deadline_date(y, m, d):
+    """연도가 있으면 ISO로 보존하고, 없으면 M/D로 둔다(앱스크립트가 연도 보정)."""
+    m, d = int(m), int(d)
+    if not (1 <= m <= 12 and 1 <= d <= 31):
+        return ""
+    if y:
+        y = int(y)
+        if y < 100:
+            y += 2000
+        return f"{y:04d}-{m:02d}-{d:02d}"
+    return f"{m}/{d}"
 
+
+def extract_deadline(text, keywords):
+    """키워드 뒤 구간에서 마감 날짜 추출.
+
+    - 기간 표기(신청기간 A ~ B)면 마지막 날짜 B가 마감이다.
+    - 연도가 표기돼 있으면 버리지 않고 ISO로 반환한다(연도 오류 방지).
+    - "12월 21일" 한글 표기도 지원한다.
+    """
+    text = text or ""
+    for kw in keywords:
+        for km in re.finditer(re.escape(kw), text):
+            seg = text[km.end():km.end() + 90].split("\n")[0]
+            # 다음 라벨(리뷰/신청 등)이 나오면 그 앞까지만 본다.
+            seg = re.split(r"리뷰\s*(마감|등록|기간)|후기\s*마감|신청\s*(마감|기간)|"
+                           r"모집\s*(마감|기간)", seg)[0] if "리뷰" not in kw \
+                and "후기" not in kw else seg
+            dates = list(re.finditer(
+                r"(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?",
+                seg))
+            dates = [d for d in dates
+                     if 1 <= int(d.group(2)) <= 12 and 1 <= int(d.group(3)) <= 31]
+            if not dates:
+                continue
+            # 키워드와 첫 날짜 사이가 너무 멀면 다른 항목 날짜일 수 있다.
+            if dates[0].start() > 25:
+                continue
+            last = dates[-1]
+            y = last.group(1)
+            if not y and len(dates) >= 2 and dates[0].group(1):
+                # 기간 끝 날짜에 연도가 없으면 시작 연도를 쓰되,
+                # 월이 거꾸로 가면(12월 -> 1월) 다음 해로 본다.
+                y = int(dates[0].group(1))
+                if y < 100:
+                    y += 2000
+                if int(last.group(2)) < int(dates[0].group(2)):
+                    y += 1
+            return _fmt_deadline_date(y, last.group(2), last.group(3))
+    return ""
 
 def region_of(text):
     for region in INCLUDE_REGIONS:
@@ -477,7 +544,9 @@ def title_of(card_text):
     # 마감임박 등)이 먼저 와도 제목 줄을 우선한다.
     for line in lines:
         if re.match(r"^\[[^\]]{1,30}\]\s*\S", line):
-            return store_name_of(line)
+            name = store_name_of(line)
+            if name:
+                return name
     for line in lines:
         if line in ("방문형", "배송형", "Blog", "blog") or \
                 re.fullmatch(r"D[-+]\d+", line) or \
@@ -485,7 +554,9 @@ def title_of(card_text):
             continue
         if "신청" in line and "모집" in line:
             continue
-        return store_name_of(line)
+        name = store_name_of(line)
+        if name:
+            return name
     return ""
 
 
@@ -551,13 +622,21 @@ def _section_text(detail_html, label):
 
 
 def _period_end(period_text):
-    """'12.15 ~ 12.21' -> '12/21', '12.22' -> '12/22' (기간의 끝 날짜)."""
-    dates = re.findall(r"(\d{1,2})[./](\d{1,2})", period_text or "")
+    """기간 표기의 끝 날짜. 연도가 있으면 ISO로 보존하고,
+    끝 날짜에만 연도가 없으면 시작 연도(12월->1월이면 +1년)를 쓴다."""
+    dates = [(y, int(m), int(d)) for y, m, d in re.findall(
+        r"(?:(\d{2,4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?",
+        period_text or "")
+        if 1 <= int(m) <= 12 and 1 <= int(d) <= 31]
     if not dates:
         return ""
-    month, day = dates[-1]
-    return f"{int(month)}/{int(day)}"
-
+    y2, m2, d2 = dates[-1]
+    y = y2 or (dates[0][0] if len(dates) >= 2 else "")
+    if y:
+        y = int(y) + (2000 if int(y) < 100 else 0)
+        if not y2 and len(dates) >= 2 and m2 < dates[0][1]:
+            y += 1
+    return _fmt_deadline_date(y, m2, d2)
 
 def extract_possible_time(detail_text):
     """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열)."""
@@ -596,7 +675,16 @@ def extract_detail_fields(detail_html, card=None):
     """
     card = card or {}
     detail_text = clean_text(detail_html)
-    title = _class_text(detail_html, "tit") or card.get("cardTitle", "")
+    title = ""
+    for cand in (_class_texts(detail_html, "tit")
+                 + [card.get("cardTitle", "")]):
+        if store_name_of(cand):
+            title = cand
+            break
+    if not title:
+        og = re.search(r'property=["\']og:title["\'][^>]*content=["\']([^"\']+)',
+                       detail_html or "", re.I)
+        title = html.unescape(og.group(1)) if og else ""
     benefit = _class_text(detail_html, "sub_tit") or card.get("cardBenefit", "")
     if not benefit:
         benefit = _section_text(detail_html, "제공내역").splitlines()[0] \
@@ -868,7 +956,14 @@ def main():
     PARSE_STARTED_AT = kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = is_schedule_allowed(kst_now)
     if not allowed:
-        print(f"강남맛집 스케줄 실행 건너뜀 ({reason})", flush=True)
+        print(f"스케줄 실행 건너뜀 ({reason})", flush=True)
+        if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and WEBHOOK_URL:
+            try:
+                send_webhook(requests.Session(), [], [],
+                             status="skipped_window",
+                             reason=f"예약 실행이 허용 창을 벗어나 스킵: {reason}")
+            except Exception as exc:
+                print(f"스킵 기록 전송 실패: {type(exc).__name__}", flush=True)
         return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
