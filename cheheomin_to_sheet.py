@@ -26,6 +26,7 @@
 - 실패·제한 신호 시 그 회차 중단, 재시도 없음.
 """
 import html
+import json
 import os
 import re
 import time
@@ -274,12 +275,54 @@ def parse_cards(page):
     return out
 
 
+def parse_applied_fallback(page):
+    """마이페이지가 Next.js 렌더링이라 href 카드가 없을 때의 보완 추출.
+
+    __NEXT_DATA__ JSON과 RSC(self.__next_f) 이스케이프 문자열을 풀어
+    캠페인 ID·제목을 찾는다. 추가 접속 없이 이미 받은 HTML만 쓴다.
+    (2026-12-20: 신청 1건인데 카드 0건으로 잡힌 문제)
+    """
+    texts = [page or ""]
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+                  page or "", re.S)
+    if m:
+        texts.append(m.group(1))
+    # RSC 페이로드는 \" 이스케이프된 JSON 문자열로 들어온다.
+    try:
+        texts.append(json.loads('"' + (page or "").replace('"', '\\"') + '"')
+                     if False else (page or "").replace('\\"', '"')
+                     .replace("\\/", "/"))
+    except Exception:
+        pass
+    out, seen = [], set()
+    for text in texts:
+        for mm in re.finditer(r"/campaign/(visit|delivery|takeout|press|etc)/(\d+)", text):
+            cid = mm.group(2)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            inner = text[max(0, mm.start() - 1200):mm.start() + 2500]
+            out.append(card_dict(f"{BASE_URL}/campaign/{mm.group(1)}/{cid}",
+                                 mm.group(1), cid, inner))
+        # JSON 객체 형태: "id":17722 ... "title":"[서울 강서구] ..."
+        for mm in re.finditer(
+                r'"(?:campaignId|id)"\s*:\s*(\d{3,})[^}]{0,600}?'
+                r'"(?:title|name|storeName)"\s*:\s*"([^"]{2,80})"', text):
+            cid, title = mm.group(1), mm.group(2)
+            if cid in seen or "[" not in title:
+                continue
+            seen.add(cid)
+            out.append(card_dict(f"{BASE_URL}/campaign/visit/{cid}",
+                                 "visit", cid, title))
+    return out
+
+
 def card_dict(link, ctype, cid, inner):
     text = clean(inner)
     # 제목: [지역] 업체명 형태 우선
-    title_m = re.search(r"\[([^\]]{1,30})\]\s*([^\n]{1,60})", text)
+    title_m = re.search(r"\[([^\]]{1,30})\]\s*([^\n\"}]{1,60})", text)
     region = title_m.group(1).strip() if title_m else ""
-    name = title_m.group(2).strip() if title_m else ""
+    name = title_m.group(2).strip().rstrip("\\ ").strip() if title_m else ""
     if not name:
         for line in text.splitlines():
             if len(line) >= 2 and not re.fullmatch(r"[\d,./:~\- ]+", line):
@@ -590,11 +633,17 @@ def main():
                      counts={"detailCalls": 0})
         return
     applied_cards = parse_cards(page)
+    if not applied_cards:
+        applied_cards = parse_applied_fallback(page)
+        if applied_cards:
+            print(f"신청 목록 JSON/RSC 보완 추출 {len(applied_cards)}건",
+                  flush=True)
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
     if not applied_cards:
-        print("신청 목록 카드 0건: 실제 신청 0건으로 확인된 상태와 일치 "
-              "(2026-12-19 확인). 인증은 통과한 것으로 봅니다.", flush=True)
+        print("신청 목록 카드 0건: HTML·JSON 모두에서 못 찾음. 실제 0건인지 "
+              "렌더링 누락인지 구분 불가라 신청목록 확인불가로 기록합니다.",
+              flush=True)
 
     applied_items = []
     for c in applied_cards:
@@ -728,17 +777,24 @@ def main():
               f"모집 {c['recruit']}명 {c['applicants'] / c['recruit']:.1f}대1 {c['link']}",
               flush=True)
 
+    applied_verified = bool(applied_cards)
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("experience_time", ""),
             apply_end=c.get("apply_end", ""),
-            review_end=c.get("review_deadline", "") or c.get("review_end", ""))
+            review_end=c.get("review_deadline", "") or c.get("review_end", ""),
+            applied_checked=applied_verified)
         for c in ordered]
     metric_items = fetch_profile_metric(session, now) if not STOP else []
     send_webhook(session, applied_items, candidate_items,
+                 status=None if applied_verified else "applied_unverified",
+                 reason="" if applied_verified else
+                 "신청 목록 카드 0건(HTML·JSON 모두): 실제 0건인지 렌더링 "
+                 "누락인지 구분 불가, 신청목록 확인불가",
                  metric_items=metric_items,
                  counts={"detailCalls": detail_calls,
-                         "searchCalls": search_calls})
+                         "searchCalls": search_calls,
+                         "appliedChecked": 1 if applied_verified else 0})
 
 
 if __name__ == "__main__":

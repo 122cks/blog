@@ -31,7 +31,7 @@ AUTH_RAW = os.environ.get("MRBLOG_AUTH", "").strip()
 # 실행 창(2026-12-20 재설계): 평일 06:00, 15:00 / 주말 09:00, 16:00 KST부터 45분
 SCHEDULE_WEEKDAY_KST = ((6, 0), (15, 0))
 SCHEDULE_WEEKEND_KST = ((9, 0), (16, 0))
-SCHEDULE_WINDOW_MINUTES = 45
+SCHEDULE_WINDOW_MINUTES = 75  # GitHub 스케줄 지연이 커서 45분 창을 넘겨 기록 없이 누락된 사례(2026-12-20) 대응
 SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게

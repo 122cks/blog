@@ -281,15 +281,19 @@ def is_login_page(page_html):
     text = page_html or ""
     has_password = bool(re.search(r'type=["\']password["\']', text, re.I))
     has_applied_mark = any(
-        mark in text for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인")
+        mark in text for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인",
+                                  "마이페이지", "로그아웃", "신청내역")
     )
     return has_password and "로그인" in text and not has_applied_mark
 
 
 def has_applied_mark(page_html):
+    # 로그아웃·마이페이지 표시는 로그인 상태 증거다. 신청 0건이어도
+    # 인증 통과로 봐야 not_found로 오판하지 않는다(2026-12-20).
     return any(
         mark in (page_html or "")
-        for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인", "진행중인 캠페인")
+        for mark in ("나의 캠페인", "신청한 캠페인", "선정된 캠페인", "진행중인 캠페인",
+                     "마이페이지", "로그아웃", "신청내역", "내 캠페인")
     )
 
 
@@ -1151,9 +1155,16 @@ def main():
           f"(상세조회 {detail_calls}회, 인증 상태={auth_state}). "
           "시트 웹훅 전송 중...", flush=True)
     # 후보 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
+    # 인증 미통과를 status=ok로 덮지 않는다. 조회 기록에 사유가 남아야
+    # 신청 0건 대조로 오인하지 않는다(2026-12-20 not_found 사례).
     send_webhook(session, applied_items, candidate_items,
+                 status=None if auth_state == "ok" else auth_state,
+                 reason="" if auth_state == "ok" else
+                 f"신청 목록 인증 미통과({auth_state}): 신청목록 확인불가, "
+                 "GANGNAM_AUTH 쿠키 갱신 필요 가능",
                  counts={"detailCalls": detail_calls,
-                         "authState": auth_state})
+                         "authState": auth_state,
+                         "appliedChecked": 1 if auth_state == "ok" else 0})
 
 
 if __name__ == "__main__":
