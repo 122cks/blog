@@ -431,7 +431,11 @@ def clean(raw):
     txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
     txt = re.sub(r"</p>|</div>|</li>|</tr>|</a>|</span>", "\n", txt, flags=re.I)
     txt = re.sub(r"<[^>]+>", " ", txt)
-    txt = html.unescape(txt).replace("\u00a0", " ").replace(
+    txt = html.unescape(txt)
+    # &lt;a class=...&gt;처럼 이스케이프된 태그는 unescape 뒤에야
+    # 태그 모양이 되므로 한 번 더 제거한다(츄블 제목 깨짐 방지).
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = txt.replace("\u00a0", " ").replace(
         "\u3000", " ").replace("\u200b", "").replace("\ufeff", "")
     lines = [re.sub(r"[ \t]+", " ", l).strip() for l in txt.splitlines()]
     return "\n".join(l for l in lines if l).strip()
@@ -609,6 +613,8 @@ def card_dict(link, cid, inner):
                 continue
             if re.fullmatch(r"D\s*-\s*\d+|D-?day|오늘마감", line, re.I):
                 continue
+            if line.startswith("<") or "class=" in line or "href=" in line:
+                continue  # 태그 조각은 업체명이 아니다
             if any(line.startswith(s) or line == s for s in skip):
                 continue
             if "·" in line and len(line) <= 20:
