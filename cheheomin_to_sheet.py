@@ -618,9 +618,15 @@ def _decode_escapes(text):
     표식을 못 읽는다. 이미 받은 HTML만 변환한다(추가 접속 없음).
     """
     t = text or ""
+    # 이중 이스케이프(\\uXXXX·\\/·\\")를 한 겹 먼저 푼다.
+    # RSC flight 문자열 안에 다시 이스케이프된 페이로드가 오면
+    # 한 번만 풀어서는 제목·상태 표식이 깨진 채 남는다.
+    t = t.replace("\\\\u", "\\u").replace("\\\\/", "\\/") \
+        .replace('\\\\"', '\\"')
     t = re.sub(r"\\u([0-9a-fA-F]{4})",
                lambda m: chr(int(m.group(1), 16)), t)
-    return t.replace("\\/", "/").replace('\\"', '"')
+    return t.replace("\\/", "/").replace('\\"', '"') \
+        .replace("\\n", "\n")
 
 
 def parse_applied_fallback(page):
@@ -651,28 +657,117 @@ def parse_applied_fallback(page):
             out.append(card_dict(f"{BASE_URL}/campaign/{mm.group(1)}/{cid}",
                                  mm.group(1), cid, inner))
         # JSON 객체 형태: "id":17722 ... "title":"[서울 강서구] ..."
+        # 대괄호 지역이 없는 제목은 상태 필드가 명시된 경우에만
+        # 인정한다. 추천 캠페인 JSON을 신청 카드로 오인해 가짜
+        # 신청 행을 만들지 않기 위함이다(fail-closed).
         for mm in re.finditer(
-                r'"(?:campaignId|id)"\s*:\s*(\d{3,})[^}]{0,600}?'
+                r'"(?:campaignId|id)"\s*:\s*"?(\d{3,})"?[^}]{0,600}?'
                 r'"(?:title|name|storeName)"\s*:\s*"([^"]{2,80})"', text):
             cid, title = mm.group(1), mm.group(2)
-            if cid in seen or "[" not in title:
+            if cid in seen:
+                continue
+            window = _json_object_window(text, mm)
+            label = _json_status_label(window)
+            if "[" not in title and not label:
                 continue
             seen.add(cid)
+            inner = title + ("\n" + label if label else "")
             out.append(card_dict(f"{BASE_URL}/campaign/visit/{cid}",
-                                 "visit", cid, title))
+                                 "visit", cid, inner))
+        # 역순 JSON: "title":"..." ... "campaignId":17722 (상태 필드 필수)
+        for mm in re.finditer(
+                r'"(?:title|name|storeName)"\s*:\s*"([^"]{2,80})"'
+                r'[^}]{0,600}?"(?:campaignId|id)"\s*:\s*"?(\d{3,})"?',
+                text):
+            title, cid = mm.group(1), mm.group(2)
+            if cid in seen:
+                continue
+            window = _json_object_window(text, mm)
+            label = _json_status_label(window)
+            if "[" not in title and not label:
+                continue
+            seen.add(cid)
+            inner = title + ("\n" + label if label else "")
+            out.append(card_dict(f"{BASE_URL}/campaign/visit/{cid}",
+                                 "visit", cid, inner))
     return out
+
+
+def _json_object_window(text, mm):
+    """매칭을 감싼 JSON 객체 구간만 반환(옆 객체 상태 오인 방지)."""
+    start = text.rfind("{", 0, mm.start())
+    if start < 0 or mm.start() - start > 900:
+        start = max(0, mm.start() - 300)
+    end = text.find("}", mm.end())
+    if end < 0 or end - mm.end() > 900:
+        end = mm.end() + 600
+    return text[start:end + 1]
+
+
+_JSON_STATUS_CODES = {
+    "PENDING": "신청중", "APPLIED": "신청중", "APPLYING": "신청중",
+    "SELECTED": "선정", "WINNER": "선정", "APPROVED": "선정",
+    "REJECTED": "미선정", "NOT_SELECTED": "미선정",
+    "COMPLETED": "등록완료", "REVIEW_COMPLETED": "등록완료",
+    "CANCELED": "취소", "CANCELLED": "취소",
+}
+
+
+def _json_status_label(window):
+    """JSON 상태 필드(status/state/applyStatus 등)의 값만 상태로 인정.
+
+    본문 속 '신청중' 같은 일반 문구(신청자수 표기 등)는 인정하지
+    않는다. 한글 상태값과 알려진 영문 코드만 매핑한다.
+    """
+    m = re.search(
+        r'"(?:status|state|applyStatus|applicationStatus|'
+        r'campaignStatus|progressStatus)"\s*:\s*"([^"]{1,30})"',
+        window or "")
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    if raw in _STATUS_LABELS:
+        return raw
+    return _JSON_STATUS_CODES.get(raw.upper(), "")
 
 
 def card_dict(link, ctype, cid, inner):
     text = clean(inner)
-    # 제목: [지역] 업체명 형태 우선
-    title_m = re.search(r"\[([^\]]{1,30})\]\s*([^\n\"}]{1,60})", text)
+    # 제목: [지역] 업체명 형태 우선. RSC 청크 접두([1,"...) 같은
+    # 숫자·따옴표 bracket은 지역이 아니므로 건너뛰고, 구/시/동이
+    # 든 지역 bracket을 먼저 고른다.
+    # 겹친 bracket([1,"[서울 강서구] ...)도 놓치지 않게 '[' 위치마다 시도
+    title_cands = []
+    for _pos in (mm.start() for mm in re.finditer(r"\[", text)):
+        _cand = re.match(r"\[([^\]]{1,30})\]\s*([^\n\"}]{1,60})",
+                         text[_pos:])
+        if _cand:
+            title_cands.append(_cand)
+    title_m = None
+    for cand in title_cands:
+        reg = cand.group(1).strip()
+        if re.search(r'[",]', reg) or re.fullmatch(r"[\d, ]+", reg):
+            continue
+        if re.search(r"(구|시|군|동|읍|면)$", reg) or \
+                any(t in reg for t in INCLUDE_TOKENS):
+            title_m = cand
+            break
+    if title_m is None:
+        for cand in title_cands:
+            reg = cand.group(1).strip()
+            if not re.search(r'[",]', reg) and \
+                    not re.fullmatch(r"[\d, ]+", reg):
+                title_m = cand
+                break
     region = title_m.group(1).strip() if title_m else ""
     if region in ("블로그", "방문형", "배송형", "기자단", "인스타",
                   "릴스", "클립", "유튜브", "맛집", "카페", "뷰티",
                   "생활", "제품", "서비스"):
         region = ""  # 유형/카테고리 bracket은 지역이 아니다
     name = title_m.group(2).strip().rstrip("\\ ").strip() if title_m else ""
+    # RSC 원문에서 링크·상태 토큰이 업체명 뒤에 붙어 오면 잘라낸다.
+    name = re.split(r"\s+/campaign/|\s+\[?(?:신청중|선정|미선정|등록완료)\]?$",
+                    name)[0].strip()
     if not name:
         for line in text.splitlines():
             if len(line) >= 2 and not re.fullmatch(r"[\d,./:~\- ]+", line):
@@ -888,6 +983,65 @@ def _applied_status_reason(counts, applied_items):
 # 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
 # 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정", "종료"}
+
+
+def _applied_diag(page, cards, path, final_path):
+    """신청 목록 응답 1건의 진단 문자열과 구분 근거 플래그.
+
+    추가 접속 없이 이미 받은 HTML만 본다. 비밀값·개인정보는
+    남기지 않고 표식 유무·API 경로 템플릿·해시 앞자리만 기록한다.
+    2026-12-21 22:48: 두 경로 모두 카드0·제목표식없음·내비없음·
+    RSC있음·html 27955자로 동일해, 경로 문제가 아니라 비로그인
+    셸인지 클라이언트 렌더링 셸(API 필요)인지 구분이 안 됐다.
+    로그인표식·API힌트·해시 동일 여부로 다음 회차에 좁힌다.
+    """
+    import hashlib
+    decoded = _decode_escapes(page or "")
+    specific = ("신청한 캠페인", "신청현황", "참여내역", "신청내역",
+                "내 캠페인", "참여중 캠페인", "선정된 캠페인")
+    nav_markers = ("마이페이지", "로그아웃", "내 정보", "마이 페이지")
+    login_markers = ("로그인하기", "로그인", "카카오로 시작",
+                     "네이버로 시작", "소셜 로그인", "간편 로그인")
+    # 로그아웃만 있고 로그인이 없는 정상 내비를 로그인으로 오인하지
+    # 않도록, 로그인 표식은 로그아웃을 지운 뒤에 찾는다.
+    login_text = decoded.replace("로그아웃", "")
+    has_title = any(m in decoded for m in specific)
+    has_nav = any(m in decoded for m in nav_markers)
+    has_login = any(m in login_text for m in login_markers)
+    has_empty = any(m in decoded for m in APPLIED_EMPTY_MARKERS)
+    status_found = [m for m in ("신청중", "선정", "미선정", "등록완료")
+                    if m in decoded]
+    api_paths = []
+    for m in re.finditer(r"/api/[A-Za-z0-9_\-./]+", decoded):
+        templ = re.sub(r"/\d+", "/{id}", m.group(0)).rstrip(".")
+        if templ not in api_paths:
+            api_paths.append(templ)
+        if len(api_paths) >= 5:
+            break
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", page or "",
+                        re.I | re.S)
+    title_text = clean(title_m.group(1)) if title_m else ""
+    title_kw = [k for k in ("체험인", "마이페이지", "로그인", "신청")
+                if k in title_text]
+    digest = hashlib.sha256((page or "").encode("utf-8", "ignore")) \
+        .hexdigest()[:8]
+    text = (
+        f"{path}→{final_path} 카드={len(cards)} "
+        f"제목표식={'있음' if has_title else '없음'} "
+        f"내비={'있음' if has_nav else '없음'} "
+        f"로그인표식={'있음' if has_login else '없음'} "
+        f"빈목록={'있음' if has_empty else '없음'} "
+        f"상태표식={','.join(status_found) if status_found else '없음'} "
+        f"campaign링크={decoded.count('/campaign/')} "
+        f"api힌트={','.join(api_paths) if api_paths else '없음'} "
+        f"login경로={'있음' if '/login' in decoded else '없음'} "
+        f"title키워드={','.join(title_kw) if title_kw else '없음'} "
+        f"RSC={'있음' if '__next_f' in (page or '') or '__NEXT_DATA__' in (page or '') else '없음'}"
+        f"({(page or '').count('__next_f')}) "
+        f"html={len(page or '')}자 해시={digest}")
+    info = {"login": has_login, "nav": has_nav, "title": has_title,
+            "empty": has_empty, "api": api_paths, "hash": digest}
+    return text, info
 
 
 def applied_page_evidence(page, cards, requested_path=""):
@@ -1196,6 +1350,27 @@ def fetch_profile_metric(session, now):
     return [item]
 
 
+def _applied_unverified_hint(infos):
+    """진단 플래그로 인증/구조 중 어느 쪽인지 힌트만 붙인다(단정 금지)."""
+    if not infos:
+        return ""
+    same_hash = len(infos) > 1 and len({i["hash"] for i in infos}) == 1
+    any_login = any(i["login"] for i in infos)
+    any_nav = any(i["nav"] for i in infos)
+    any_api = any(i["api"] for i in infos)
+    parts = []
+    if same_hash:
+        parts.append("두 경로 응답 동일(쿼리 무시 셸)")
+    if any_login and not any_nav:
+        parts.append("로그인표식만 있음→비로그인/인증 만료 셸 의심")
+    elif not any_login and not any_nav:
+        parts.append("로그인·내비 모두 없음→클라이언트 렌더링 셸"
+                     "(신청 목록 API 필요) 의심")
+    if any_api:
+        parts.append("api힌트 경로가 신청 목록 API인지 확인 필요")
+    return (" / 판정힌트: " + "; ".join(parts)) if parts else ""
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1234,6 +1409,7 @@ def main():
     applied_cards = []
     applied_checked = False
     applied_diag = []
+    applied_diag_info = []
     for path in APPLIED_PATH_CANDIDATES:
         page = fetch(session, BASE_URL + path, f"신청 목록({path})", allow_404=True)
         if STOP:
@@ -1246,13 +1422,9 @@ def main():
             cards = parse_applied_fallback(page)
         from urllib.parse import urlsplit as _usplit
         _final = _usplit(LAST_FINAL_URL or "").path or "?"
-        _decoded = _decode_escapes(page)
-        applied_diag.append(
-            f"{path}→{_final} 카드={len(cards)} "
-            f"제목표식={'있음' if any(m in _decoded for m in ('신청한 캠페인', '신청현황', '참여내역')) else '없음'} "
-            f"내비={'있음' if any(m in _decoded for m in ('마이페이지', '로그아웃')) else '없음'} "
-            f"RSC={'있음' if '__next_f' in page or '__NEXT_DATA__' in page else '없음'} "
-            f"html={len(page)}자")
+        _diag_text, _diag_info = _applied_diag(page, cards, path, _final)
+        applied_diag.append(_diag_text)
+        applied_diag_info.append(_diag_info)
         if applied_page_evidence(page, cards, path):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
@@ -1441,7 +1613,8 @@ def main():
                  status=None if applied_verified else "applied_unverified",
                  reason=_applied_status_reason(status_counts, applied_items) if applied_verified else
                  "신청 목록 근거 확인 불가: 실제 0건인지 렌더링 누락인지 "
-                 "구분 불가, 신청목록 확인불가: " + "; ".join(applied_diag),
+                 "구분 불가, 신청목록 확인불가: " + "; ".join(applied_diag)
+                 + _applied_unverified_hint(applied_diag_info),
                  metric_items=metric_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
