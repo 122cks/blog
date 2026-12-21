@@ -709,8 +709,8 @@ def extract_deadline(text, keywords):
     return ""
 
 TIME_RANGE_RE = re.compile(
-    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)"
-    r"(?:\s*[~\-·,/]\s*(월|화|수|목|금|토|일))?\s*)?"
+    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)(?:요일)?"
+    r"(?:\s*[~\-·,/]\s*(월|화|수|목|금|토|일)(?:요일)?)?\s*)?"
     r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)"
     r"\s*[~\-–—]\s*"
     r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)")
@@ -784,7 +784,27 @@ def extract_experience_time(text):
             if day and day2:
                 day = f"{day}~{day2}"
             rng = f"{h1:02d}:{minute1:02d}~{h2:02d}:{minute2:02d}"
-            return f"{day} {rng}".strip()
+            first = f"{day} {rng}".strip()
+            # 같은 줄의 추가 시간대(예: 12~14시, 17~19시 / 평일·토 분리)도 붙인다.
+            extras = []
+            for m2 in TIME_RANGE_RE.finditer(cand, m.end()):
+                d1, d2 = m2.group(1) or "", m2.group(2) or ""
+                hh1, hh2 = int(m2.group(4)), int(m2.group(8))
+                if hh1 > 24 or hh2 > 24:
+                    continue
+                mm1 = 30 if m2.group(6) else int(m2.group(5) or 0)
+                mm2 = 30 if m2.group(10) else int(m2.group(9) or 0)
+                dd = f"{d1}~{d2}" if d1 and d2 else d1
+                extras.append(
+                    f"{dd} {hh1:02d}:{mm1:02d}~{hh2:02d}:{mm2:02d}".strip())
+            result = ", ".join([first] + extras)
+            # 휴무일/체험불가 요일을 함께 남긴다(예: 일요일 체험불가).
+            for ln in lines:
+                hm = re.search(r"휴무일\s*[:：]?\s*([^\n]{2,40})", ln)
+                if hm and "연중무휴" not in hm.group(1):
+                    result += f" (휴무: {hm.group(1).strip()})"
+                    break
+            return result
     return ""
 
 
@@ -925,9 +945,32 @@ def extract_contact_detail(text):
     return ""
 
 
+
+def extract_detail_counts(text):
+    """상세 상단의 '신청수 / 모집수명'을 뽑는다(목록 카드 수보다 우선).
+
+    리뷰정보 이전 구간에서 처음 나오는 'N / M명'만 본다. 다른
+    캠페인 추천 카드의 숫자를 집지 않기 위해서다.
+    """
+    head = (text or "").split("리뷰정보")[0]
+    m = re.search(r"([\d,]+)\s*/\s*([\d,]+)\s*명", head)
+    if not m:
+        return None, None
+    return (int(m.group(1).replace(",", "")),
+            int(m.group(2).replace(",", "")))
+
+
 def enrich_card_from_detail(c, text):
     """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
     c["offer"] = extract_offer_v2(text, c.get("offer", ""))
+    # 상세 신청/모집 수가 목록 카드와 다르면 상세를 따른다.
+    _da, _dr = extract_detail_counts(text)
+    if _da is not None and _dr:
+        c["applicants"], c["recruit"] = _da, _dr
+    # 상세 체험시간은 목록 추정보다 우선한다(요일 오독 방지).
+    _dt = extract_experience_time(text)
+    if _dt:
+        c["experience_time"] = _dt
     if not c.get("experience_time"):
         c["experience_time"] = (extract_experience_time(text)
                                 or extract_experience_time(c["text"]))
@@ -1401,46 +1444,43 @@ def main():
         print(f"지역 검색 {label}: 카드 {len(cards)}건, "
               f"기준 통과 신규 {kept}건", flush=True)
 
-    # 3단계: 신규 후보 상세 최대 8건 (체험 시간·마감 확인)
+    # 3단계: 보고 후보 상세 최대 8건 (제공·체험시간·마감 확인)
+    # 보고에 오르는 후보(경쟁률 5:1 이상)를 우선 확인한다. 제공이
+    # 비었거나 체험시간·마감이 없는 후보를 먼저, 그다음 경쟁률 순으로
+    # 연다. 신청내역 빈칸 보완이 후보 슬롯을 먼저 가져가지 않는다.
+    # (상세 상한 8건·간격 8초는 그대로, 추가 요청 없음)
     ordered = sorted(candidates.values(),
                      key=lambda c: -(c["applicants"] / c["recruit"]))
-    # 상세 8슬롯 배분: 매 회차 같은 상위 8건만 열어 9위 이하가
-    # 영원히 빈칸이 되는 문제를 막는다. 상위 5건은 제공 빈칸·경쟁률
-    # 우선 고정, 나머지 3건은 날짜 기반 로테이션으로 돌려가며 연다.
-    # (상세 횟수·간격은 그대로, 추가 요청 없음)
+
     def _ratio(c):
         return c["applicants"] / c["recruit"] if c["recruit"] else 0
-    head = sorted(ordered, key=lambda c: (bool(c.get("offer")), -_ratio(c)))[:5]
-    rest = [c for c in ordered if c not in head]
-    today = kst_now().strftime("%Y-%m-%d")
-    rest.sort(key=lambda c: hashlib.md5(
-        f"{c['campaignId']}|{today}".encode()).hexdigest())
-    detail_order = head + rest[:max(0, MAX_DETAIL_CALLS - len(head))]
+
+    def _missing(c):
+        return (0 if clean_offer_value(c.get("offer", "")) else 1) + \
+            (0 if c.get("experience_time") else 1) + \
+            (0 if c.get("apply_end") else 1)
+    detail_order = sorted(
+        ordered, key=lambda c: (-_missing(c), -_ratio(c)))[:MAX_DETAIL_CALLS]
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_calls = 0
     for c in detail_order:
-        if detail_calls >= candidate_detail_cap or STOP:
+        if detail_calls >= MAX_DETAIL_CALLS or STOP:
             break
         detail_calls += 1
+        candidate_detail_calls += 1
         detail = fetch(session, c["link"], "상세", allow_404=True) or ""
         if STOP:
             break
         text = clean(detail)
-        c["offer"] = extract_offer_v2(text, c.get("offer", ""))
-        c["experience_time"] = (extract_experience_time(text)
-                                or extract_experience_time(c["text"]))
-        c["apply_end"] = (extract_deadline(
-            text, ["신청기간", "신청 마감", "모집 마감", "마감"])
-            or extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"]))
-        c["review_end"] = (extract_deadline(
-            text, ["리뷰기간", "리뷰 등록기간", "리뷰 마감", "후기 마감",
-                   "리뷰 등록"])
-            or extract_deadline(c["text"], ["리뷰 마감", "후기 마감"]))
+        enrich_card_from_detail(c, text)
+        if not c.get("apply_end"):
+            c["apply_end"] = extract_dday_deadline(text)
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{c['applicants'] / c['recruit']:.1f}대1 "
-              f"체험시간={c['experience_time'] or '미확인'}", flush=True)
+              f"제공={c.get('offer') or '미확인'} "
+              f"체험시간={c.get('experience_time') or '미확인'} "
+              f"신청마감={c.get('apply_end') or '미확인'}", flush=True)
 
     print(f"{PLATFORM_NAME} 후보 {len(ordered)}건 (검색 {search_calls}회, "
           f"상세조회 {detail_calls}회), 신청내역 반영 {len(applied_items)}건",
@@ -1475,6 +1515,10 @@ def main():
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
+                         "candidateDetailCalls": candidate_detail_calls,
+                         "offerMissing": sum(
+                             1 for c in ordered
+                             if not clean_offer_value(c.get("offer", ""))),
                          "searchCalls": search_calls,
                          "searchCards": search_cards_total})
 
