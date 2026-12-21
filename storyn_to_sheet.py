@@ -12,8 +12,12 @@ parseStatus만 전송하고 중단한다.
   추천, 기준 통과 없으면 플랫폼별 최소 1건 추천.
 - 실행 창: 평일 03:45·12:45 / 주말 06:45·13:45 KST부터 45분. 수동 검증은 STORYN_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
-  응답 90초, 30초 대기 후 1회 재시도. 429·403·제한·캡차는
+  응답 90초, 타임아웃 포함 재시도 없음. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
+- 네이버 로그인 플랫폼이라 로그인 시도·카드 반복 요청은 하지
+  않는다. 신청 목록 시도마다 요청→최종 경로·카드수·로그인폼/
+  네이버 로그인 문구·nav·빈목록·JS 로그인 이동 신호를
+  parseStatus 사유에 진단으로 남긴다(판정 근거로는 쓰지 않음).
 """
 import html
 import os
@@ -60,6 +64,8 @@ LOGIN_MARKERS = ["/login"]
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+LAST_FETCH_TEXT = ""
+APPLIED_DIAGNOSTICS = []
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
@@ -197,11 +203,13 @@ def _follow_redirects(session, res, url, label):
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
         if target in seen:
+            globals()["LAST_FINAL_URL"] = target
             mark_stop("error", f"{label} 리다이렉트 루프 감지")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
             return None
         seen.add(target)
         if not _same_site_url(target):
+            globals()["LAST_FINAL_URL"] = target
             if _is_login_url(target) or "oauth" in target.lower():
                 mark_stop("auth_expired",
                           f"{label} 외부 로그인으로 이동 -> 인증 만료 추정")
@@ -215,6 +223,7 @@ def _follow_redirects(session, res, url, label):
             res = session.get(target, timeout=(15, 90),
                               allow_redirects=False)
         except Exception as exc:
+            globals()["LAST_FINAL_URL"] = target
             kind = "timeout" if type(exc).__name__.endswith("Timeout") \
                 else "error"
             mark_stop(kind, f"{label} 리다이렉트 요청 실패"
@@ -224,6 +233,7 @@ def _follow_redirects(session, res, url, label):
             return None
         if "LAST_REQUEST_AT" in globals():
             globals()["LAST_REQUEST_AT"] = time.time()
+    globals()["LAST_FINAL_URL"] = getattr(res, "url", "") or url
     mark_stop("error", f"{label} 리다이렉트 5회 초과")
     print(f"{label} 리다이렉트 5회 초과 -> 중단", flush=True)
     return None
@@ -332,10 +342,15 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
+    full_reason = reason or STOP_REASON
+    if APPLIED_DIAGNOSTICS and "신청진단[" not in full_reason:
+        suffix = " | 신청진단[" + "; ".join(APPLIED_DIAGNOSTICS) + "]"
+        # 진단이 잘려 나가지 않게 본문 쪽을 먼저 줄인다.
+        full_reason = full_reason[:max(0, 1200 - len(suffix))] + suffix
     return {
         "platform": PLATFORM_NAME,
         "status": status,
-        "reason": (reason or STOP_REASON)[:300],
+        "reason": full_reason[:1200],
         "startedAt": PARSE_STARTED_AT,
         "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "forced": os.environ.get(FORCE_ENV_NAME, "").strip() == "1",
@@ -438,8 +453,10 @@ def clean(raw):
 
 
 def fetch(session, url, label, allow_404=False):
-    """실패·인증 만료 시 STOP. 타임아웃만 30초 대기 후 1회 재시도."""
-    global LAST_REQUEST_AT, LAST_FINAL_URL
+    """실패·인증 만료 시 STOP. 타임아웃 포함 재시도 없음."""
+    global LAST_REQUEST_AT, LAST_FINAL_URL, LAST_FETCH_TEXT
+    LAST_FINAL_URL = ""
+    LAST_FETCH_TEXT = ""
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
         return ""
@@ -450,24 +467,17 @@ def fetch(session, url, label, allow_404=False):
                REQUEST_DELAY - (time.time() - LAST_REQUEST_AT))
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
-    res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"{label} 타임아웃({type(exc).__name__}) -> 30초 "
-                      "기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"{label} 타임아웃 재시도 후에도 실패")
-            print(f"{label} 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
-            return ""
-        except Exception as exc:
-            mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
-            print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
-            return ""
+    try:
+        res = session.get(url, timeout=(15, 90), allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"{label} 타임아웃({type(exc).__name__}) 재시도 없음")
+        print(f"{label} 타임아웃({type(exc).__name__}) -> 중단, 재시도 없음",
+              flush=True)
+        return ""
+    except Exception as exc:
+        mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
+        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+        return ""
     LAST_REQUEST_AT = time.time()
     res = _follow_redirects(session, res, url, label)
     if res is None:
@@ -475,6 +485,8 @@ def fetch(session, url, label, allow_404=False):
     _fix_encoding(res)
     final = res.url or ""
     LAST_FINAL_URL = final
+    # 진단 플래그 계산용으로만 보관한다(원문은 로그·사유에 남기지 않음).
+    LAST_FETCH_TEXT = (res.text or "")[:300000]
     if res.status_code in (404, 410) and allow_404:
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
@@ -1167,6 +1179,87 @@ def _applied_status_reason(counts, applied_items):
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정", "종료"}
 
 
+
+# --- 신청 목록 진단 (2026-12-22, 네이버 로그인 스킵 유지) ---
+# 복사 쿠키가 방문자/만료일 가능성이 커 신청 목록 근거가 계속
+# 확인 불가인 플랫폼이다. 로그인 시도·추측 경로 확장은 하지 않고,
+# 시도마다 신호만 parseStatus 사유에 남겨 다음 판단 근거로 쓴다.
+# 아래 플래그는 진단 전용이며 applied_page_evidence 판정을 바꾸지
+# 않는다(fail-closed 유지).
+_STATIC_PATH_EXTS = (".css", ".js", ".mjs", ".map", ".png", ".jpg",
+                     ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff",
+                     ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm",
+                     ".pdf", ".zip", ".txt")
+
+
+def _is_static_path_candidate(path):
+    """정적 파일(css/js/이미지/폰트 등) 경로는 신청 후보에서 제외."""
+    from urllib.parse import urlsplit
+    p = urlsplit(path or "").path.lower()
+    return (p.endswith(_STATIC_PATH_EXTS)
+            or any(seg in p for seg in ("/css/", "/js/", "/images/",
+                                        "/img/", "/fonts/")))
+
+
+def _diag_path(value):
+    """진단용 경로만 남긴다. 쿼리·프래그먼트는 토큰이 섞일 수 있어 버리고,
+    외부 이동이면 호스트+경로만 남긴다(예: nid.naver.com/oauth2.0/...)."""
+    from urllib.parse import urlsplit
+    raw = (value or "").strip()
+    if not raw:
+        return "-"
+    try:
+        parts = urlsplit(raw)
+    except Exception:
+        return "-"
+    path = parts.path or "/"
+    if parts.hostname and not _same_site_url(raw):
+        path = f"{parts.hostname}{path}"
+    return path[:60]
+
+
+def _applied_attempt_diagnostic(requested_path, page, cards, outcome=""):
+    """신청 목록 시도 1건의 진단을 기록하고 반환한다.
+
+    형식: 요청→최종 카드N 폼0/1 네0/1 nav0/1 빈0/1 JS0/1 [결과]
+    폼=로그인 폼, 네=네이버 로그인 문구/링크, nav=마이페이지·
+    로그아웃 내비, 빈=빈 목록 문구, JS=스크립트/메타 로그인 이동.
+    """
+    raw = page or globals().get("LAST_FETCH_TEXT") or ""
+    text = clean(raw)
+    low = raw.lower()
+    login_form = bool(
+        re.search(r"<input\b[^>]*type\s*=\s*['\"]?password", low)
+        or re.search(r"<form\b[^>]*(login|signin|auth)", low)
+        or ("로그인" in text and re.search(r"<form\b", low)))
+    naver_login = bool(
+        re.search(r"네이버\s*(아이디로\s*)?로그인|네이버로\s*로그인", text)
+        or "nid.naver.com" in low
+        or "nid.naver.com" in (globals().get("LAST_FINAL_URL") or ""))
+    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
+                                  "마이 페이지"))
+    empty = any(m in text for m in APPLIED_EMPTY_MARKERS)
+    js_login = bool(
+        re.search(r"(?:window\.)?location(?:\.href)?\s*"
+                  r"(?:=|\.replace\(|\.assign\()\s*['\"][^'\"]*"
+                  r"(login|signin|nid\.naver|oauth)", low)
+        or re.search(r"<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh"
+                     r"[^>]*url\s*=\s*[^>\"']*"
+                     r"(login|signin|nid\.naver|oauth)", low)
+        or any("로그인" in blk and "location" in blk.lower()
+               for blk in re.findall(r"<script\b[^>]*>(.*?)</script>",
+                                     raw, flags=re.I | re.S)))
+    entry = (f"{_diag_path(requested_path)}→"
+             f"{_diag_path(globals().get('LAST_FINAL_URL'))} "
+             f"카드{len(cards or [])} 폼{int(login_form)} "
+             f"네{int(naver_login)} nav{int(nav)} 빈{int(empty)} "
+             f"JS{int(js_login)}"
+             + (f" {outcome}" if outcome else ""))
+    APPLIED_DIAGNOSTICS.append(entry)
+    print(f"신청 목록 진단: {entry}", flush=True)
+    return entry
+
+
 def applied_page_evidence(page, cards, requested_path=""):
     """신청 목록 페이지라는 근거가 있으면 True.
 
@@ -1312,6 +1405,8 @@ def discover_applied_path(session, page):
         else:
             path = "/" + href
         path = path.split("#")[0]
+        if _is_static_path_candidate(path):
+            continue
         if path and path not in found:
             found.append(path)
     return found[:4]
@@ -1360,9 +1455,10 @@ def main():
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
     # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
-    paths = list(APPLIED_PATH_CANDIDATES)
+    paths = [p for p in APPLIED_PATH_CANDIDATES
+             if not _is_static_path_candidate(p)]
     for p in discover_applied_path(session, home):
-        if p not in paths:
+        if p not in paths and not _is_static_path_candidate(p):
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
     page = None
@@ -1372,16 +1468,23 @@ def main():
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
+            _applied_attempt_diagnostic(
+                path, page or "", [],
+                outcome=f"중단:{STOP_KIND or 'stopped'}")
             break
         if page is None:
+            _applied_attempt_diagnostic(path, "", [], outcome="404")
             continue
         cards = parse_cards(page) if page else []
         if applied_page_evidence(page, cards, path):
+            _applied_attempt_diagnostic(path, page, cards,
+                                        outcome="근거확인")
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
             applied_cards = cards
             applied_checked = True
             break
+        _applied_attempt_diagnostic(path, page, cards, outcome="근거없음")
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
               flush=True)

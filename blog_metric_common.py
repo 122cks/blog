@@ -191,7 +191,7 @@ def json_grade(raw, keys):
     """JSON 키(gradeName 등)에서 등급 문자열을 찾는다."""
     txt = unescape_raw(raw)
     for key in keys:
-        pat = (r'["\']?' + re.escape(key) +
+        pat = (r'(?<![A-Za-z0-9_가-힣-])["\']?' + re.escape(key) +
                r'["\']?\s*[:=]\s*["\']([A-Za-z][A-Za-z+]{1,14}|'
                r'\d+\s*단계|[가-힣]{1,8})["\']')
         m = re.search(pat, txt)
@@ -200,6 +200,141 @@ def json_grade(raw, keys):
             if g not in ("안내", "기준", "혜택", "조건"):
                 return g.upper() if g.isascii() else g.replace(" ", "")
     return ""
+
+
+# --- 레뷰 스크립트 데이터 등급 추출 (2026-12-22) ---
+# 대시보드 HTML 본문에 등급이 없어도 __NEXT_DATA__·초기상태·RSC
+# 이스케이프 문자열 안에 membership/grade 키로 들어 있을 수 있다.
+# API 경로를 추측해 호출하지 않고, 이미 받은 페이지 원문만 더 넓게
+# 흡수한다. 등급표 오인 방지: 같은 등급 키로 서로 다른 등급이
+# 여러 개 나오면(등급 안내 표의 나열) 어느 것도 채택하지 않고,
+# nextGrade·targetGrade 같은 다음/목표 등급 키는 키 경계로 제외한다.
+_GRADE_STOPWORDS = {"안내", "기준", "혜택", "조건", "표", "별", "회원",
+                    "입니다", "확인", "조회", "FREE", "PAID", "ACTIVE",
+                    "INACTIVE", "NORMAL", "GENERAL", "USER", "MEMBER",
+                    "TRUE", "FALSE", "NULL", "NONE", "UNKNOWN",
+                    "DEFAULT", "STANDARD"}
+
+
+def _grade_value_norm(value, allow_unknown=False):
+    """등급 값 문자열을 정규화한다. 알려진 등급이 여럿 섞이면 버린다."""
+    v = re.sub(r"\s+", " ", str(value or "")).strip(" \"'[]{}(),")
+    if not v or len(v) > 40:
+        return ""
+    found = []
+    for word in GRADE_WORDS:
+        if word.isascii():
+            if re.search(r"(?<![A-Za-z])" + re.escape(word) +
+                         r"(?![A-Za-z])", v, flags=re.I):
+                found.append(word.upper())
+        elif word in v:
+            found.append(word)
+    if len(set(found)) == 1:
+        return found[0]
+    if len(set(found)) > 1:
+        return ""
+    m = re.fullmatch(r"(\d+)\s*단계(?:\s*등급)?", v)
+    if m:
+        return f"{m.group(1)}단계"
+    if allow_unknown and v.upper() not in _GRADE_STOPWORDS \
+            and v not in _GRADE_STOPWORDS:
+        if re.fullmatch(r"[A-Za-z][A-Za-z+]{1,14}", v):
+            return v.upper()
+        if re.fullmatch(r"[가-힣]{2,8}", v):
+            return v
+    return ""
+
+
+def _deep_unescape(raw):
+    """이중 이스케이프된 JSON 문자열까지 풀어 검색 가능하게 한다."""
+    txt = raw or ""
+    for _ in range(3):
+        nxt = unescape_raw(txt)
+        if nxt == txt:
+            break
+        txt = nxt
+    return txt
+
+
+def _script_grade_values(txt, keys):
+    """키 목록에 대한 등급 값 집합. keys는 (키, 미지등급허용) 쌍."""
+    values = set()
+    for key, allow_unknown in keys:
+        k = re.escape(key)
+        # 키 경계: nextGrade·next_grade·target-grade의 부분 매칭 제외
+        head = r'(?<![A-Za-z0-9_가-힣-])["\']?' + k + r'["\']?\s*[:=]\s*'
+        pats = [
+            head + r'["\']([^"\']{1,40})["\']',          # "membership":"SILVER"
+            head + r'([A-Za-z][A-Za-z+]{1,14})(?![A-Za-z])',  # membership=SILVER
+            # ["membership","SILVER"] (dataLayer·RSC 튜플 형태)
+            r'["\']' + k + r'["\']\s*,\s*["\']([^"\']{1,40})["\']',
+        ]
+        for pat in pats:
+            for m in re.finditer(pat, txt, flags=re.I):
+                g = _grade_value_norm(m.group(1), allow_unknown)
+                if g:
+                    values.add(g)
+        # 중첩 객체: "membership":{"name":"SILVER"} / {"grade":"SILVER"}
+        for m in re.finditer(head + r'\{([^{}]{0,300})\}', txt, flags=re.I):
+            inner = m.group(1)
+            for sub in ("name", "label", "title", "text", "value",
+                        "grade", "tier", "level", "membership", "등급"):
+                sm = re.search(
+                    r'(?<![A-Za-z0-9_가-힣-])["\']?' + re.escape(sub) +
+                    r'["\']?\s*[:=]\s*["\']([^"\']{1,40})["\']',
+                    inner, flags=re.I)
+                if sm:
+                    g = _grade_value_norm(sm.group(1), allow_unknown)
+                    if g:
+                        values.add(g)
+                    break
+    return values
+
+
+def _revu_script_grade_state(raw):
+    """(등급, 등급표로 보이는지). 여러 등급 나열이면 ('', True).
+
+    강한 키(내/현재/회원/멤버십 등급)를 먼저 보고, 강한 키로 서로
+    다른 등급이 여럿이면 등급표로 보고 채택하지 않는다. 강한 키가
+    없을 때만 일반 키(grade/tier/level)를 보되 역시 단일 등급일
+    때만 채택한다. data-grade 같은 속성도 일반 키로 함께 본다.
+    """
+    txt = _deep_unescape(raw)
+    strong = [(k, True) for k in (
+        "membershipGrade", "membership_grade", "membership-grade",
+        "membershipTier", "membership_tier", "membershipLevel",
+        "membership_level", "memberGrade", "member_grade",
+        "memberTier", "memberLevel", "userGrade", "user_grade",
+        "userTier", "userLevel", "myGrade", "my_grade", "myTier",
+        "currentGrade", "current_grade", "currentTier",
+        "currentMembership", "myMembership",
+        "회원등급", "현재등급", "내등급", "멤버십등급")]
+    # membership 단독 키는 유형(free/paid 등)일 수 있어 알려진 등급만
+    strong += [(k, False) for k in (
+        "membershipName", "membership_name", "membership",
+        "memberShip", "멤버십")]
+    values = _script_grade_values(txt, strong)
+    if len(values) == 1:
+        return values.pop(), False
+    if len(values) > 1:
+        return "", True  # 등급표 나열로 보고 오인 방지
+    generic = [(k, True) for k in (
+        "gradeName", "grade_name", "grade-name", "gradeLabel",
+        "grade_label", "gradeNm", "tierName", "tier_name",
+        "tierLabel", "levelName", "level_name", "등급명")]
+    generic += [(k, False) for k in (
+        "grade", "tier", "level", "등급",
+        "data-grade", "data-membership", "data-membership-grade",
+        "data-tier", "data-level")]
+    values = _script_grade_values(txt, generic)
+    if len(values) == 1:
+        return values.pop(), False
+    return "", len(values) > 1
+
+
+def revu_script_grade(raw):
+    """스크립트 JSON/데이터 패턴에서 현재 등급만 뽑는다(없으면 '')."""
+    return _revu_script_grade_state(raw)[0]
 
 
 def attr_number(raw, attrs, max_value=None):
@@ -471,15 +606,19 @@ def extract_revu(cfg, text, raw, now, url):
 
     대시보드는 등급·참여점수가 스크립트 JSON(__NEXT_DATA__ 등)이나
     이스케이프된 문자열로만 들어 있을 수 있어, 스크립트 텍스트와
-    JSON 키 변형(gradeName/memberGrade 등)까지 본다.
+    JSON 키 변형(membership/grade 계열, 중첩 객체, data 속성)까지
+    본다. 등급표처럼 여러 등급이 나열된 스크립트는 revu_script_grade가
+    채택하지 않으므로, 등급을 못 찾으면 지어내지 않고 not_found로
+    남는다(API 경로 추측 호출 금지).
     """
     all_text = text + "\n" + script_text(raw)
-    grade = labelled_grade(all_text) or context_grade(all_text) \
-        or standalone_grade(text)
-    if not grade:
-        grade = json_grade(raw, ["gradeName", "grade_name", "memberGrade",
-                                 "membershipGrade", "userGrade", "myGrade",
-                                 "grade", "tier", "levelName", "level"])
+    script_grade, grade_table = _revu_script_grade_state(raw)
+    # 스크립트가 등급표로 보이면 문맥 근접 추출로 첫 등급을 집지 않는다.
+    # 문맥 근접은 보이는 본문에만 쓴다: 스크립트 JSON의 next_grade 같은
+    # 다음 등급 키 옆 등급을 현재 등급으로 오인하기 때문이다.
+    grade = labelled_grade(text) or script_grade or (
+        "" if grade_table else labelled_grade(all_text)
+        or context_grade(text) or standalone_grade(text))
     exposure = label_number(all_text, ["노출 점수", "노출점수"])
     visitors = label_number(all_text, ["방문자 수", "방문자수", "방문자"])
     neighbors = label_number(all_text, ["이웃 수", "이웃수"])

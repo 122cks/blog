@@ -240,34 +240,90 @@ def _follow_redirects(session, res, url, label):
     return None
 
 
-_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료", "신청취소", "취소완료", "취소",
+# 신청 대기 계열 표식(2026-12-22): 대기중·심사중·선정대기·신청완료·
+# 접수완료 등은 선정 전 신청 상태이므로 신청중으로 흡수한다. 단
+# '리뷰 심사중'·'체험 대기중'처럼 선정 후 단계일 수 있는 접두어가
+# 붙으면 흡수하지 않고 상태 확인불가+진단 토큰으로 남긴다. 긴 표식을
+# 앞에 둬 '선정대기'가 '선정'으로, '신청완료'가 '완료'(등록완료)로
+# 오판되지 않게 한다.
+_PENDING_STATUS_LABELS = ("선정대기중", "선정대기", "발표대기중", "발표대기",
+                          "결과대기중", "결과대기", "심사대기중", "심사대기",
+                          "신청접수완료", "접수완료", "신청완료",
+                          "심사중", "검토중", "접수중", "대기중")
+_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료",
+                  "신청취소", "취소완료", "취소",
+                  *_PENDING_STATUS_LABELS,
                   "선정완료", "선정", "당첨", "체험중", "참여중", "진행중",
-                  "신청완료", "신청중", "종료", "완료")
+                  "신청중", "종료", "완료")
+_STATUS_LABEL_ALT = "|".join(
+    re.escape(x) for x in sorted(_STATUS_LABELS, key=len, reverse=True))
 
 
 def _explicit_status(text):
     """상태 배지/라벨로 보이는 표기만 상태로 인정한다.
 
     가이드 문장 속 '선정 시', '취소 시 패널티' 같은 단어를
-    신청 상태로 오판하지 않기 위함이다.
+    신청 상태로 오판하지 않기 위함이다. '신청 완료'·'선정 대기중'처럼
+    띄어 쓴 배지도 공백을 지워 같은 표식으로 본다.
     """
     t = text or ""
     for line in t.splitlines():
         s = line.strip().strip("[]()·- ")
         s = re.sub(r"^(상태|진행상태|신청상태)\s*[:：]?\s*", "", s)
+        compact = re.sub(r"\s+", "", s)
         for label in _STATUS_LABELS:
-            if s == label:
+            if compact == label:
                 return label
-            if s.endswith(label) and len(s) <= len(label) + 40 and \
-                    not re.search(r"안내|예정|대기|가능|정책|후$|시$",
-                                  s[:-len(label)]):
+            if compact.endswith(label) and len(compact) <= len(label) + 40:
+                prefix = compact[:-len(label)]
+                if re.search(r"안내|예정|가능|정책|후$|시$", prefix):
+                    continue
+                if label in _PENDING_STATUS_LABELS and \
+                        re.search(r"리뷰|체험|방문", prefix):
+                    continue
                 return label
-    m = re.search(r"\[\s*(미선정|등록완료|취소|선정|체험중|신청중|종료)\s*\]", t)
+    compact_t = re.sub(r"\s+", "", t)
+    m = re.search(r"\[(" + _STATUS_LABEL_ALT + r")\]", compact_t)
     if m:
         return m.group(1)
-    m = re.search(r"(?:상태|진행상태|신청상태)\s*[:：]\s*"
-                  r"(미선정|등록완료|취소|선정|체험중|신청중|종료)", t)
+    m = re.search(r"(?:상태|진행상태|신청상태)[:：]("
+                  + _STATUS_LABEL_ALT + r")", compact_t)
     return m.group(1) if m else ""
+
+
+def _raw_status_attr_tokens(inner, limit=6):
+    """카드 원본 HTML의 상태 관련 속성 토큰(data-*/class/aria-label).
+
+    텍스트 배지가 없어 상태 확인불가가 된 카드도 다음 파싱에서
+    매핑할 수 있게 원본 표식 후보를 진단으로 남기기 위함이다.
+    값은 짧게 자르고 상태 관련 키워드가 있는 것만 모은다.
+    """
+    out = []
+
+    def add(tok):
+        tok = re.sub(r"\s+", " ", str(tok or "")).strip(" \"'<>")[:40]
+        if tok and tok not in out and len(out) < limit:
+            out.append(tok)
+
+    for m in re.finditer(
+            r"(data-[\w-]*(?:status|state|apply|select)[\w-]*)"
+            r"\s*=\s*[\"']([^\"']{1,40})[\"']", inner or "", re.I):
+        add(f"{m.group(1).lower()}={m.group(2)}")
+    for m in re.finditer(r"class\s*=\s*[\"']([^\"']{1,200})[\"']",
+                         inner or "", re.I):
+        for tok in m.group(1).split():
+            if re.search(r"status|state|badge|apply|applied|select|"
+                         r"pending|waiting|wait|review|complete|done|"
+                         r"finish|cancel|reject", tok, re.I):
+                add("class:" + tok)
+    for m in re.finditer(
+            r"(?:aria-label|alt)\s*=\s*[\"']([^\"']{1,40})[\"']",
+            inner or "", re.I):
+        if re.search(r"신청|선정|대기|심사|검토|발표|진행|참여|체험|"
+                     r"등록|완료|종료|취소|당첨|접수|결과|승인|반려|"
+                     r"탈락|리뷰", m.group(1)):
+            add("attr:" + m.group(1))
+    return out
 
 
 def _type_excluded_text(head, types):
@@ -320,6 +376,11 @@ def _merge_cards(old, new):
     for k, v in other.items():
         if not keep.get(k) and v:
             keep[k] = v
+    _attr = list(dict.fromkeys(
+        (keep.get("statusAttrTokens") or [])
+        + (other.get("statusAttrTokens") or [])))[:6]
+    if _attr:
+        keep["statusAttrTokens"] = _attr
     if other.get("text") and other["text"] not in (keep.get("text") or ""):
         # 상태 배지/신청자수가 한쪽에만 있을 수 있어 텍스트를 합친다.
         keep["text"] = ((keep.get("text") or "") + "\n"
@@ -557,15 +618,30 @@ def fetch(session, url, label, allow_404=False):
 
 
 def parse_cards(page):
-    """캠페인 상세 링크(/campaign/<id>/) 기준 카드 추출. 같은 id는 첫 카드만."""
+    """캠페인 상세 링크(/campaign/<id>/) 기준 카드 추출. 같은 id는 첫 카드만.
+
+    신청 목록 상태 배지는 링크 밖 형제 요소에 있을 수 있어
+    (2026-12-21 상태 확인불가 20건) 링크 안쪽만 보지 않고 다음
+    캠페인 링크 전까지를 카드로 본다. 업체명·제공·날짜는 첫
+    등장 기준이라 뒤쪽 배지·버튼이 섞여도 그대로다.
+    """
+    matches = list(re.finditer(
+        r'''href\s*=\s*["']((?:https?://4blog\.net)?/campaign/(\d+)/?)["']''',
+        page))
     out, seen = [], set()
-    for m in re.finditer(r'''href\s*=\s*["']((?:https?://4blog\.net)?/campaign/(\d+)/?)["'][^>]*>(.*?)</a>''',
-                         page, re.S):
+    for i, m in enumerate(matches):
         cid = m.group(2)
         if cid in seen:
             continue
         seen.add(cid)
-        out.append(card_dict(cid, urljoin(BASE_URL, html.unescape(m.group(1))), m.group(3)))
+        end = m.start() + 6000
+        for nxt in matches[i + 1:]:
+            if nxt.group(2) != cid:
+                end = nxt.start()
+                break
+        inner = page[m.start():min(end, m.start() + 6000)]
+        out.append(card_dict(
+            cid, urljoin(BASE_URL, html.unescape(m.group(1))), inner))
     return out
 
 
@@ -599,6 +675,7 @@ def card_dict(cid, link, inner):
         "reviewEndAt": (f"{int(dates.group(7))}/{int(dates.group(8))}"
                         if dates and dates.group(7) else ""),
         "text": text,
+        "statusAttrTokens": _raw_status_attr_tokens(inner),
     }
 
 
@@ -962,13 +1039,21 @@ def status_of(text):
     label = _explicit_status(t)
     if not label:
         head = t[:300]
-        head = re.sub(r"선정\s*(예정|대기|후보|시|되면|후|자)", " ", head)
+        # '선정 발표일'은 선정이 아니고, '선정대기'는 대기 표식으로
+        # 남겨 신청중으로 흡수한다. 신청자수 표기('10명 신청중')와
+        # 선정 후 단계('리뷰 심사중')도 상태로 보지 않는다.
+        head = re.sub(r"선정\s*(예정|후보|발표|시|되면|후|자)", " ", head)
+        head = re.sub(r"(리뷰|체험|방문)\s*(심사중|검토중|대기중)", " ", head)
+        head = re.sub(r"[\d,]+\s*명\s*신청중|신청중\s*/", " ", head)
         head = re.sub(r"취소\s*(가능|시|하면|정책|수수료)", " ", head)
         head = re.sub(r"(등록완료|종료)\s*(후|시|하면|일|예정)", " ", head)
+        compact = re.sub(r"\s+", "", head)
         for cand in _STATUS_LABELS:
-            if cand in head:
+            if cand in compact:
                 label = cand
                 break
+    if label in _PENDING_STATUS_LABELS or label == "신청중":
+        return "신청중"
     if label in ("선정", "선정완료", "당첨", "체험중", "참여중", "진행중"):
         return "선정(체험중)"
     if label == "미당첨":
@@ -977,8 +1062,6 @@ def status_of(text):
         return "취소"
     if label in ("리뷰등록완료", "완료"):
         return "등록완료"
-    if label == "신청완료":
-        return "신청중"
     return label or "상태 확인불가"
 
 
@@ -1007,7 +1090,8 @@ APPLIED_STATUS_UNKNOWN = "상태 확인불가"
 
 def _new_applied_status_counts():
     return {"신청중": 0, "선정": 0, "종료": 0, "미선정": 0,
-            "취소": 0, "등록완료": 0, "상태 확인불가": 0}
+            "취소": 0, "등록완료": 0, "상태 확인불가": 0,
+            "확인불가만료": 0}
 
 
 def _count_applied_status(counts, status):
@@ -1026,21 +1110,128 @@ def _applied_status_count_fields(counts):
             "appliedRejected": counts["미선정"],
             "appliedCanceled": counts["취소"],
             "appliedCompleted": counts["등록완료"],
-            "appliedStatusUnknown": counts["상태 확인불가"]}
+            "appliedStatusUnknown": counts["상태 확인불가"],
+            "appliedStatusUnknownExpired": counts.get("확인불가만료", 0)}
 
 
-def _applied_status_reason(counts, applied_items):
+def _unknown_status_tokens(text, attr_tokens=None, limit=8):
+    """확인불가 카드의 원본 상태 표식 후보(짧은 상태 관련 줄+속성 토큰).
+
+    다음 파싱에서 매핑을 추가할 수 있게 진단으로 기록한다. 업체명·
+    신청자수·날짜 줄은 빼고, 긴 숫자열은 가린다.
+    """
+    out = []
+
+    def add(tok):
+        tok = re.sub(r"\d{4,}", "#",
+                     re.sub(r"\s+", " ", str(tok or "")).strip(" []()·-|"))
+        tok = tok.replace("·", "/")[:28]
+        if len(tok) >= 2 and tok not in out and len(out) < limit:
+            out.append(tok)
+
+    for tok in attr_tokens or []:
+        add(tok)
+    kw = re.compile(r"신청|선정|대기|심사|검토|발표|진행|참여|체험|등록|"
+                    r"완료|종료|취소|당첨|접수|결과|승인|반려|탈락|리뷰|"
+                    r"상태|마감|선발|합격|불합격|처리|보류|확인중")
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or len(s) > 28:
+            continue
+        if re.fullmatch(r"[\d,./:~\- ]+", s):
+            continue
+        if re.search(r"신청\s*[\d,]+\s*/|모집\s*[\d,]+", s):
+            continue
+        if kw.search(s) or (len(s) <= 12
+                            and re.search(r"(중|완료|됨|대기)$", s)):
+            add(s)
+    return out or ["표식후보없음"]
+
+
+def _deadline_date(value, today=None):
+    """ISO 또는 M/D 마감 표기를 date로. 연도 없는 M/D는 오늘과 가장
+    가까운 연도로 본다(12월에 본 1/5는 내년, 1월에 본 12/1은 작년)."""
+    today = today or kst_now().date()
+    v = str(value or "").strip()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", v)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)),
+                            int(m.group(3))).date()
+        except ValueError:
+            return None
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", v)
+    if not m:
+        return None
+    month, day = int(m.group(1)), int(m.group(2))
+    try:
+        d = datetime(today.year, month, day).date()
+    except ValueError:
+        return None
+    try:
+        if (d - today).days > 182:
+            d = datetime(today.year - 1, month, day).date()
+        elif (today - d).days > 182:
+            d = datetime(today.year + 1, month, day).date()
+    except ValueError:
+        pass
+    return d
+
+
+def _unknown_status_diagnostic(card, today=None):
+    """확인불가 카드 진단: 표식 후보 토큰과 마감 경과(만료 대상) 여부.
+
+    리뷰 마감이 있으면 그 날짜, 없으면 신청 마감을 기준으로 하고,
+    선정 발표일이 아직 안 지났으면 신청 마감이 지났어도 만료로
+    보지 않는다. 행은 만들지 않는 규칙은 그대로다.
+    """
+    today = today or kst_now().date()
+    text = card.get("text") or ""
+    apply_end = (card.get("applyEndAt") or extract_deadline(
+        text, ["신청 마감", "모집 마감", "마감"]))
+    review_end = (card.get("reviewEndAt") or extract_deadline(
+        text, ["리뷰 마감", "후기 마감"]))
+    announce = extract_deadline(text, ["선정 발표", "발표일", "발표"])
+    basis_date = _deadline_date(review_end or apply_end, today)
+    announce_date = _deadline_date(announce, today)
+    expired = bool(basis_date and basis_date < today
+                   and not (announce_date and announce_date >= today))
+    return {"campaignId": str(card.get("campaignId") or ""),
+            "tokens": _unknown_status_tokens(
+                text, card.get("statusAttrTokens")),
+            "applyEndAt": apply_end, "reviewEndAt": review_end,
+            "announceAt": announce, "expired": expired}
+
+
+def _unknown_token_summary(diags, max_chars=100):
+    counts = {}
+    for d in diags or []:
+        for tok in d.get("tokens") or []:
+            counts[tok] = counts.get(tok, 0) + 1
+    parts = [f"{tok}×{n}" for tok, n in
+             sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+    s = ",".join(parts)
+    return s[:max_chars - 1] + "…" if len(s) > max_chars else s
+
+
+def _applied_status_reason(counts, applied_items, unknown_diags=None):
     expire_targets = (counts["종료"] + counts["미선정"]
-                      + counts["취소"] + counts["등록완료"])
+                      + counts["취소"] + counts["등록완료"]
+                      + counts.get("확인불가만료", 0))
     deadline_missing = sum(
         1 for it in applied_items
         if not it.get("applyEndAt") and not it.get("reviewEndAt"))
-    return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
-            f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
-            f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
-            f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
-            f"만료 처리 대상 {expire_targets}건·"
-            f"마감일 미확보 {deadline_missing}건")
+    reason = (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
+              f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
+              f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
+              f"상태 확인불가 {counts['상태 확인불가']}건"
+              f"(신청내역 행 미생성, 마감경과 만료 "
+              f"{counts.get('확인불가만료', 0)}건)·"
+              f"만료 처리 대상 {expire_targets}건·"
+              f"마감일 미확보 {deadline_missing}건")
+    if unknown_diags:
+        reason += f"·확인불가토큰[{_unknown_token_summary(unknown_diags)}]"
+    return reason
 
 # 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
 # 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
@@ -1321,9 +1512,8 @@ def main():
     removed_applied_ids = []
     skipped_history = 0
     status_counts = _new_applied_status_counts()
+    unknown_diags = []
     for c in applied_cards:
-        if not c.get("name"):
-            continue
         _st = status_of(c.get("text") or "")
         _count_applied_status(status_counts, _st)
         # 신청캠페인 목록에는 과거 이력(수십 건)이 섞여 있어 종료·미선정·
@@ -1334,7 +1524,26 @@ def main():
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
         if _st == APPLIED_STATUS_UNKNOWN:
-            continue  # 상태 미검증: 신청내역 행을 만들지 않는다
+            # 상태 미검증: 신청내역 행을 만들지 않는다. 대신 원본
+            # 표식 후보를 진단으로 기록하고, 마감일이 지난 건은
+            # 만료 처리 대상(removedAppliedIds)으로 분류한다.
+            _diag = _unknown_status_diagnostic(c)
+            unknown_diags.append(_diag)
+            if _diag["expired"]:
+                status_counts["확인불가만료"] += 1
+                if c.get("campaignId"):
+                    removed_applied_ids.append(str(c["campaignId"]))
+            print(f"상태 확인불가 진단 id={_diag['campaignId']} "
+                  f"{str(c.get('name') or '')[:30]} "
+                  f"토큰={','.join(_diag['tokens'])} "
+                  f"신청마감={_diag['applyEndAt'] or '미확인'} "
+                  f"리뷰마감={_diag['reviewEndAt'] or '미확인'} "
+                  f"발표={_diag['announceAt'] or '미확인'} "
+                  f"{'마감경과->만료 처리 대상' if _diag['expired'] else '행 미생성'}",
+                  flush=True)
+            continue
+        if not c.get("name"):
+            continue
         a, r = c.get("applicants"), c.get("recruit")
         applied_items.append({
             "platform": "포블로그",
@@ -1445,10 +1654,11 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=True,
                  metric_items=metric_items,
-                 reason=_applied_status_reason(status_counts, applied_items),
+                 reason=_applied_status_reason(status_counts, applied_items, unknown_diags),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if True else 0,
-                         "removed": len(removed_applied_ids)})
+                         "removed": len(removed_applied_ids),
+                         **_applied_status_count_fields(status_counts)})
 
 
 if __name__ == "__main__":

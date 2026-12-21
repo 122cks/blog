@@ -235,8 +235,11 @@ def _follow_redirects(session, res, url, label):
         seen.add(target)
         if not _same_site_url(target):
             if _is_login_url(target) or "oauth" in target.lower():
+                from urllib.parse import urlsplit as _usp
                 mark_stop("auth_expired",
-                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정")
+                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정 "
+                          f"(최종경로={_usp(target).path or '/'} "
+                          "로그인문구=미확인 카드=0건 판정=쿠키만료추정)")
                 print(f"{label} 외부 로그인으로 이동 -> 인증 만료 추정, 중단",
                       flush=True)
             else:
@@ -534,7 +537,10 @@ def fetch_html(session, url, label):
     _fix_encoding(res)
     if res.status_code != 200:
         mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
-                  f"{label} HTTP {res.status_code}")
+                  f"{label} HTTP {res.status_code} "
+                  + (_record_auth_diag if res.status_code == 401
+                     else _auth_diag)(res.url or url, res.text, 0,
+                                      res.status_code))
         print(f"{label} HTTP {res.status_code} -> 이번 회차 추가 요청 중단", flush=True)
         return ""
     if "captcha" in res.text.lower() and _captcha_is_challenge(res.text):
@@ -677,6 +683,59 @@ def is_login_page(page_html):
                                   "마이페이지", "로그아웃", "신청내역")
     )
     return has_password and "로그인" in text and not has_applied_mark
+
+
+# --- 인증 실패 진단 서명 (2026-12-22) ---
+# 쿠키 만료(로그인 이동/폼)와 경로·구조 문제(200이나 신청 표식 없음,
+# 404)를 parseStatus 사유만으로 구분할 수 있게 최종경로(쿼리 제외)·
+# 로그인문구(화이트리스트만, 원문/비밀값 금지)·카드수를 남긴다.
+LAST_AUTH_DIAG = ""
+_LOGIN_DIAG_PHRASES = ("로그인이 필요", "로그인이 필요한", "로그인 후 이용",
+                       "로그인 후 확인", "로그인해주세요", "로그인 해주세요",
+                       "아이디와 비밀번호", "세션이 만료", "인증이 만료",
+                       "다시 로그인")
+
+
+def _auth_diag(final_url="", page_html="", card_count=0, http_status=None):
+    """인증 실패 서명 한 줄. page_html=None이면 본문 미확인(요청 실패)."""
+    try:
+        path = (urlsplit(final_url or "").path or "/")[:80]
+    except Exception:
+        path = "미확인"
+    old_domain = OLD_DOMAIN_MARK in (final_url or "").lower()
+    if page_html is None:
+        phrases, judgement = ["미확인"], "판정불가(요청실패)"
+    else:
+        text = clean_text(page_html or "")
+        phrases = [p for p in _LOGIN_DIAG_PHRASES if p in text]
+        has_password = bool(re.search(
+            r'type=["\']password["\']', page_html or "", re.I))
+        if has_password:
+            phrases.append("비밀번호입력")
+        logged_in_mark = any(m in text for m in
+                             ("로그아웃", "마이페이지", "나의 캠페인"))
+        # 숨은 로그인 모달(비밀번호칸)만으로 쿠키 만료로 단정하지 않는다.
+        login_form = has_password and "로그인" in text and not logged_in_mark
+        if _is_login_url(final_url) or old_domain or login_form \
+                or any(p != "비밀번호입력" for p in phrases):
+            judgement = "쿠키만료추정"
+        elif http_status in (404, 410):
+            judgement = "경로문제추정"
+        elif card_count:
+            judgement = "구조문제추정(카드있으나신청표식없음)"
+        else:
+            judgement = "구조문제추정(로그인문구·카드없음)"
+    return (f"최종경로={path}{' (옛주소)' if old_domain else ''} "
+            f"로그인문구={','.join(phrases) if phrases else '없음'} "
+            f"카드={card_count}건 판정={judgement}")
+
+
+def _record_auth_diag(final_url="", page_html="", card_count=0,
+                      http_status=None):
+    global LAST_AUTH_DIAG
+    LAST_AUTH_DIAG = _auth_diag(final_url, page_html, card_count,
+                                http_status)
+    return LAST_AUTH_DIAG
 
 
 def has_applied_mark(page_html):
@@ -1399,12 +1458,14 @@ def fetch_applied(session, urls):
                           "보고 30초 기다린 뒤 1회만 재시도", flush=True)
                     time.sleep(30)
                     continue
-                mark_stop("timeout", "신청 목록 요청 타임아웃 재시도 후에도 실패")
+                mark_stop("timeout", "신청 목록 요청 타임아웃 재시도 후에도 실패 "
+                          + _record_auth_diag(url, None, 0))
                 print("신청 목록 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단",
                       flush=True)
                 return ("stopped", list(collected.values()))
             except Exception as exc:
-                mark_stop("error", f"신청 목록 요청 실패({type(exc).__name__})")
+                mark_stop("error", f"신청 목록 요청 실패({type(exc).__name__}) "
+                          + _record_auth_diag(url, None, 0))
                 print(f"신청 목록 요청 실패({type(exc).__name__}) -> 이번 회차 중단",
                       flush=True)
                 return ("stopped", list(collected.values()))
@@ -1414,8 +1475,11 @@ def fetch_applied(session, urls):
             print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
                   f"이동 대상 경로={target.split('?')[0] or '(없음)'}", flush=True)
             if is_login_target(target):
+                diag = _record_auth_diag(target, res.text or "", 0,
+                                         res.status_code)
                 print("신청 목록이 로그인/옛 주소로 이동 -> 인증 실패로 보고 "
-                      "따라가지 않습니다. GANGNAM_AUTH 갱신이 필요할 수 있습니다.",
+                      f"따라가지 않습니다. {diag} "
+                      "GANGNAM_AUTH 갱신이 필요할 수 있습니다.",
                       flush=True)
                 return ("auth_failed", list(collected.values())) if not auth_ok \
                     else ("ok", list(collected.values()))
@@ -1424,27 +1488,36 @@ def fetch_applied(session, urls):
                 continue
             if auth_ok:
                 continue
+            _record_auth_diag(target or url, res.text or "", 0,
+                              res.status_code)
             return "not_found", []
         if res.status_code == 404:
-            print(f"신청 목록 시도 {calls}: {url} -> HTTP 404, 다음 후보 확인",
-                  flush=True)
+            diag = _record_auth_diag(url, res.text or "", 0, 404)
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP 404, 다음 후보 확인 "
+                  f"({diag})", flush=True)
             continue
         if res.status_code != 200:
             mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
-                      f"신청 목록 HTTP {res.status_code}")
+                      f"신청 목록 HTTP {res.status_code} "
+                      + _record_auth_diag(url, res.text or "", 0,
+                                          res.status_code))
             print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
                   "-> 이번 회차 중단, 재시도 없음", flush=True)
             return "stopped", list(collected.values())
         _fix_encoding(res)
         page = res.text
         if "비정상적인 접근" in page:
-            mark_stop("restricted", "신청 목록 제한 문구 감지")
+            mark_stop("restricted", "신청 목록 제한 문구 감지 "
+                      + _record_auth_diag(url, page, 0, 200))
             print("신청 목록 제한 문구 감지 -> 이번 회차 중단, 재시도 없음",
                   flush=True)
             return "stopped", list(collected.values())
         if is_login_page(page):
+            diag = _record_auth_diag(
+                url, page, len(parse_campaign_links(page, url)), 200)
             print(f"신청 목록 시도 {calls}: {url} -> 로그인 폼 표시, 인증 실패. "
-                  "GANGNAM_AUTH 갱신이 필요할 수 있습니다.", flush=True)
+                  f"{diag} GANGNAM_AUTH 갱신이 필요할 수 있습니다.",
+                  flush=True)
             return ("auth_failed", list(collected.values())) if not auth_ok \
                 else ("ok", list(collected.values()))
         items = parse_applied_items(page, url)
@@ -1482,8 +1555,9 @@ def fetch_applied(session, urls):
                     print(f"신청 목록 탭 링크 발견: '{label}' -> {target} "
                           "(상한 안에서 확인)", flush=True)
             continue
+        diag = _record_auth_diag(url, page, len(items), 200)
         print(f"신청 목록 시도 {calls}: {url} -> HTTP 200이나 나의 캠페인 표시·"
-              "캠페인 카드 없음, 다음 후보 확인", flush=True)
+              f"캠페인 카드 없음, 다음 후보 확인 ({diag})", flush=True)
     if auth_ok:
         return "ok", list(collected.values())
     return "not_found", list(collected.values())
@@ -1714,7 +1788,11 @@ def main():
                  status=None if auth_state == "ok" else auth_state,
                  reason=_applied_status_reason(status_counts, applied_items) if auth_state == "ok" else
                  f"신청 목록 인증 미통과({auth_state}): 신청목록 확인불가, "
-                 "GANGNAM_AUTH 쿠키 갱신 필요 가능",
+                 f"{LAST_AUTH_DIAG or '진단서명 없음'}"
+                 + (" -> GANGNAM_AUTH 쿠키 갱신 필요"
+                    if "쿠키만료추정" in LAST_AUTH_DIAG else
+                    " -> 쿠키 갱신보다 경로·구조 확인 우선"
+                    if auth_state in ("auth_failed", "not_found") else ""),
                  counts={"detailCalls": detail_calls,
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
