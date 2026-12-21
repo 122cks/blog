@@ -501,7 +501,7 @@ def stop(reason, kind="stopped"):
 
 
 def stop_timeout(label, exc):
-    stop(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패 "
+    stop(f"{label} 요청 타임아웃({type(exc).__name__}) 재시도 없이 중단 "
          "-> 서버 지연으로 구분", kind="timeout")
 
 
@@ -510,7 +510,7 @@ def stop_fail(label, exc):
 
 
 def fetch(session, url, label, auth_required=False):
-    """실패 시 STOP을 세우고 빈 문자열 반환. 타임아웃만 30초 쉰 뒤 1회 재시도."""
+    """실패 시 STOP을 세우고 빈 문자열 반환. 타임아웃도 재시도 없이 중단."""
     global LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 놀러와 요청을 중단합니다.", flush=True)
@@ -523,25 +523,17 @@ def fetch(session, url, label, auth_required=False):
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
     started = time.time()
-    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃이면 충분히
-    # 쉰 뒤 같은 회차에서 1회만 다시 시도하고, 그래도 안 되면 중단.
-    # 429·제한·캡차는 아래 상태/문구 검사에서 즉시 중단(재시도 없음).
-    res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"{label} 요청 타임아웃({type(exc).__name__}) -> "
-                      "서버 지연으로 보고 30초 기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            stop_timeout(label, exc)
-            return ""
-        except Exception as exc:
-            stop_fail(label, exc)
-            return ""
+    # 연결 15초·응답 90초로 넉넉히 기다린다. 타임아웃 1회면
+    # 같은 회차 재시도 없이 중단한다(쿨다운 후 다음 회차 1회 확인).
+    # 429·제한·캡차도 아래 상태/문구 검사에서 즉시 중단한다.
+    try:
+        res = session.get(url, timeout=(15, 90), allow_redirects=False)
+    except requests.Timeout as exc:
+        stop_timeout(label, exc)
+        return ""
+    except Exception as exc:
+        stop_fail(label, exc)
+        return ""
     LAST_REQUEST_AT = time.time()
     res = _follow_redirects(session, res, url, label)
     if res is None:

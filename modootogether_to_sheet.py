@@ -12,7 +12,7 @@ parseStatus만 전송하고 중단한다.
   추천, 기준 통과 없으면 플랫폼별 최소 1건 추천.
 - 실행 창: 평일 04:15·13:15 / 주말 07:15·14:15 KST부터 45분. 수동 검증은 MODOOTOGETHER_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
-  응답 90초, 30초 대기 후 1회 재시도. 429·403·제한·캡차는
+  응답 90초, 타임아웃 포함 재시도 없음. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
 """
 import html
@@ -438,7 +438,7 @@ def clean(raw):
 
 
 def fetch(session, url, label, allow_404=False):
-    """실패·인증 만료 시 STOP. 타임아웃만 30초 대기 후 1회 재시도."""
+    """실패·인증 만료 시 STOP. 타임아웃도 재시도 없이 즉시 중단."""
     global LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
@@ -450,24 +450,16 @@ def fetch(session, url, label, allow_404=False):
                REQUEST_DELAY - (time.time() - LAST_REQUEST_AT))
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
-    res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"{label} 타임아웃({type(exc).__name__}) -> 30초 "
-                      "기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"{label} 타임아웃 재시도 후에도 실패")
-            print(f"{label} 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
-            return ""
-        except Exception as exc:
-            mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
-            print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
-            return ""
+    try:
+        res = session.get(url, timeout=(15, 90), allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"{label} 타임아웃({type(exc).__name__}) 재시도 없이 중단")
+        print(f"{label} 타임아웃({type(exc).__name__}) -> 재시도 없이 중단", flush=True)
+        return ""
+    except Exception as exc:
+        mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
+        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+        return ""
     LAST_REQUEST_AT = time.time()
     res = _follow_redirects(session, res, url, label)
     if res is None:
@@ -1217,6 +1209,25 @@ def applied_page_evidence(page, cards, requested_path=""):
 
 
 
+def _applied_diag(path, page, cards):
+    """신청 목록 근거 실패 진단(추가 접속 없음, 본문·쿼리 미기록).
+
+    경로가 틀렸는지, 근거 문구만 부족한지, 로그인 폼인지 다음
+    회차 기록만으로 구분하기 위해 최종 경로와 표식 유무만 남긴다.
+    """
+    from urllib.parse import urlsplit as _us
+    text = clean(page or "")
+    final_path = _us(globals().get("LAST_FINAL_URL") or "").path or "-"
+    req_path = _us(path or "").path or "-"
+    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보", "마이 페이지"))
+    empty = any(m in text for m in APPLIED_EMPTY_MARKERS)
+    login_form = 'type="password"' in (page or "") or "type='password'" in (page or "")
+    card_status = any(_explicit_status(c.get("text") or "") for c in (cards or []))
+    return (f"{req_path}->{final_path} 카드{len(cards or [])} "
+            f"nav{int(nav)} 빈목록{int(empty)} 로그인폼{int(login_form)} "
+            f"카드상태{int(card_status)}")
+
+
 def applied_has_blanks(items):
     return any(it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
@@ -1368,12 +1379,15 @@ def main():
     page = None
     applied_cards = []
     applied_checked = False
+    applied_diag = []
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
             break
         if page is None:
+            from urllib.parse import urlsplit as _us
+            applied_diag.append(f"{_us(path).path} 404/410")
             continue
         cards = parse_cards(page) if page else []
         if applied_page_evidence(page, cards, path):
@@ -1382,8 +1396,9 @@ def main():
             applied_cards = cards
             applied_checked = True
             break
+        applied_diag.append(_applied_diag(path, page, cards))
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
-              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
+              f"({applied_diag[-1]}) -> 다음 후보, 대조완료로 기록하지 않음",
               flush=True)
         page = None
     if STOP:
@@ -1529,7 +1544,7 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가: " + "; ".join(applied_diag[:6]),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
