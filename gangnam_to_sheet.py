@@ -14,6 +14,13 @@
   로그에 남긴다. 인증이 통하면 신청 목록을 웹훅 payload appliedItems로
   신청내역에 반영하고, 이미 신청한 캠페인은 후보에서 제외한다.
 - GANGNAM_AUTH가 없으면 기존처럼 목록만 파싱하고 신청목록 확인불가로 표시한다.
+- 신청 목록 대조와 후보 수집은 분리한다(2026-12-22 사용자 지시):
+  신청 목록만의 실패(인증 실패·경로/구조 문제로 표식 없음·404·401)는
+  후보 상세 수집을 막지 않고, 후보 수집이 정상으로 끝났으면 실행 상태는
+  ok로 기록하며 신청 목록 대조만 확인불가(appliedChecked=0, 사유에 진단
+  서명)로 남긴다. 단 403·429·503·캡차·제한 문구·반복 타임아웃 같은
+  플랫폼 제한/이상 신호는 신청 목록에서 나와도 그 회차 요청을 전부
+  멈추고 제한 상태로 기록한다(후보 수집 정상으로 덮지 않는다).
 
 접속 제한 예방(리뷰노트 방식):
 - 하루 2번, 평일 06:15/15:15·주말 09:15/16:15 KST 실행만 허용(10분 창).
@@ -361,9 +368,10 @@ def mark_stop(kind, reason):
 
 
 def parse_status_payload(status=None, reason="", counts=None):
-    # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
+    # 캡차·타임아웃·인증 만료 중단은 not_found/ok로 덮지 않는다.
+    # (신청 목록만의 실패는 STOP을 세우지 않으므로 ok 기록이 가능하다.)
     if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
-            and status in (None, "not_found"):
+            and status in (None, "not_found", "ok"):
         status = STOP_KIND
         reason = STOP_REASON or reason
     if status is None:
@@ -1424,9 +1432,12 @@ def fetch_applied(session, urls):
     """신청 목록 페이지를 최대 MAX_APPLIED_CALLS회까지 시도한다.
 
     반환: (상태, 항목 목록). 상태는 "ok"(인증 통과) / "auth_failed" /
-    "not_found"(경로 후보 전부 404·홈 이동) / "stopped"(제한 징조로 중단).
-    로그인·옛 주소 이동은 따라가지 않는다. 404만 다음 후보로 넘어가고,
-    타임아웃·429·403·제한 문구는 STOP_REQUESTS를 세워 그 회차를 멈춘다.
+    "not_found"(경로 후보 전부 404·홈 이동·표식 없는 200) / "error"
+    (신청 목록만의 HTTP 오류) / "stopped"(제한 징조로 중단).
+    로그인·옛 주소 이동은 따라가지 않는다. 404만 다음 후보로 넘어간다.
+    신청 목록만의 실패(auth_failed·not_found·error·401)는 STOP_REQUESTS를
+    세우지 않아 후보 수집이 계속되고, 타임아웃·429·403·503·캡차·제한
+    문구 같은 플랫폼 제한 신호만 STOP_REQUESTS를 세워 그 회차를 멈춘다.
     인증이 통한 페이지에서는 선정/체험중 탭 링크를 같은 상한 안에서
     추가로 확인해 신청중 탭에 없는 선정 건까지 합친다.
     """
@@ -1497,19 +1508,37 @@ def fetch_applied(session, urls):
                   f"({diag})", flush=True)
             continue
         if res.status_code != 200:
-            mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
-                      f"신청 목록 HTTP {res.status_code} "
-                      + _record_auth_diag(url, res.text or "", 0,
-                                          res.status_code))
-            print(f"신청 목록 시도 {calls}: {url} -> HTTP {res.status_code} "
-                  "-> 이번 회차 중단, 재시도 없음", flush=True)
-            return "stopped", list(collected.values())
+            diag = _record_auth_diag(url, res.text or "", 0,
+                                     res.status_code)
+            if res.status_code in (403, 429, 503):
+                # 플랫폼 제한 신호: 후보 수집까지 포함해 그 회차를 멈춘다.
+                mark_stop("restricted",
+                          f"신청 목록 HTTP {res.status_code} " + diag)
+                print(f"신청 목록 시도 {calls}: {url} -> HTTP "
+                      f"{res.status_code} 제한 신호 -> 이번 회차 중단, "
+                      "재시도 없음", flush=True)
+                return "stopped", list(collected.values())
+            if res.status_code == 401:
+                # 인증만의 실패: 후보 수집은 계속하고 대조만 확인불가.
+                print(f"신청 목록 시도 {calls}: {url} -> HTTP 401 인증 실패, "
+                      f"후보 수집은 계속 ({diag})", flush=True)
+                return ("auth_failed", list(collected.values())) \
+                    if not auth_ok else ("ok", list(collected.values()))
+            # 그 밖의 HTTP 오류는 신청 목록만의 실패로 분리한다.
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP "
+                  f"{res.status_code}, 후보 수집은 계속 ({diag})",
+                  flush=True)
+            return ("error", list(collected.values())) \
+                if not auth_ok else ("ok", list(collected.values()))
         _fix_encoding(res)
         page = res.text
-        if "비정상적인 접근" in page:
-            mark_stop("restricted", "신청 목록 제한 문구 감지 "
+        if any(p in page for p in ("비정상적인 접근", "자동입력 방지",
+                                   "보안문자", "Too Many Requests")) \
+                or ("captcha" in page.lower()
+                    and _captcha_is_challenge(page)):
+            mark_stop("restricted", "신청 목록 제한 문구/캡차 감지 "
                       + _record_auth_diag(url, page, 0, 200))
-            print("신청 목록 제한 문구 감지 -> 이번 회차 중단, 재시도 없음",
+            print("신청 목록 제한 문구/캡차 감지 -> 이번 회차 중단, 재시도 없음",
                   flush=True)
             return "stopped", list(collected.values())
         if is_login_page(page):
@@ -1556,6 +1585,15 @@ def fetch_applied(session, urls):
                           "(상한 안에서 확인)", flush=True)
             continue
         diag = _record_auth_diag(url, page, len(items), 200)
+        if urlsplit(url).path == "/mypage/index.php":
+            # 전날까지 인증·대조가 확인된 실주소가 표식 없는 200을 주면
+            # 세션/구조 문제이지 경로 문제가 아니다. 추측 경로를 더
+            # 찌르지 않고 신청 목록 대조만 확인불가로 분리해 후보
+            # 수집을 계속한다(2026-12-22 02:01 구조문제추정 사례).
+            print(f"신청 목록 시도 {calls}: {url} -> HTTP 200이나 나의 캠페인 "
+                  f"표시·캠페인 카드 없음, 알려진 실주소라 추측 경로 탐색을 "
+                  f"멈추고 후보 수집은 계속 ({diag})", flush=True)
+            break
         print(f"신청 목록 시도 {calls}: {url} -> HTTP 200이나 나의 캠페인 표시·"
               f"캠페인 카드 없음, 다음 후보 확인 ({diag})", flush=True)
     if auth_ok:
@@ -1641,16 +1679,17 @@ def main():
             print(f"신청 목록 대조 완료: 신청 {len(applied_items)}건, "
                   "이미 신청한 캠페인은 후보에서 제외합니다.", flush=True)
         elif auth_state == "auth_failed":
-            print("인증 실패: 목록 파싱은 유지하고 후보를 신청목록 확인불가로 "
+            print("인증 실패: 후보 수집은 계속하고 후보를 신청목록 확인불가로 "
                   "표시합니다.", flush=True)
         elif auth_state == "stopped":
-            print("신청 목록 확인 중 중단 신호: 목록 파싱은 유지하고 후보를 "
-                  "신청목록 확인불가로 표시합니다.", flush=True)
+            print("신청 목록 확인 중 제한/이상 신호: 그 회차 추가 요청을 "
+                  "멈추고 후보를 신청목록 확인불가로 표시합니다.", flush=True)
         elif auth_state == "not_found":
-            print("신청 목록 경로를 찾지 못함: 목록 파싱은 유지하고 후보를 "
-                  "신청목록 확인불가로 표시합니다. 실제 나의 캠페인 주소를 "
-                  "GANGNAM_APPLIED_URL로 지정하면 다음 회차부터 그 경로를 씁니다.",
-                  flush=True)
+            print("신청 목록 대조 불가(경로/구조): 후보 수집은 계속하고 "
+                  "후보를 신청목록 확인불가로 표시합니다.", flush=True)
+        elif auth_state == "error":
+            print("신청 목록 HTTP 오류: 후보 수집은 계속하고 후보를 "
+                  "신청목록 확인불가로 표시합니다.", flush=True)
     # 끝난 신청(미선정·종료·리뷰등록완료)은 removed로 분리한다.
     # 대조 성공(auth ok)일 때만 보내고, 아니면 send_webhook 게이트가 막는다.
     removed_applied_ids = []
@@ -1667,6 +1706,11 @@ def main():
             else:
                 kept_applied.append(item)
         applied_items = kept_applied
+    elif auth_state != "stopped":
+        # 대조가 안 된 회차의 미검증 신청 항목은 신청내역에 반영하지
+        # 않는다(후보 제외에도 쓰지 않고 신청목록 확인불가로만 표시).
+        # stopped는 인증 통과한 페이지에서 모은 부분 항목이라 유지한다.
+        applied_items = []
     applied_ids = {item["campaignId"] for item in applied_items} | set(
         removed_applied_ids)
     candidate_status = (
@@ -1780,24 +1824,47 @@ def main():
           f"(상세조회 {detail_calls}회, 인증 상태={auth_state}). "
           "시트 웹훅 전송 중...", flush=True)
     # 후보 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
-    # 인증 미통과를 status=ok로 덮지 않는다. 조회 기록에 사유가 남아야
-    # 신청 0건 대조로 오인하지 않는다(2026-12-20 not_found 사례).
+    # 후보 수집과 신청 목록 대조를 분리해 기록한다(2026-12-22 지시):
+    # - 목록·상세 수집이 제한 신호 없이 끝났으면 후보 수집 정상(ok)으로
+    #   기록하고, 신청 목록 대조 실패는 appliedChecked=0과 사유의 진단
+    #   서명으로만 남긴다(전체 실패로 기록하지 않는다).
+    # - 제한/이상 신호로 멈춘 회차는 그 상태(restricted/timeout 등)로
+    #   기록해 후보 수집 정상으로 덮지 않는다.
+    # 신청 0건 대조로 오인하지 않도록 확인불가 사유는 반드시 남긴다.
+    applied_checked = auth_state == "ok"
+    candidate_checked = not STOP_REQUESTS and auth_state != "stopped"
+    if not candidate_checked:
+        # parse_status_payload가 STOP_KIND를 쓰고, STOP 없이 stopped만
+        # 온 예외 경로도 ok로 기록하지 않는다.
+        final_status = None if STOP_KIND else "stopped"
+        final_reason = (
+            f"{STOP_REASON or '요청 중단'}; 후보 수집 중단, "
+            + ("신청 목록 대조 완료" if applied_checked else
+               f"신청 목록 대조 확인불가({auth_state})"))
+    elif applied_checked:
+        final_status = "ok"
+        final_reason = _applied_status_reason(status_counts, applied_items)
+    else:
+        final_status = "ok"
+        final_reason = (
+            f"후보 수집 정상(후보 {len(candidate_items)}건), "
+            f"신청 목록 대조 확인불가({auth_state}): "
+            f"{LAST_AUTH_DIAG or '진단서명 없음'}"
+            + (" -> GANGNAM_AUTH 쿠키 갱신 필요"
+               if "쿠키만료추정" in LAST_AUTH_DIAG else
+               " -> 쿠키 갱신보다 경로·구조 확인 우선"
+               if auth_state in ("auth_failed", "not_found") else ""))
     send_webhook(session, applied_items, candidate_items,
                  removed_applied_ids=removed_applied_ids,
-                 applied_checked=(auth_state == "ok"),
-                 status=None if auth_state == "ok" else auth_state,
-                 reason=_applied_status_reason(status_counts, applied_items) if auth_state == "ok" else
-                 f"신청 목록 인증 미통과({auth_state}): 신청목록 확인불가, "
-                 f"{LAST_AUTH_DIAG or '진단서명 없음'}"
-                 + (" -> GANGNAM_AUTH 쿠키 갱신 필요"
-                    if "쿠키만료추정" in LAST_AUTH_DIAG else
-                    " -> 쿠키 갱신보다 경로·구조 확인 우선"
-                    if auth_state in ("auth_failed", "not_found") else ""),
+                 applied_checked=applied_checked,
+                 status=final_status,
+                 reason=final_reason,
                  counts={"detailCalls": detail_calls,
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
                          "authState": auth_state,
-                         "appliedChecked": 1 if auth_state == "ok" else 0})
+                         "candidateChecked": 1 if candidate_checked else 0,
+                         "appliedChecked": 1 if applied_checked else 0})
 
 
 if __name__ == "__main__":
