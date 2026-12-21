@@ -81,6 +81,22 @@ def captcha_challenge_or_suspect(text, label):
         print(note, flush=True)
     return "suspect"
 LOGIN_MARKERS = ["/login", "/signin", "/sign-in", "auth/login"]
+LOGIN_PAGE_PHRASES = ["로그인이 필요", "로그인 후 이용", "로그인해주세요",
+                      "로그인 해주세요", "회원 로그인", "아이디와 비밀번호"]
+
+
+def diagnose_not_found(page, final_path=""):
+    """지표 미발견 원인을 로그인 페이지 여부로 구분한다(값 추정 금지).
+
+    로그인 문구가 있으면 쿠키 만료·비로그인 추정, 없으면 페이지 구조·
+    추출 규칙 문제로 기록한다. 최종 경로는 진단용으로만 남긴다.
+    """
+    text = clean(page)
+    if any(p in text for p in LOGIN_PAGE_PHRASES):
+        kind = "로그인 페이지 문구 발견 -> 쿠키 만료·비로그인 추정"
+    else:
+        kind = "로그인 문구 없음 -> 페이지 구조·추출 규칙 확인 필요"
+    return f"{kind} (최종 경로 {final_path or '미확인'})"
 GRADE_WORDS = ["BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND",
                "VIP", "VVIP", "BASIC", "PREMIUM", "브론즈", "실버",
                "골드", "플래티넘", "다이아몬드"]
@@ -344,6 +360,7 @@ class MetricRunner:
         self.started_at = ""
         self.stop_kind = ""
         self.stop_reason = ""
+        self.last_final_path = ""
         self.last_request_at = 0.0
         self.requests_made = 0
 
@@ -433,6 +450,7 @@ class MetricRunner:
             return ""
         final = res.url or ""
         final_path = urlparse(final).path or "/"
+        self.last_final_path = final_path
         if any(m in final for m in LOGIN_MARKERS):
             self.mark_stop("auth_expired",
                            f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
@@ -528,10 +546,11 @@ class MetricRunner:
         item, details = EXTRACTORS[cfg["key"]](
             cfg, clean(page), page, now, url)
         if item is None:
-            print(f"{cfg['platform']} 지표 문구 미발견 -> 확인 불가로 기록 "
-                  "(로그인 상태·페이지 구조 확인 필요)", flush=True)
+            diag = diagnose_not_found(page, self.last_final_path)
+            print(f"{cfg['platform']} 지표 문구 미발견 -> {diag}",
+                  flush=True)
             self.send_webhook([], [], status="not_found",
-                              reason="지표 문구 미발견(페이지 구조·로그인 상태 확인 필요)")
+                              reason=f"지표 문구 미발견: {diag}")
             return
         print(f"{cfg['platform']} 지표: 등급={item['grade'] or '-'} "
               f"지수={item['indexScore']} 총점={item['totalScore']} "
@@ -541,3 +560,4 @@ class MetricRunner:
 
 def run_metric(cfg):
     MetricRunner(cfg).run()
+
