@@ -9,11 +9,14 @@ parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으�
 떨어지면 세션 만료로 보고 즉시 중단·재시도하지 않으며, 신청
 0건으로 기록하지 않는다.
 
-- 신청 목록: 메인 또는 메인에서 실제 '마이페이지' 라벨 링크로
-  도달한 페이지에서 '지원현황' 등 신청 목록 라벨이 붙은 실제
-  링크를 발견한 경우에만 그 경로 1개만 시도한다. 하드코딩
-  경로·URL 문자열 추측·후보 순회는 하지 않으며, 라벨 링크가
-  없으면 신청목록 확인불가로 분리한다(2026-12-21).
+- 신청 목록: 메인에서 '지원현황' 등 신청 목록 라벨 링크를
+  발견하면 그 1개만 시도한다. 메인 헤더는 클라이언트 렌더링이라
+  서버 HTML에 마이페이지·지원현황 링크가 없을 수 있어(2026-12-21
+  12:51·12:56 실행에서 라벨 링크 없음으로 확인불가), 그 경우
+  실측 확인된 마이페이지(/next/mypage, 로그인 시 프로필 표시
+  확인) 1개만 열어 그 안에서 라벨 링크를 찾는다. 그 외 경로
+  추측·후보 순회는 하지 않으며, 그래도 라벨 링크가 없으면
+  발견한 라벨 목록을 사유에 남기고 확인불가로 분리한다.
 - 비고: 목록 주소 미확인이라 메인 카드 수집
 - 후보 기준: 블로그 방문형만, 포함 지역(서울 강서/영등포·부천
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
@@ -1294,7 +1297,67 @@ def _extract_anchors(page):
             if am:
                 label = html.unescape(am.group(1) or am.group(2) or "").strip()
         anchors.append((href, label))
+    # RSC 페이로드에만 있는 링크(클라이언트 메뉴)도 같은 필터로 병합
+    seen = {(h, _norm_label(l)) for h, l in anchors}
+    for href, label in _extract_rsc_anchors(page):
+        low = href.lower()
+        if (not href or href.startswith(("//", "#", "javascript:"))
+                or any(k in low for k in ("login", "logout", "partners",
+                                          "advertiser", "register"))):
+            continue
+        if href.startswith("http"):
+            if not _same_site_url(href):
+                continue
+            from urllib.parse import urlsplit
+            parts = urlsplit(href)
+            href = parts.path + (("?" + parts.query) if parts.query else "")
+        elif not href.startswith("/"):
+            href = "/" + href
+        href = href.split("#")[0]
+        if not href or href == "/" or (href, _norm_label(label)) in seen:
+            continue
+        seen.add((href, _norm_label(label)))
+        anchors.append((href, label))
     return anchors
+
+
+# 실측 확인된 마이페이지 경로(2026-12-20 브라우저에서 로그인 시
+# 프로필 표시 확인, 2026-12-21 12:48 파싱에서 로그인 리다이렉트
+# 확인). 메인 서버 HTML에 라벨 링크가 없을 때만 이 1개를 연다.
+VERIFIED_MYPAGE_PATH = "/next/mypage"
+
+
+def _extract_rsc_anchors(page):
+    """Next.js RSC flight/JSON 속 href-라벨 쌍 추출.
+
+    클라이언트 렌더링 메뉴는 <a> 태그가 아니라
+    self.__next_f 페이로드에 \\"href\\":\\"/next/...\\",
+    \\"children\\":\\"지원현황\\" 형태로만 있을 수 있다.
+    이스케이프를 풀고 href 주변 창에서 라벨을 찾는다.
+    """
+    if not page:
+        return []
+    norm = (page.replace('\\"', '"').replace("\\/", "/")
+            .replace("\\u002f", "/").replace("\\u002F", "/"))
+    norm = html.unescape(norm)
+    known = APPLIED_LINK_LABELS + ("마이페이지",)
+    out = []
+    for m in re.finditer(r'"href"\s*:\s*"([^"]+)"', norm):
+        href = m.group(1).strip()
+        window = norm[max(0, m.start() - 200):m.end() + 400]
+        label = ""
+        cm = re.search(r'"children"\s*:\s*"([^"]{1,40})"', window)
+        if cm:
+            label = cm.group(1).strip()
+        if not label:
+            # children 라벨이 없을 때만 주변 창의 알려진 라벨로 보완
+            # (이웃 메뉴 라벨을 엉뚱한 href에 붙이는 오인 방지)
+            hit = [k for k in known if k in _norm_label(window)]
+            if not hit:
+                continue
+            label = hit[0]
+        out.append((href, label))
+    return out
 
 
 def discover_applied_links(page):
@@ -1403,8 +1466,9 @@ def main():
     applied_checked = False
     target = discover_applied_links(home)
     via = "메인"
+    diag_labels = _anchor_labels(home)
     if not target and home:
-        my_path = discover_mypage_path(home)
+        my_path = discover_mypage_path(home) or VERIFIED_MYPAGE_PATH
         if my_path:
             my_page = fetch(session, urljoin(BASE_URL, my_path),
                             f"마이페이지 링크({my_path})", allow_404=True)
@@ -1419,13 +1483,11 @@ def main():
                 else:
                     target = discover_applied_links(my_page)
                     via = f"마이페이지({my_path})"
+                    diag_labels = _anchor_labels(my_page)
                     if not target:
                         print("마이페이지에서 신청 목록 라벨 링크를 찾지 "
                               f"못함. 발견한 링크 라벨: "
-                              f"{_anchor_labels(my_page)}", flush=True)
-        else:
-            print("메인에서 신청 목록·마이페이지 라벨 링크를 찾지 못함. "
-                  f"발견한 링크 라벨: {_anchor_labels(home)}", flush=True)
+                              f"{diag_labels}", flush=True)
     if target and not applied_checked and not STOP:
         path, label = target[0]
         print(f"신청 목록 링크 확정: {via}의 '{label}' -> {path} "
@@ -1500,8 +1562,12 @@ def main():
         if STOP or search_calls >= MAX_SEARCH_CALLS:
             break
         search_calls += 1
-        page = fetch(session, urljoin(BASE_URL, path),
-                     f"지역 검색({label})", allow_404=True)
+        if path == "/" and home:
+            page = home  # 메인 재요청 없이 재사용(접속 횟수 절감)
+            print("지역 검색(메인): 첫 메인 응답 재사용", flush=True)
+        else:
+            page = fetch(session, urljoin(BASE_URL, path),
+                         f"지역 검색({label})", allow_404=True)
         if STOP:
             break
         if not page:
@@ -1581,7 +1647,10 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason="" if applied_checked else "신청 목록 경로 확인 불가",
+                 reason="" if applied_checked else (
+                     "신청 목록 경로 확인 불가(메인·마이페이지에서 "
+                     "지원현황 라벨 링크 없음, 발견 라벨: "
+                     + ",".join(diag_labels[:12]) + ")"),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
