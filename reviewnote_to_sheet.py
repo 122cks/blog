@@ -477,8 +477,11 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
 
 LIST_PAGE_DELAY = 10.0
 
+# 명시 시간 필드를 scheduleInformation(가이드 문장)보다 먼저 본다.
+# 2026-12-21 인라이크: scheduleInformation의 "픽업하시기 이틀전까지
+# 예약부탁드립니다"가 시간으로 먼저 잡혀 실제 체험시간(오후 12:30~7:30)이
+# 밀리고, possible_time이 비어 있지 않아 상세 조회까지 건너뛰었다.
 TIME_FIELD_KEYS = [
-    "scheduleInformation",
     "possibleTime",
     "visitTime",
     "availableTime",
@@ -486,6 +489,7 @@ TIME_FIELD_KEYS = [
     "openTime",
     "useTime",
     "reservationTime",
+    "scheduleInformation",
     "timeGuide",
     "visitGuide",
     "reservationGuide",
@@ -1116,6 +1120,19 @@ def extract_contact(obj):
     return ""
 
 
+_CLOCK_TIME_RE = re.compile(
+    r"(?:오전|오후)\s*\d{1,2}(?:\s*시(?:\s*\d{1,2}\s*분)?|:\d{2})"
+    r"|\d{1,2}:\d{2}|\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?")
+_GUIDE_LIKE_TIME_KEYS = {
+    "scheduleInformation", "timeGuide", "visitGuide",
+    "reservationGuide", "guide", "notice", "description",
+}
+
+
+def has_clock_time(text):
+    return bool(_CLOCK_TIME_RE.search(str(text or "")))
+
+
 def extract_available_time(obj):
     if not isinstance(obj, dict):
         return ""
@@ -1123,30 +1140,38 @@ def extract_available_time(obj):
     days = str(obj.get("possibleDays") or "").strip()
     impossible = str(obj.get("impossibleDays") or "").strip()
 
+    candidates = []  # (시계 표기 여부, 가이드성 필드 여부, 텍스트)
     for key in TIME_FIELD_KEYS:
         val = obj.get(key)
         if isinstance(val, list):
             val = ", ".join(str(x).strip() for x in val if str(x).strip())
-        if isinstance(val, str):
-            text = re.sub(r"<[^>]+>", " ", val)
-            text = re.sub(r"\s+", " ", text).strip()
-            if not text:
+        if not isinstance(val, str):
+            continue
+        text = re.sub(r"<[^>]+>", " ", val)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            continue
+        if key in _GUIDE_LIKE_TIME_KEYS:
+            matches = re.findall(
+                r"[^.。\n]*(?:오전|오후|\d{1,2}\s*시|\d{1,2}:\d{2})[^.。\n]*",
+                text,
+            )
+            if not matches:
+                # 시계 표기 없는 가이드 문장(예약 안내 등)은 시간이 아니다.
                 continue
-            if key in ("guide", "visitGuide", "reservationGuide", "notice", "description"):
-                matches = re.findall(
-                    r"[^.。\n]*(?:오전|오후|\d{1,2}\s*시|\d{1,2}:\d{2}|월~|평일|주말|방문\s*가능|예약\s*가능)[^.。\n]*",
-                    text,
-                )
-                if matches:
-                    text = " / ".join(m.strip() for m in matches[:2])
-                else:
-                    continue
-            combined = text
-            if days and days not in combined:
-                combined = f"{days} {combined}".strip()
-            if impossible:
-                combined = f"{combined} (불가: {impossible})"
-            return combined[:120]
+            text = " / ".join(m.strip() for m in matches[:2])
+        candidates.append((has_clock_time(text),
+                           key in _GUIDE_LIKE_TIME_KEYS, text))
+
+    # 시계 표기가 있는 값을 최우선, 그다음 명시 시간 필드 순으로 고른다.
+    candidates.sort(key=lambda item: (not item[0], item[1]))
+    if candidates:
+        combined = candidates[0][2]
+        if days and days not in combined:
+            combined = f"{days} {combined}".strip()
+        if impossible:
+            combined = f"{combined} (불가: {impossible})"
+        return combined[:120]
 
     if days:
         return f"{days} (불가: {impossible})" if impossible else days
@@ -1900,9 +1925,11 @@ def main():
         avail_time = extract_available_time(c)
         contact = extract_contact(c)
         detail = {}
-        if cid and not rate_limited and (not avail_time or not contact):
+        if cid and not rate_limited and (not has_clock_time(avail_time) or not contact):
             detail = get_detail(cid)
-            avail_time = avail_time or extract_available_time(detail)
+            detail_time = extract_available_time(detail)
+            if has_clock_time(detail_time) or not avail_time:
+                avail_time = detail_time or avail_time
             contact = contact or extract_contact(detail)
 
         items.append({
@@ -2010,10 +2037,12 @@ def main():
         keywords = extract_keywords(c, None, business_guide)
 
         detail = {}
-        if cid and not rate_limited and (not possible_time or not contact or not business_guide):
+        if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide):
             detail = get_detail(cid)
             possible_days = possible_days or _s(detail.get("possibleDays"))
-            possible_time = possible_time or extract_available_time(detail)
+            detail_time = extract_available_time(detail)
+            if has_clock_time(detail_time) or not possible_time:
+                possible_time = detail_time or possible_time
             impossible_days = impossible_days or _s(detail.get("impossibleDays"))
             contact = contact or extract_contact(detail)
             offer = offer or _s(detail.get("offer"))
