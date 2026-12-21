@@ -9,8 +9,11 @@ parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으�
 떨어지면 세션 만료로 보고 즉시 중단·재시도하지 않으며, 신청
 0건으로 기록하지 않는다.
 
-- 신청 목록: 확인된 /next/mypage와 메인에서 발견한 '지원현황'
-  링크만 시도한다(추측 경로 순회 금지, 접속 횟수 절감).
+- 신청 목록: 메인 또는 메인에서 실제 '마이페이지' 라벨 링크로
+  도달한 페이지에서 '지원현황' 등 신청 목록 라벨이 붙은 실제
+  링크를 발견한 경우에만 그 경로 1개만 시도한다. 하드코딩
+  경로·URL 문자열 추측·후보 순회는 하지 않으며, 라벨 링크가
+  없으면 신청목록 확인불가로 분리한다(2026-12-21).
 - 비고: 목록 주소 미확인이라 메인 카드 수집
 - 후보 기준: 블로그 방문형만, 포함 지역(서울 강서/영등포·부천
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
@@ -44,7 +47,6 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ['/next/mypage']
 SEARCH_URLS = [('메인', '/')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://popomon\.com)?/(?:next/)?campaign/(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
@@ -1133,60 +1135,45 @@ APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 
-def applied_page_evidence(page, cards, requested_path=""):
-    """신청 목록 페이지라는 근거가 있으면 True.
+def applied_page_evidence(page, cards, requested_path="", link_label=""):
+    """신청 목록 페이지라는 내용 근거가 있으면 True.
 
-    2026-12-21 수정: 근거 검사를 너무 좁혀 어제 통과하던
-    리뷰플레이스·츄블·어디야·아싸뷰·모두모여 등이 전부
-    not_found로 떨어졌다. 실제 신청 목록은 제목 문구가
-    플랫폼마다 달라(신청현황·참여내역 등) 고정 문구만으로는
-    못 잡는다. 대신 (1) 신청 카드 표식, (2) 신청 목록 제목,
-    (3) 요청한 마이페이지 경로에 그대로 머물렀고(메인으로
-    리다이렉트되지 않음) 로그인 내비가 있는 경우를 근거로
-    인정한다. 메인으로 떨어진 공개 카드 페이지는 최종 경로가
-    '/'라 (3)에 걸리지 않아 디너의여왕 가짜 신청 사고를 막는다.
+    내비게이션에 '지원현황'·'신청내역' 문구가 있다는 것만으로는
+    인정하지 않는다(프로필 화면에도 같은 메뉴가 있어 가짜
+    신청 0건 대조완료가 된다). 다음 중 하나가 있어야 한다.
+    (1) 상태 표식(선정·미선정·신청완료 등)이 붙은 카드
+    (2) 신청/지원 목록이 비었다는 명시 문구
+    (3) 신청 목록 제목(h1~h4·title)과 건수 표기가 함께 있음
+    메인으로 리다이렉트된 공개 카드 페이지는 항상 False다
+    (디너의여왕 가짜 신청 사고 방지).
     """
     text = clean(page or "")
     from urllib.parse import urlsplit as _us
     final_path = _us(globals().get("LAST_FINAL_URL") or "").path.lower()
-    req_path = _us(requested_path or "").path.lower()
-    main_redirect = final_path in ("", "/", "/index.php", "/index.html",
-                                  "/main.php", "/main")
-    specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
-                "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
-                "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
-                "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
-                "참여내역", "참여 내역", "신청한 내역", "체험내역",
-                "진행중인 체험", "진행 중인 체험", "지원현황",
-                "지원 현황", "지원한 캠페인", "지원 내역")
-    if not main_redirect and any(m in text for m in specific):
-        return True
+    if final_path in ("", "/", "/index.php", "/index.html",
+                      "/main.php", "/main"):
+        return False
     if cards and any(_explicit_status(c.get("text") or "")
                      or any(m in (c.get("text") or "") for m in
                             ("신청취소", "리뷰작성", "발표일", "선정발표"))
                      for c in cards):
         return True
-    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
-                                  "마이 페이지"))
-    if not main_redirect and nav and any(m in text for m in ("신청내역", "신청 내역",
-                                       "신청 목록", "내 신청")):
+    if any(m in text for m in APPLIED_EMPTY_MARKERS) or re.search(
+            r"(지원한|신청한|참여한|선정된)?\s*(캠페인|내역|목록|지원|신청)"
+            r"[^\n]{0,10}(없습니다|없어요|없음)", text):
         return True
-    if not main_redirect and nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
-        return True
-    # 요청한 마이페이지 경로에 머물렀고 로그인 상태면 신청 목록으로 본다.
-    stayed = bool(req_path) and not main_redirect and (
-        final_path == req_path or final_path.startswith(req_path.rstrip("/")))
-    my_like = any(k in (req_path or final_path) for k in
-                  ("mypage", "/my", "happy_member", "my_campaign"))
-    # 포포몬 /next/mypage는 프로필 화면일 수 있어 경로 체류+내비만으로
-    # 신청 0건 대조완료를 만들지 않는다. 지원/신청 표식이나 빈 목록
-    # 문구, 상태 카드가 함께 있을 때만 인정한다(가짜 0건 방지).
-    if stayed and my_like and nav and any(
-            m in text for m in ("지원현황", "지원 현황", "신청내역",
-                                "신청 내역", "선정", "지원한")):
+    headings = " ".join(
+        clean(h) for h in re.findall(
+            r"<(?:h[1-4]|title)\b[^>]*>(.*?)</(?:h[1-4]|title)>",
+            page or "", flags=re.I | re.S))
+    heading_norm = re.sub(r"[^0-9A-Za-z가-힣]", "", headings)
+    if any(re.sub(r"[^0-9A-Za-z가-힣]", "", m) in heading_norm
+           for m in APPLIED_STRONG_MARKERS + ("지원현황", "지원 현황",
+                                              "신청현황", "참여내역")) \
+            and re.search(r"(지원|신청|선정|참여|총)[^\n]{0,12}\d+\s*(건|개)",
+                          text):
         return True
     return False
-
 
 
 def applied_has_blanks(items):
@@ -1258,24 +1245,36 @@ def fallback_candidate(cards, applied_ids, seen_ids):
     return pool[0][3]
 
 
-def discover_applied_path(session, page):
-    """마이페이지/신청 목록 링크를 페이지에서 찾아 후보로 둔다.
+# 신청 목록으로 인정하는 링크 라벨(공백·기호 제거 후 비교).
+# URL에 mypage 등이 들어 있다는 이유만으로는 후보로 삼지 않는다.
+APPLIED_LINK_LABELS = ("지원현황", "신청내역", "신청현황", "지원내역",
+                       "참여내역", "참여현황", "신청한캠페인",
+                       "지원한캠페인", "내캠페인", "나의캠페인",
+                       "선정현황", "선정내역", "체험내역", "신청목록",
+                       "지원목록")
 
-    외부 도메인·프로토콜 상대 주소(//evil/...)는 인증 쿠키가
-    새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
-    않으며, &amp;를 풀고 중복을 제거한다.
-    """
-    found = []
-    # '지원현황' 링크는 경로 이름과 무관하게 최우선 후보로 둔다.
-    for href, label in re.findall(
-            r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"][^>]*>(.*?)</a>",
-            page or "", flags=re.I | re.S):
-        label_text = clean(label)
-        if not any(k in label_text for k in
-                   ("지원현황", "지원 현황", "신청내역", "신청 내역")):
+
+def _norm_label(label):
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", label or "")
+
+
+def _extract_anchors(page):
+    """(경로, 라벨) 목록. 같은 사이트 링크만, 액션·외부 링크 제외."""
+    anchors = []
+    for attrs, inner in re.findall(r"<a\b([^>]*)>(.*?)</a>",
+                                   page or "", flags=re.I | re.S):
+        m = re.search(r"href\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+                      attrs, flags=re.I)
+        if not m:
             continue
-        href = html.unescape(href).strip()
-        if href.startswith("//") or "login" in href.lower():
+        href = html.unescape(next(g for g in m.groups() if g is not None)).strip()
+        low = href.lower()
+        if (not href or href.startswith(("//", "#", "javascript:",
+                                         "mailto:", "tel:"))
+                or any(k in low for k in ("login", "logout", "sess_destroy",
+                                          "partners", "partner",
+                                          "advertiser", "business",
+                                          "register"))):
             continue
         if href.startswith("http"):
             if not _same_site_url(href):
@@ -1286,36 +1285,73 @@ def discover_applied_path(session, page):
         elif not href.startswith("/"):
             href = "/" + href
         href = href.split("#")[0]
-        if href and href not in found:
-            found.append(href)
-    for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
-        href = html.unescape(href).strip()
-        low = href.lower()
-        if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
-                                  "register", "javascript:")):
+        if not href or href == "/":
             continue
-        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
-                                      "application", "applied")):
-            continue
-        if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
-            continue
-        if href.startswith("//"):
-            continue
-        if href.startswith("http"):
-            if not _same_site_url(href):
-                continue
-            from urllib.parse import urlsplit
-            parts = urlsplit(href)
-            path = parts.path + (("?" + parts.query) if parts.query else "")
-        elif href.startswith("/"):
-            path = href
-        else:
-            path = "/" + href
-        path = path.split("#")[0]
-        if path and path not in found:
-            found.append(path)
-    return found[:4]
+        label = clean(inner)
+        if not label:
+            am = re.search(r"(?:aria-label|title)\s*=\s*"
+                           r"(?:\"([^\"]*)\"|'([^']*)')", attrs, flags=re.I)
+            if am:
+                label = html.unescape(am.group(1) or am.group(2) or "").strip()
+        anchors.append((href, label))
+    return anchors
 
+
+def discover_applied_links(page):
+    """신청 목록 라벨이 붙은 실제 링크만 (경로, 라벨) 순으로 반환.
+
+    '신청하기' 같은 액션 라벨과 URL 문자열만 그럴듯한 링크는
+    제외한다. 정확히 일치하는 라벨을 먼저 둔다.
+    """
+    ranked = []
+    for idx, (href, label) in enumerate(_extract_anchors(page)):
+        norm = _norm_label(label)
+        if not norm or "하기" in norm:
+            continue
+        rank = None
+        for strong in APPLIED_LINK_LABELS:
+            if norm == strong:
+                rank = 0
+                break
+            if norm.startswith(strong):
+                rank = 1
+                break
+            if strong in norm and len(norm) <= len(strong) + 4:
+                rank = 2
+                break
+        if rank is not None:
+            ranked.append((rank, idx, href, label))
+    ranked.sort()
+    out, seen = [], set()
+    for _rank, _idx, href, label in ranked:
+        if href not in seen:
+            seen.add(href)
+            out.append((href, label))
+    return out
+
+
+def discover_applied_path(session, page):
+    """호환용: 신청 목록 라벨 링크의 경로만 반환(추측 경로 없음)."""
+    return [href for href, _label in discover_applied_links(page)]
+
+
+def discover_mypage_path(page):
+    """'마이페이지' 라벨이 붙은 실제 링크 1개. 없으면 빈 문자열."""
+    for href, label in _extract_anchors(page):
+        if _norm_label(label) == "마이페이지":
+            return href
+    return ""
+
+
+def _anchor_labels(page, limit=20):
+    """진단용: 페이지에서 발견한 링크 라벨 목록(추가 접속 없음)."""
+    labels = []
+    for _href, label in _extract_anchors(page):
+        if label and label not in labels:
+            labels.append(label[:30])
+        if len(labels) >= limit:
+            break
+    return labels
 
 def main():
     global PARSE_STARTED_AT
@@ -1354,38 +1390,60 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
+    # 1단계: 내 신청 목록. 실제 링크 라벨 근거로만 이동한다.
+    # 메인에 신청 목록 라벨 링크가 있으면 그 1개만, 없으면 메인에서
+    # '마이페이지' 라벨 링크로 도달한 페이지에서 신청 목록 라벨
+    # 링크를 찾아 그 1개만 시도한다. 하드코딩 경로·URL 추측·
+    # 후보 순회는 하지 않는다. 링크가 없으면 확인불가로 분리한다.
     home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
-    paths = []
-    for p in discover_applied_path(session, home) + list(APPLIED_PATH_CANDIDATES):
-        if p not in paths:
-            paths.append(p)
-    print(f"신청 목록 후보 경로: {paths}", flush=True)
-    page = None
     applied_cards = []
     applied_checked = False
-    for path in paths[:6]:
+    target = discover_applied_links(home)
+    via = "메인"
+    if not target and home:
+        my_path = discover_mypage_path(home)
+        if my_path:
+            my_page = fetch(session, urljoin(BASE_URL, my_path),
+                            f"마이페이지 링크({my_path})", allow_404=True)
+            if not STOP and my_page:
+                my_cards = parse_cards(my_page)
+                if applied_page_evidence(my_page, my_cards, my_path,
+                                         "마이페이지"):
+                    print(f"마이페이지({my_path}) 자체가 신청 목록 근거를 "
+                          f"갖춤(카드 {len(my_cards)}건)", flush=True)
+                    applied_cards = my_cards
+                    applied_checked = True
+                else:
+                    target = discover_applied_links(my_page)
+                    via = f"마이페이지({my_path})"
+                    if not target:
+                        print("마이페이지에서 신청 목록 라벨 링크를 찾지 "
+                              f"못함. 발견한 링크 라벨: "
+                              f"{_anchor_labels(my_page)}", flush=True)
+        else:
+            print("메인에서 신청 목록·마이페이지 라벨 링크를 찾지 못함. "
+                  f"발견한 링크 라벨: {_anchor_labels(home)}", flush=True)
+    if target and not applied_checked and not STOP:
+        path, label = target[0]
+        print(f"신청 목록 링크 확정: {via}의 '{label}' -> {path} "
+              f"(라벨 링크 {len(target)}개 중 1개만 시도, 순회 없음)",
+              flush=True)
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
-        if STOP:
-            break
-        if page is None:
-            continue
-        cards = parse_cards(page) if page else []
-        if applied_page_evidence(page, cards, path):
-            print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
-                  "신청 목록 근거 확인)", flush=True)
-            applied_cards = cards
-            applied_checked = True
-            break
-        print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
-              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
-              flush=True)
-        page = None
+        if not STOP and page:
+            cards = parse_cards(page)
+            if applied_page_evidence(page, cards, path, label):
+                print(f"신청 목록 근거 확인: {path} (카드 {len(cards)}건)",
+                      flush=True)
+                applied_cards = cards
+                applied_checked = True
+            else:
+                print(f"신청 목록 링크 {path}: 신청 목록 내용 근거 없음"
+                      f"(카드 {len(cards)}건) -> 다른 경로를 추측해 "
+                      "순회하지 않고 확인불가로 분리", flush=True)
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
