@@ -23,6 +23,6 @@ jobs:
         env:
           TBLE_FORCE_RUN: ${{ inputs.force_tble && '1' || '0' }}
           TBLE_AUTH: ${{ secrets.TBLE_AUTH }}
-          TBLE_METRIC_URL: ${{ vars.TBLE_METRIC_URL }}
+          TBLE_METRIC_URL: ${{ secrets.TBLE_METRIC_URL }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python tble_metric_to_sheet.py

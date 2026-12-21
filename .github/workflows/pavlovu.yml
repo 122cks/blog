@@ -23,6 +23,6 @@ jobs:
         env:
           PAVLOVU_FORCE_RUN: ${{ inputs.force_pavlovu && '1' || '0' }}
           PAVLOVU_AUTH: ${{ secrets.PAVLOVU_AUTH }}
-          PAVLOVU_METRIC_URL: ${{ vars.PAVLOVU_METRIC_URL }}
+          PAVLOVU_METRIC_URL: ${{ secrets.PAVLOVU_METRIC_URL }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python pavlovu_metric_to_sheet.py

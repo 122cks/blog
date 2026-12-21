@@ -23,6 +23,6 @@ jobs:
         env:
           OHMYBLOG_FORCE_RUN: ${{ inputs.force_ohmyblog && '1' || '0' }}
           OHMYBLOG_AUTH: ${{ secrets.OHMYBLOG_AUTH }}
-          OHMYBLOG_METRIC_URL: ${{ vars.OHMYBLOG_METRIC_URL }}
+          OHMYBLOG_METRIC_URL: ${{ secrets.OHMYBLOG_METRIC_URL }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
         run: python ohmyblog_metric_to_sheet.py
