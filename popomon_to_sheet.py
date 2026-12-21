@@ -1,10 +1,16 @@
 """포포몬 인증 파싱 -> 체험단 시트 웹훅 전송.
 
-사용자가 로그인 후 복사한 Cookie 값을 저장소 비밀값 POPOMON_AUTH로
-받아 Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않고
-쿠키 이름만 로그에 남긴다. 비밀값이 없으면 config_missing으로
-parseStatus만 전송하고 중단한다.
+포포몬은 네이버 로그인 플랫폼이라 브라우저 로그인 시도를 하지
+않는다(2026-12-21 사용자 지시). 사용자가 네이버 로그인된 PC
+크롬에서 복사한 Cookie 값을 저장소 비밀값 POPOMON_AUTH로 받아
+Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않고 쿠키
+이름만 로그에 남긴다. 비밀값이 없으면 config_missing으로
+parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으로
+떨어지면 세션 만료로 보고 즉시 중단·재시도하지 않으며, 신청
+0건으로 기록하지 않는다.
 
+- 신청 목록: 확인된 /next/mypage와 메인에서 발견한 '지원현황'
+  링크만 시도한다(추측 경로 순회 금지, 접속 횟수 절감).
 - 비고: 목록 주소 미확인이라 메인 카드 수집
 - 후보 기준: 블로그 방문형만, 포함 지역(서울 강서/영등포·부천
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
@@ -38,7 +44,7 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ['/mypage', '/my/campaigns', '/mypage/campaigns']
+APPLIED_PATH_CANDIDATES = ['/next/mypage']
 SEARCH_URLS = [('메인', '/')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://popomon\.com)?/(?:next/)?campaign/(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
@@ -482,6 +488,13 @@ def fetch(session, url, label, allow_404=False):
         mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
                   f"{label} HTTP {res.status_code}")
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
+        return ""
+    if "istemp=y" in final.lower() or "임시비밀번호로 접속" in res.text:
+        mark_stop("auth_expired",
+                  f"{label} 임시비밀번호 화면 -> 네이버 로그인 세션 만료 추정")
+        print(f"{label} 임시비밀번호 화면 -> 인증 만료 추정, 중단. "
+              f"네이버 로그인된 PC 크롬에서 {AUTH_ENV_NAME} 쿠키를 "
+              "다시 복사해 주세요.", flush=True)
         return ""
     if _is_login_url(final):
         mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
@@ -1144,7 +1157,8 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
                 "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
                 "참여내역", "참여 내역", "신청한 내역", "체험내역",
-                "진행중인 체험", "진행 중인 체험")
+                "진행중인 체험", "진행 중인 체험", "지원현황",
+                "지원 현황", "지원한 캠페인", "지원 내역")
     if not main_redirect and any(m in text for m in specific):
         return True
     if cards and any(_explicit_status(c.get("text") or "")
@@ -1164,7 +1178,12 @@ def applied_page_evidence(page, cards, requested_path=""):
         final_path == req_path or final_path.startswith(req_path.rstrip("/")))
     my_like = any(k in (req_path or final_path) for k in
                   ("mypage", "/my", "happy_member", "my_campaign"))
-    if stayed and my_like and nav:
+    # 포포몬 /next/mypage는 프로필 화면일 수 있어 경로 체류+내비만으로
+    # 신청 0건 대조완료를 만들지 않는다. 지원/신청 표식이나 빈 목록
+    # 문구, 상태 카드가 함께 있을 때만 인정한다(가짜 0건 방지).
+    if stayed and my_like and nav and any(
+            m in text for m in ("지원현황", "지원 현황", "신청내역",
+                                "신청 내역", "선정", "지원한")):
         return True
     return False
 
@@ -1199,9 +1218,15 @@ def candidate_status(c, applied_ids, seen_ids):
     if not a or (not r and a < 300):
         return ""
     if not r:
-        return "후보" if kind == "포함" else ""
+        if kind == "포함":
+            return "후보"
+        return "추천(신청 400명 이상)" if kind == "추천" and a >= 400 else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(조건은 안 맞지만 추천)"
+    if kind == "추천" and a >= 400:
+        return "추천(신청 400명 이상)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -1241,6 +1266,28 @@ def discover_applied_path(session, page):
     않으며, &amp;를 풀고 중복을 제거한다.
     """
     found = []
+    # '지원현황' 링크는 경로 이름과 무관하게 최우선 후보로 둔다.
+    for href, label in re.findall(
+            r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"][^>]*>(.*?)</a>",
+            page or "", flags=re.I | re.S):
+        label_text = clean(label)
+        if not any(k in label_text for k in
+                   ("지원현황", "지원 현황", "신청내역", "신청 내역")):
+            continue
+        href = html.unescape(href).strip()
+        if href.startswith("//") or "login" in href.lower():
+            continue
+        if href.startswith("http"):
+            if not _same_site_url(href):
+                continue
+            from urllib.parse import urlsplit
+            parts = urlsplit(href)
+            href = parts.path + (("?" + parts.query) if parts.query else "")
+        elif not href.startswith("/"):
+            href = "/" + href
+        href = href.split("#")[0]
+        if href and href not in found:
+            found.append(href)
     for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
         href = html.unescape(href).strip()
         low = href.lower()
@@ -1313,8 +1360,8 @@ def main():
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
     # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
-    paths = list(APPLIED_PATH_CANDIDATES)
-    for p in discover_applied_path(session, home):
+    paths = []
+    for p in discover_applied_path(session, home) + list(APPLIED_PATH_CANDIDATES):
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
