@@ -23,7 +23,12 @@ WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
 MY_CAMPAIGN_URL = MY_CAMPAIGN_REFERER
-# 신청/선정 목록은 my_campaign 페이지 카드에서 읽는다(2026-12-21 사용자 확인).
+# 신청/선정 목록은 기존 applies/myCampaigns API로 읽는다.
+# 2026-12-21 21:17 my_campaign HTML 카드 방식은 카드 0건으로 실패했다
+# (화면은 JS 렌더링, 파서 HTML에는 카드 없음). 그래서 알려진 API 주소로
+# 되돌리고, 상태 확인불가 건의 원본 상태 토큰 이름만 조회 기록에 남겨
+# 다음 정기 파싱에서 실제 토큰을 확인한 뒤 매핑한다(토큰 추측 금지).
+# my_campaign 카드 파서(parse_my_campaign_cards)는 픽스처 테스트용으로 남긴다.
 # 기존 applies/myCampaigns?tab=all API는 과거 등록완료·미선정 건이 앞쪽을
 # 채워 수집 상한에 걸리고, 새로 선정된 인라이크(#1590689)가 상태 확인불가/
 # 범위 밖으로 밀려 시트에 들어가지 않았다. my_campaign 카드는 #ID와
@@ -70,18 +75,26 @@ def _applied_status_count_fields(counts):
             "appliedStatusUnknown": counts["상태 확인불가"]}
 
 
+UNKNOWN_STATUS_TOKENS = []
+
+
 def _applied_status_reason(counts, applied_items):
     expire_targets = (counts["종료"] + counts["미선정"]
                       + counts["취소"] + counts["등록완료"])
     deadline_missing = sum(
         1 for it in applied_items
         if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+    unknown_note = ""
+    if UNKNOWN_STATUS_TOKENS:
+        # 토큰 이름만 남긴다(비밀값·업체명 아님). 다음 회차 매핑 근거.
+        unknown_note = ("·확인불가 원본토큰 "
+                        + ",".join(sorted(set(UNKNOWN_STATUS_TOKENS))[:10]))
     return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
             f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
             f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
             f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
             f"만료 처리 대상 {expire_targets}건·"
-            f"마감일 미확보 {deadline_missing}건")
+            f"마감일 미확보 {deadline_missing}건{unknown_note}")
 
 
 # 429 방지: 하루 4번만 허용한다(2026-12-21 사용자 지시로 2회 추가).
@@ -645,6 +658,17 @@ def normalize_campaign_record(raw):
         return {}
     if isinstance(raw.get("campaign"), dict):
         merged = dict(raw["campaign"])
+        # 래퍼에만 있는 상태 필드를 버리지 않는다. status 외 이름
+        # (applyStatus/state 등)으로 오면 기존 코드는 전부 버려
+        # 선정 건이 상태 확인불가가 됐다(인라이크 의심 원인 중 하나).
+        wrapper_statuses = []
+        for key, value in raw.items():
+            if key == "campaign" or not isinstance(value, (str, int)):
+                continue
+            if "status" in key.lower() or key.lower() in ("state", "result"):
+                wrapper_statuses.append(str(value))
+        if wrapper_statuses and not merged.get("_applyStatuses"):
+            merged["_applyStatuses"] = wrapper_statuses
         if raw.get("status") and not merged.get("_applyStatus"):
             merged["_applyStatus"] = raw.get("status")
         if raw.get("createdAt") and not merged.get("_appliedAt"):
@@ -1228,6 +1252,10 @@ def raw_apply_statuses(campaign):
         return values
     for key in ("_applyStatus", "applyStatus", "status"):
         value = str(campaign.get(key) or "").strip().upper()
+        if value and value not in values:
+            values.append(value)
+    for value in campaign.get("_applyStatuses") or []:
+        value = str(value or "").strip().upper()
         if value and value not in values:
             values.append(value)
     applies = campaign.get("applies")
@@ -1878,7 +1906,11 @@ def main():
     if not STOP_REQUESTS:
         time.sleep(LIST_PAGE_DELAY)  # 직전 요청과 간격 유지
     applied_stats = {}
-    applied_raw = fetch_my_campaign(session, stats=applied_stats)
+    # my_campaign HTML은 JS 렌더링이라 카드 0건(2026-12-21 21:17 실측).
+    # 알려진 신청 목록 API로 읽는다(최대 2페이지, 기존 상한 그대로).
+    applied_raw = (fetch_campaigns_paginated(
+        session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT,
+        stats=applied_stats) if not STOP_REQUESTS else [])
     # 신청 목록 API가 중단 없이 끝났을 때만 대조완료로 보고
     # removedAppliedIds를 보낸다(실패 회차 오삭제 방지).
     applied_checked = not STOP_REQUESTS
@@ -1943,6 +1975,12 @@ def main():
             continue
         if not status_label:
             # 명시 상태가 없으면 신청중으로 단정하지 않는다.
+            # 대신 원본 토큰 이름만 모아 조회 기록에 남긴다.
+            for token in raw_apply_statuses(c):
+                if token not in UNKNOWN_STATUS_TOKENS:
+                    UNKNOWN_STATUS_TOKENS.append(token)
+            if not raw_apply_statuses(c):
+                UNKNOWN_STATUS_TOKENS.append("(토큰없음)")
             continue
 
         possible_days = _s(c.get("possibleDays"))
