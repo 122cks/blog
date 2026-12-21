@@ -319,6 +319,36 @@ def _card_dday_days(text):
     return int(m.group(1)) if m else 999
 
 
+def _candidate_card_values(c):
+    """상세 조회 전 카드만으로 알 수 있는 체험시간·리뷰 마감.
+
+    상세 배분 우선순위와, 상세를 못 받은 후보의 카드 폴백에 함께 쓴다.
+    이미 상세로 채워진 값이 있으면 그 값을 우선한다.
+    """
+    text = c.get("text") or ""
+    experience_time = (c.get("experience_time") or c.get("possibleTime")
+                       or extract_experience_time(text))
+    review_deadline = (c.get("review_deadline") or c.get("reviewEndAt")
+                       or extract_review_deadline(text)
+                       or extract_deadline(text, ["리뷰 마감", "후기 마감"]))
+    return experience_time, review_deadline
+
+
+def _candidate_detail_sort_key(c):
+    """상세 배분 순서: 체험시간·리뷰 마감 빈칸 많은 후보 먼저.
+
+    카드에 두 값이 다 있는 후보는 상세 없이도 보고할 수 있어 뒤로
+    미루고, 빈칸 후보끼리는 신청 마감이 임박한 순(D-day 오름차순),
+    그다음 경쟁률 높은 순으로 채운다. 동남집처럼 마감 당일인데
+    경쟁률만으로 뒤로 밀려 빈칸으로 남는 경우를 막기 위함이다.
+    """
+    experience_time, review_deadline = _candidate_card_values(c)
+    blanks = (0 if experience_time else 1) + (0 if review_deadline else 1)
+    dday = _card_dday_days(f"{c.get('dday', '')} {c.get('text', '')}")
+    ratio = (c.get("applicants") or 0) / (c.get("recruit") or 1)
+    return (-blanks, dday, -ratio)
+
+
 def _applied_blank_count(items):
     return sum(1 for it in items if it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
@@ -1254,7 +1284,19 @@ def main():
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS - min(
         2, _applied_blank_count(applied_items))
-    for c in ordered:
+    # 후보 목록 순서(ordered)는 그대로 두고, 상세 배분만 빈칸 우선으로
+    # 재배열한다. 상한·간격은 바꾸지 않는다.
+    detail_order = sorted(ordered, key=_candidate_detail_sort_key)
+    for rank, c in enumerate(detail_order, 1):
+        _exp, _rev = _candidate_card_values(c)
+        _blanks = (0 if _exp else 1) + (0 if _rev else 1)
+        print(f"상세 배분 {rank}순위 id={c['campaignId']} {c['name'][:30]} "
+              f"빈칸 {_blanks}개(체험시간={'있음' if _exp else '빈칸'}·"
+              f"리뷰마감={'있음' if _rev else '빈칸'}) "
+              f"D-{_card_dday_days(str(c.get('dday', '')) + ' ' + c['text'])} "
+              f"{'배정' if rank <= candidate_detail_cap else '상한 밖'}",
+              flush=True)
+    for c in detail_order:
         if detail_calls >= candidate_detail_cap or STOP:
             break
         detail_calls += 1
@@ -1262,12 +1304,14 @@ def main():
         if STOP:
             break
         text = clean(detail)
+        _card_exp, _card_rev = _candidate_card_values(c)
         c["offer"] = extract_offer_detail(text, c.get("offer", ""))
-        c["experience_time"] = extract_experience_time(text)
+        # 상세에서 못 뽑으면 카드 값을 버리지 않는다.
+        c["experience_time"] = extract_experience_time(text) or _card_exp
         c["possibleDays"], c["impossibleDays"] = extract_days(
             text, c["experience_time"])
         c["apply_deadline"] = extract_period_end(text, APPLY_PERIOD_LABELS)
-        c["review_deadline"] = extract_review_deadline(text)
+        c["review_deadline"] = extract_review_deadline(text) or _card_rev
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{((c['applicants'] or 0) / (c['recruit'] or 1)):.1f}대1 "
@@ -1286,13 +1330,11 @@ def main():
             MAX_DETAIL_CALLS)
     candidate_items = [
         candidate_item(
-            c, possible_time=c.get("experience_time", ""),
+            c, possible_time=_candidate_card_values(c)[0],
             apply_end=(c.get("apply_deadline")
                        or extract_deadline(c["text"], ["신청 마감", "모집 마감"])
                        or dday_to_date(c.get("dday", ""))),
-            review_end=(c.get("review_deadline", "")
-                        or extract_deadline(c["text"],
-                                            ["리뷰 마감", "후기 마감"])),
+            review_end=_candidate_card_values(c)[1],
             impossible_days=c.get("impossibleDays", ""),
             applied_checked=applied_checked)
         for c in ordered]
