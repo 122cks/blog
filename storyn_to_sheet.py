@@ -18,6 +18,11 @@ parseStatus만 전송하고 중단한다.
   않는다. 신청 목록 시도마다 요청→최종 경로·카드수·로그인폼/
   네이버 로그인 문구·nav·빈목록·JS 로그인 이동 신호를
   parseStatus 사유에 진단으로 남긴다(판정 근거로는 쓰지 않음).
+  2026-12-22 추정 경로 3개 전부 404 확인돼 추측 접속을 없애고
+  메인에서 발견한 신청 링크만 시도하며, 404=경로 틀림/로그인
+  이동·메인 비로그인 신호=인증 문제로 구분해 사유에 남긴다.
+  신청 단계 인증 만료는 후보 수집을 막지 않는다(제한·타임아웃은
+  기존대로 그 회차 중단).
 """
 import html
 import os
@@ -42,7 +47,11 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ['/mypage.php', '/mypage', '/my/']
+# 2026-12-22 강제 실행에서 추정 경로(/mypage.php·/mypage·/my/)가
+# 두 플랫폼 모두 전부 404라 경로 자체가 틀린 것으로 확정됐다.
+# 추측 접속을 반복하지 않고 메인에서 실제로 발견한 신청 링크만
+# 시도한다(발견 0건이면 신청 경로는 시도하지 않는다).
+APPLIED_PATH_CANDIDATES = []
 SEARCH_URLS = [('방문형 블로그', '/review_campaign_list.php?category_id=002A&cp_media=blog')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']([^"']*review_campaign\.php\?cp_id=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
@@ -1260,6 +1269,75 @@ def _applied_attempt_diagnostic(requested_path, page, cards, outcome=""):
     return entry
 
 
+
+def _home_auth_signal(page):
+    """메인 페이지 인증 신호: 로그아웃신호/로그인신호/불명/확인불가.
+
+    신청 경로 404만으로는 인증 여부를 알 수 없어, 메인에
+    로그아웃이 보이면 인증은 살아 있고 경로가 틀린 것으로,
+    로그인 폼·네이버 로그인만 보이면 쿠키가 방문자/만료일
+    가능성까지 구분해 기록하기 위한 진단 전용 판정이다.
+    """
+    if not page:
+        return "확인불가"
+    text = clean(page)
+    low = page.lower()
+    password_form = bool(re.search(
+        r"<input\b[^>]*type\s*=\s*['\"]?password", low))
+    naver_login = bool(
+        re.search(r"네이버\s*(아이디로\s*)?로그인|네이버로\s*로그인", text)
+        or "nid.naver.com" in low)
+    if "로그아웃" in text and not password_form:
+        return "로그아웃신호"
+    if password_form or naver_login or "로그인" in text:
+        return "로그인신호"
+    return "불명"
+
+
+def _applied_not_found_reason(outcomes, discovered_count, home_signal):
+    """신청 대조 불가 사유를 경로 문제/인증 문제로 구분해 쓴다."""
+    base = "신청 목록 경로 확인 불가"
+    if any(o.startswith("중단:auth_expired") for o in outcomes):
+        return (f"{base}(신청 링크가 로그인으로 이동=인증 만료/비로그인 "
+                f"추정, 네이버 로그인 스킵 유지, 시도 {len(outcomes)}경로, "
+                f"발견 링크 {discovered_count}건)")
+    if not outcomes:
+        return (f"{base}(메인에서 신청 링크 발견 0건이라 추측 접속 없이 "
+                f"시도 생략, 메인 인증신호={home_signal})")
+    n404 = outcomes.count("404")
+    n200 = outcomes.count("근거없음")
+    if n404 == len(outcomes):
+        core = f"시도 {len(outcomes)}경로 전부 404=경로 틀림"
+        if home_signal == "로그아웃신호":
+            core += ", 메인 로그아웃 신호라 인증 문제는 아님 추정"
+        elif home_signal == "로그인신호":
+            core += (", 메인 비로그인 신호라 쿠키 인증도 미확인"
+                     "(네이버 로그인 스킵 유지)")
+        else:
+            core += (f", 인증 여부는 404만으로 판단 불가"
+                     f"(메인 인증신호={home_signal})")
+    elif n200 and not n404:
+        core = (f"시도 {len(outcomes)}경로 200이나 신청 목록 근거 없음"
+                f"=경로/근거 문구 문제, 메인 인증신호={home_signal}")
+    else:
+        core = (f"시도 {len(outcomes)}경로 중 404 {n404}건·근거없음 "
+                f"{n200}건, 메인 인증신호={home_signal}")
+    return f"{base}({core}, 발견 링크 {discovered_count}건)"
+
+
+def _absorb_applied_auth_stop():
+    """신청 단계 인증 만료만 흡수해 후보 수집을 계속하게 한다.
+
+    네이버 로그인 스킵 플랫폼이라 신청 대조 불가는 후보 수집까지
+    막을 이유가 없다. 제한·타임아웃·오류 중단은 흡수하지 않는다.
+    """
+    global STOP, STOP_KIND, STOP_REASON
+    if STOP and STOP_KIND == "auth_expired":
+        STOP, STOP_KIND, STOP_REASON = False, "", ""
+        return True
+    return False
+
+
 def applied_page_evidence(page, cards, requested_path=""):
     """신청 목록 페이지라는 근거가 있으면 True.
 
@@ -1374,21 +1452,46 @@ def fallback_candidate(cards, applied_ids, seen_ids):
 
 
 def discover_applied_path(session, page):
-    """마이페이지/신청 목록 링크를 페이지에서 찾아 후보로 둔다.
+    """메인 페이지에 실제로 있는 신청/마이페이지 링크만 후보로 둔다.
 
-    외부 도메인·프로토콜 상대 주소(//evil/...)는 인증 쿠키가
-    새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
-    않으며, &amp;를 풀고 중복을 제거한다.
+    href 토큰(mypage·my_·_my·member 등)뿐 아니라 앵커 텍스트
+    (마이페이지·신청한 캠페인 등)로도 찾는다. /my_list.php나
+    /campaign_my_list.php처럼 기존 토큰에 안 걸리던 실제 링크를
+    놓치지 않기 위함이며, 페이지에 없는 경로를 추측해 만들지는
+    않는다. 외부 도메인·프로토콜 상대 주소(//evil/...)는 인증
+    쿠키가 새지 않게 버리고, 신청하기 액션·캠페인 상세(cp_id)·
+    로그인/가입 링크는 방문하지 않으며, &amp;를 풀고 중복을
+    제거한다. 앵커 텍스트가 맞는 링크를 먼저 시도한다.
     """
-    found = []
-    for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
+    anchors = re.findall(
+        r"<a\b[^>]*href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+        page or "", flags=re.I | re.S)
+    seen_hrefs = {h for h, _ in anchors}
+    anchors += [(h, "") for h in re.findall(
+        r"href\s*=\s*['\"]([^'\"]+)['\"]", page or "")
+        if h not in seen_hrefs]
+    scored = []
+    for idx, (href, inner) in enumerate(anchors):
         href = html.unescape(href).strip()
         low = href.lower()
-        if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
-                                  "register", "javascript:")):
+        label = clean(inner)
+        if any(k in low for k in ("login", "logout", "sess_destroy",
+                                  "partners", "partner", "advertiser",
+                                  "business", "register", "join",
+                                  "signup", "sign_up", "javascript:",
+                                  "cp_id=")):
             continue
-        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
-                                      "application", "applied")):
+        if "신청하기" in label:
+            continue
+        label_hit = any(k in label for k in (
+            "마이페이지", "마이 페이지", "신청한 캠페인", "내 캠페인",
+            "나의 캠페인", "신청내역", "신청 내역", "참여내역",
+            "참여 내역", "신청현황", "신청 현황", "내 신청"))
+        strong_hit = any(k in low for k in (
+            "mypage", "my_campaign", "application", "applied"))
+        weak_hit = any(k in low for k in (
+            "/my/", "/my?", "my_", "_my", "member"))
+        if not (label_hit or strong_hit or weak_hit):
             continue
         if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
             continue
@@ -1407,10 +1510,14 @@ def discover_applied_path(session, page):
         path = path.split("#")[0]
         if _is_static_path_candidate(path):
             continue
-        if path and path not in found:
+        if path:
+            score = 0 if label_hit else 1 if strong_hit else 2
+            scored.append((score, idx, path))
+    found = []
+    for _, _, path in sorted(scored):
+        if path not in found:
             found.append(path)
     return found[:4]
-
 
 def main():
     global PARSE_STARTED_AT
@@ -1449,34 +1556,46 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
+    # 1단계: 내 신청 목록 (메인에서 발견한 신청 링크만 시도, 추측 없음)
     home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
+    home_signal = _home_auth_signal(home)
+    if STOP and _absorb_applied_auth_stop():
+        home_signal = "로그인신호"
+        print("메인이 로그인으로 이동해 인증 문제로 분류하고 후보 수집은 "
+              "계속합니다(네이버 로그인 스킵 유지).", flush=True)
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
-    paths = [p for p in APPLIED_PATH_CANDIDATES
-             if not _is_static_path_candidate(p)]
-    for p in discover_applied_path(session, home):
-        if p not in paths and not _is_static_path_candidate(p):
-            paths.append(p)
-    print(f"신청 목록 후보 경로: {paths}", flush=True)
+    discovered = discover_applied_path(session, home)
+    paths = discovered + [p for p in APPLIED_PATH_CANDIDATES
+                          if p not in discovered
+                          and not _is_static_path_candidate(p)]
+    print(f"신청 목록 후보 경로: {paths} (메인 발견 {len(discovered)}건, "
+          f"메인 인증신호={home_signal})", flush=True)
     page = None
     applied_cards = []
     applied_checked = False
+    applied_outcomes = []
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
-            _applied_attempt_diagnostic(
-                path, page or "", [],
-                outcome=f"중단:{STOP_KIND or 'stopped'}")
+            outcome = f"중단:{STOP_KIND or 'stopped'}"
+            applied_outcomes.append(outcome)
+            _applied_attempt_diagnostic(path, page or "", [],
+                                        outcome=outcome)
+            if _absorb_applied_auth_stop():
+                print("신청 목록이 로그인으로 이동해 인증 문제로 분류하고 "
+                      "후보 수집은 계속합니다(네이버 로그인 스킵 유지).",
+                      flush=True)
             break
         if page is None:
+            applied_outcomes.append("404")
             _applied_attempt_diagnostic(path, "", [], outcome="404")
             continue
         cards = parse_cards(page) if page else []
         if applied_page_evidence(page, cards, path):
+            applied_outcomes.append("근거확인")
             _applied_attempt_diagnostic(path, page, cards,
                                         outcome="근거확인")
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
@@ -1484,20 +1603,22 @@ def main():
             applied_cards = cards
             applied_checked = True
             break
+        applied_outcomes.append("근거없음")
         _applied_attempt_diagnostic(path, page, cards, outcome="근거없음")
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
               flush=True)
         page = None
     if STOP:
-        print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
+        print(f"{PLATFORM_NAME} 접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
+    applied_reason = _applied_not_found_reason(
+        applied_outcomes, len(discovered), home_signal)
     if not applied_checked:
-        print("신청 목록 근거를 확인하지 못해 신청목록 확인불가로 "
-              "후보 수집만 계속합니다(신청 0건으로 기록하지 않음).",
-              flush=True)
+        print(f"{applied_reason} -> 신청목록 확인불가로 후보 수집만 "
+              "계속합니다(신청 0건으로 기록하지 않음).", flush=True)
         applied_cards = []
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출 "
@@ -1632,9 +1753,11 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else applied_reason,
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
+                         "applied404": applied_outcomes.count("404"),
+                         "appliedDiscovered": len(discovered),
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
                          "searchCalls": search_calls,
