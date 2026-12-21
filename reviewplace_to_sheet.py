@@ -1295,56 +1295,184 @@ def fallback_candidate(cards, applied_ids, seen_ids):
     return pool[0][3]
 
 
+# 정적 파일은 신청 목록이 될 수 없는데 href 키워드(mypage·/my/ 등)에
+# 걸려 발견 상한 4칸·시도 상한 6회를 소모했다(2026-12-21 진단에서
+# CSS 경로가 후보로 잡힘). 확장자·정적 디렉터리로 후보에서 제외한다.
+_STATIC_ASSET_EXTS = {
+    ".css", ".js", ".mjs", ".map", ".xml", ".txt",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+    ".bmp", ".avif", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp4", ".webm", ".mp3", ".wav", ".pdf", ".zip",
+}
+_STATIC_ASSET_DIRS = {"css", "js", "img", "images", "image",
+                      "font", "fonts", "ico", "icon", "icons"}
+# 링크 주소에 키워드가 없어도 링크 텍스트가 신청 목록을 가리키면
+# 후보로 둔다(예: /member/history.php "신청현황"). 시도 상한은 그대로고
+# 근거 검사를 통과해야만 대조완료가 되므로 가짜 신청은 생기지 않는다.
+_APPLIED_LINK_TEXTS = ("신청내역", "신청 내역", "신청현황", "신청 현황",
+                       "신청한 캠페인", "신청 캠페인", "신청캠페인",
+                       "내 캠페인", "나의 캠페인", "참여내역",
+                       "참여 내역", "체험내역", "내 신청")
+_MYPAGE_LINK_TEXTS = ("마이페이지", "마이 페이지")
+# 발견 진단(추가 접속 없음): 상한 밖 후보·정적 제외·텍스트만 있는
+# 링크까지 남겨 다음 회차 진단만으로 실주소를 확정할 수 있게 한다.
+APPLIED_DISCOVERY_DIAG = ""
+
+
+def _is_static_asset_href(href):
+    """CSS·JS·이미지 등 정적 파일 경로면 True(쿼리·인코딩 우회 포함)."""
+    from urllib.parse import unquote, urlsplit
+    try:
+        path = unquote(urlsplit(href or "").path or "").lower()
+    except Exception:
+        return False
+    if any(path.endswith(ext) for ext in _STATIC_ASSET_EXTS):
+        return True
+    segs = [seg for seg in path.split("/") if seg]
+    return any(seg in _STATIC_ASSET_DIRS for seg in segs[:-1])
+
+
+def _redact_path(path):
+    """진단·로그용 경로에서 토큰성 쿼리 값만 가린다."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+    try:
+        parts = urlsplit(path or "")
+    except Exception:
+        return (path or "")[:120]
+    if not parts.query:
+        return parts.path
+    pairs = [(k, "***" if re.search(
+        r"token|session|auth|secret|password|passwd|csrf|sid|key",
+        k, re.I) else v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+    return parts.path + "?" + urlencode(pairs, safe="*")
+
+
 def discover_applied_path(session, page):
     """마이페이지/신청 목록 링크를 페이지에서 찾아 후보로 둔다.
 
-    외부 도메인·프로토콜 상대 주소(//evil/...)는 인증 쿠키가
-    새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
-    않으며, &amp;를 풀고 중복을 제거한다.
+    외부 도메인·프로토콜 상대 외부 주소는 인증 쿠키가 새지 않게
+    버리고, 신청하기 액션 링크(apply/숫자)는 방문하지 않으며,
+    &amp;를 풀고 중복을 제거한다. 정적 파일(CSS·JS·이미지 등)은
+    키워드에 걸려도 후보에서 제외하고, 주소에 키워드가 없어도
+    링크 텍스트가 신청 목록을 가리키면 후보로 둔다. 발견 상한
+    4개·시도 상한은 바꾸지 않는다.
     """
-    found = []
-    for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
-        href = html.unescape(href).strip()
+    global APPLIED_DISCOVERY_DIAG
+    page = page or ""
+    entries = []  # (href, 링크 텍스트)
+    for attrs, inner in re.findall(r"<a\b([^>]*)>(.*?)</a>", page,
+                                   flags=re.I | re.S):
+        m = re.search(r"href\s*=\s*['\"]([^'\"]*)['\"]", attrs, re.I)
+        href = html.unescape(m.group(1)).strip() if m else ""
+        if not href or href.startswith("#") or \
+                href.lower().startswith("javascript:"):
+            # JS 이동(onclick location)만 있는 마이페이지 링크도 잡는다.
+            om = re.search(
+                r"location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]",
+                attrs, re.I)
+            if om:
+                href = html.unescape(om.group(1)).strip()
+        text = re.sub(r"<[^>]+>", " ", inner or "")
+        text = re.sub(r"\s+", " ", html.unescape(text)).strip()[:40]
+        entries.append((href, text))
+    # <a> 밖 href(예: canonical)도 기존처럼 보되 정적 파일은 제외한다.
+    for href in re.findall(r"href\s*=\s*['\"]([^'\"]+)['\"]", page):
+        entries.append((html.unescape(href).strip(), ""))
+
+    found = {}       # path -> (점수, 순서, 링크 텍스트)
+    static_excluded = []
+    subpage_excluded = []
+    text_only = []
+    for order, (href, text) in enumerate(entries):
         low = href.lower()
-        if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
-                                  "register", "javascript:")):
+        strong_text = any(t in text for t in _APPLIED_LINK_TEXTS)
+        my_text = any(t in text for t in _MYPAGE_LINK_TEXTS)
+        href_hit = any(k in low for k in (
+            "mypage", "/my/", "/my?", "my_campaign",
+            "application", "applied")) or bool(
+            re.search(r"(^|/)my(/|\?|$)", low))
+        if not href or href.startswith("#") or \
+                low.startswith(("javascript:", "mailto:", "tel:", "data:")):
+            _t = f"{text[:20]}→{href[:20] or '(없음)'}"
+            if (strong_text or my_text) and _t not in text_only \
+                    and len(text_only) < 5:
+                text_only.append(_t)
             continue
-        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
-                                      "application", "applied")):
+        if not (href_hit or strong_text or my_text):
             continue
-        if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
+        if _is_static_asset_href(href):
+            redacted = _redact_path(href)
+            if redacted not in static_excluded:
+                static_excluded.append(redacted)
             continue
+        if any(k in low for k in ("login", "logout", "sess_destroy",
+                                  "partners", "partner", "advertiser",
+                                  "business", "register")):
+            continue
+        if "신청하기" in text or \
+                re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
+            continue
+        from urllib.parse import urlsplit
         if href.startswith("//"):
-            continue
-        if href.startswith("http"):
+            # 같은 사이트 프로토콜 상대 주소만 경로로 바꿔 허용한다.
+            parts = urlsplit("https:" + href)
+            if not _same_site_url("https:" + href):
+                continue
+            path = parts.path + (("?" + parts.query) if parts.query else "")
+        elif href.startswith("http"):
             if not _same_site_url(href):
                 continue
-            from urllib.parse import urlsplit
             parts = urlsplit(href)
             path = parts.path + (("?" + parts.query) if parts.query else "")
         elif href.startswith("/"):
             path = href
         else:
-            path = "/" + href
+            path = "/" + href.lstrip("./")
         path = path.split("#")[0]
-        if path and path not in found:
-            found.append(path)
-    # 신청 목록일 가능성이 높은 링크를 먼저 시도한다(시도 상한은
-    # 그대로). 멤버십·포인트·프로필 같은 마이페이지 부속 링크가
-    # 상한 밖으로 실제 신청 목록을 밀어내지 않게 한다.
-    def _score(path):
-        low = path.lower()
+        if not path or path == "/":
+            continue
+        # 신청 목록일 가능성이 높은 링크를 먼저 시도한다(시도 상한은
+        # 그대로). 멤버십·포인트·프로필 같은 마이페이지 부속 링크가
+        # 상한 밖으로 실제 신청 목록을 밀어내지 않게 한다.
+        plow = path.lower()
+        if not strong_text and any(k in plow for k in (
+                "membership", "point", "profile", "password",
+                "withdraw", "coupon", "grade", "level", "settings")):
+            redacted = _redact_path(path)
+            if redacted not in subpage_excluded:
+                subpage_excluded.append(redacted)
+            continue
         score = 0
-        if any(k in low for k in ("campaign", "review", "apply",
-                                  "applied", "participat", "history",
-                                  "list")):
+        if strong_text:
+            score += 4
+        elif my_text:
+            score += 1
+        if any(k in plow for k in ("campaign", "review", "apply",
+                                   "applied", "participat", "history",
+                                   "list")):
             score += 2
-        if any(k in low for k in ("membership", "point", "profile",
-                                  "password", "withdraw", "coupon",
-                                  "grade", "level")):
-            score -= 2
-        return -score
-    return sorted(found, key=_score)[:4]
+        prev = found.get(path)
+        if prev is None or score > prev[0]:
+            found[path] = (score, order if prev is None else prev[1],
+                           text or (prev[2] if prev else ""))
+    ranked = sorted(found.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
+    discovered = [path for path, _ in ranked]
+    diag_parts = [
+        "발견후보=" + (",".join(
+            _redact_path(path) + (f"({meta[2][:20]})" if meta[2] else "")
+            for path, meta in ranked[:10]) or "없음"),
+        f"정적제외={len(static_excluded)}건"
+        + (f"({','.join(static_excluded[:3])})" if static_excluded else ""),
+    ]
+    if subpage_excluded:
+        diag_parts.append(
+            f"부속제외={len(subpage_excluded)}건"
+            f"({','.join(subpage_excluded[:3])})")
+    if text_only:
+        diag_parts.append("텍스트만=" + ",".join(text_only))
+    APPLIED_DISCOVERY_DIAG = " ".join(diag_parts)[:700]
+    return discovered[:4]
 
 
 def metric_due(now):
@@ -1465,7 +1593,8 @@ def main():
     for p in APPLIED_PATH_CANDIDATES:
         if p not in paths:
             paths.append(p)
-    print(f"신청 목록 후보 경로: {paths}", flush=True)
+    print(f"신청 목록 후보 경로: {[_redact_path(p) for p in paths]} "
+          f"{APPLIED_DISCOVERY_DIAG}", flush=True)
     page = None
     applied_cards = []
     applied_checked = False
@@ -1476,19 +1605,31 @@ def main():
         if STOP:
             break
         if page is None:
-            applied_diag.append(f"{path} 응답없음/404")
+            applied_diag.append(
+                f"{_redact_path(path)} 응답없음/404 "
+                f"최종={_redact_path(LAST_FINAL_URL or '') or '?'}")
             continue
         cards = parse_cards(page) if page else []
         from urllib.parse import urlsplit as _usplit
-        _final = _usplit(LAST_FINAL_URL or "").path or "?"
+        _fp = _usplit(LAST_FINAL_URL or "")
+        _final = _redact_path(_fp.path + (("?" + _fp.query)
+                                          if _fp.query else "")) or "?"
         _text = clean(page)
+        _strong = [m for m in APPLIED_STRONG_MARKERS if m in _text][:3]
+        _empty = [m for m in APPLIED_EMPTY_MARKERS if m in _text][:2]
+        _status_cards = sum(1 for c in cards
+                            if _explicit_status(c.get("text") or ""))
         applied_diag.append(
-            f"{path}→{_final} 카드={len(cards)} "
-            f"제목표식={'있음' if any(m in _text for m in APPLIED_STRONG_MARKERS) else '없음'} "
+            f"{_redact_path(path)}→{_final} 카드={len(cards)} "
+            f"상태카드={_status_cards} "
+            f"제목표식={','.join(_strong) if _strong else '없음'} "
+            f"빈목록표식={','.join(_empty) if _empty else '없음'} "
             f"내비={'있음' if any(m in _text for m in ('마이페이지', '로그아웃')) else '없음'} "
+            f"로그인표식={'있음' if '로그인' in _text or '/login' in _final else '없음'} "
             f"html={len(page)}자")
         if applied_page_evidence(page, cards, path):
-            print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
+            print(f"신청 목록 경로 확정: {_redact_path(path)} "
+                  f"(카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
             applied_cards = cards
             applied_checked = True
@@ -1643,7 +1784,11 @@ def main():
                  applied_checked=applied_checked,
                  metric_items=metric_items,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가: " + "; ".join(applied_diag),
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else (
+                     "신청 목록 경로 확인 불가: " + APPLIED_DISCOVERY_DIAG
+                     + (" 미시도=" + ",".join(
+                         _redact_path(p) for p in paths[6:]) if len(paths) > 6 else "")
+                     + " 시도: " + "; ".join(applied_diag)),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
