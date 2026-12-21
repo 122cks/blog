@@ -259,6 +259,77 @@ _STATUS_LABEL_ALT = "|".join(
     re.escape(x) for x in sorted(_STATUS_LABELS, key=len, reverse=True))
 
 
+# 카드 부속 문구(2026-12-22 강제 실행 진단): 마감일·신청자수·리뷰 링크/
+# 이미지 등록 버튼은 내 신청 상태 표식이 아니다. 가보자 확인불가 토큰이
+# 마감·신청 숫자, 링블이 '오늘 마감', 포블로그가 리뷰 링크·이미지 등록
+# 계열로 채워져 실제 표식 유무를 가렸다. 부속 문구는 상태 판정과
+# 확인불가 토큰에서 제외하되, 그것만으로 신청중/선정/등록완료로
+# 단정하지 않는다(fail-closed: 표식 없으면 상태 확인불가 유지).
+# 단 '리뷰(링크) 등록완료'는 실제 등록완료 표식이라 제외하지 않고,
+# '이미지/사진 등록완료'는 리뷰 등록완료가 아니므로 제외한다.
+_ACCESSORY_LINE_RES = tuple(re.compile(p) for p in (
+    # 마감·기간·발표일·D-day
+    r"^(오늘|내일)마감[\d:]*$",
+    r"^(오늘|내일)?마감(임박|예정)?$",
+    r"^(신청|모집|리뷰|후기)?마감[:：]?(d-?\d{1,3}|d-day|오늘|내일)?$",
+    r"^d-?\d{1,3}(마감)?$", r"^d-day$", r"^마감까지\d{1,3}일$",
+    r"^\d{1,3}일(남음|남았.*)$",
+    r"^(신청|모집|리뷰|후기|체험)?(마감일?|기간)[:：]?[\d./~:-]+$",
+    r"^(신청|모집|리뷰|후기)?마감\d{1,2}월\d{1,2}일$",
+    r"^(선정)?발표일?[:：]?[\d./~:-]+$",
+    r"^[\d./~-]+(신청|모집|리뷰|후기)?마감$",
+    r"^(모집|리뷰|신청|후기)[\d./~-]+$",
+    r"^d-day마감$",
+    # 신청자수·모집인원 숫자
+    r"^신청[\d,]+명?/모집[\d,]+명?$",
+    r"^신청[\d,]+/[\d,]+명?$",
+    r"^신청자[\d,]+명모집[\d,]+명$",
+    r"^[\d,]+/[\d,]+명$",
+    r"^[\d,]+명신청중(/[\d,]+명모집)?$",
+    r"^신청중[\d,]+명$",
+    r"^(신청자?|모집)[\d,]+명$",
+    r"^[\d,]+명(신청|모집)$",
+    r"^(신청자수|신청인원|신청현황|모집인원)[\d,]+명?"
+    r"(/((모집인원|모집)[\d,]+명?))?$",
+    r"^[\d,]+명신청(/?[\d,]+명모집)?$",
+    # 리뷰 링크·이미지 등록 버튼/단계 (완료 표식 아님)
+    r"^(리뷰|후기)(링크|url|주소)?등록(하기)?$",
+    r"^(링크|url|주소)등록(하기)?$",
+    r"^(이미지|사진|썸네일)등록(하기|완료)?$",
+    r"^등록하기$",
+    # 신청 버튼·모집 마감/종료 배지 (내 상태 아님)
+    r"^신청하기$",
+    r"^(신청|모집|접수)마감(완료)?$",
+    r"^(신청|모집|접수)종료$",
+    r"^캠페인진행중$",
+))
+
+
+# 한 줄에 붙어 나온 부속 문구 조합(예: 리뷰 링크 등록·이미지 등록,
+# 오늘 마감 D-day)도 통째로 부속 문구로 본다. '리뷰 링크 등록완료'는
+# 등록 뒤 완료가 남아 조합으로 지워지지 않으므로 실제 표식으로 남는다.
+_ACCESSORY_PHRASE_RE = re.compile(
+    r"(리뷰|후기)(링크|url|주소)?등록(하기)?"
+    r"|(링크|url|주소)등록(하기)?"
+    r"|(이미지|사진|썸네일)등록(하기|완료)?"
+    r"|(오늘|내일)마감|마감(오늘|내일|임박)|d-day|등록하기")
+
+
+def _is_accessory_line(line):
+    """마감일·신청자수·등록 버튼 등 카드 부속 문구인지."""
+    compact = re.sub(r"\s+", "", str(line or ""))
+    compact = compact.strip("[]()·-|:：!！~").lower()
+    if not compact:
+        return True
+    if any(p.match(compact) for p in _ACCESSORY_LINE_RES):
+        return True
+    segments = [s for s in re.split(r"[·/|]", compact) if s]
+    if len(segments) > 1 and all(
+            _is_accessory_line(s) for s in segments):
+        return True
+    return not _ACCESSORY_PHRASE_RE.sub("", compact).strip("·/|")
+
+
 def _explicit_status(text):
     """상태 배지/라벨로 보이는 표기만 상태로 인정한다.
 
@@ -271,6 +342,8 @@ def _explicit_status(text):
         s = line.strip().strip("[]()·- ")
         s = re.sub(r"^(상태|진행상태|신청상태)\s*[:：]?\s*", "", s)
         compact = re.sub(r"\s+", "", s)
+        if _is_accessory_line(compact):
+            continue
         for label in _STATUS_LABELS:
             if compact == label:
                 return label
@@ -280,6 +353,19 @@ def _explicit_status(text):
                     continue
                 if label in _PENDING_STATUS_LABELS and \
                         re.search(r"리뷰|체험|방문", prefix):
+                    continue
+                # 부속 문구의 접미사 오판 방지: 이미지 등록완료·체험완료·
+                # 신청마감완료는 리뷰 등록완료가 아니고, '30명 신청중'은
+                # 신청자수이며, 모집종료·캠페인 진행중은 내 상태가 아니다.
+                if label in ("등록완료", "완료") and re.search(
+                        r"이미지|사진|썸네일|체험|방문|마감|모집", prefix):
+                    continue
+                if label == "신청중" and re.search(r"명|\d", prefix):
+                    continue
+                if label == "종료" and re.search(
+                        r"(모집|신청|접수)$", prefix):
+                    continue
+                if label == "진행중" and re.search(r"캠페인|모집", prefix):
                     continue
                 return label
     compact_t = re.sub(r"\s+", "", t)
@@ -1055,6 +1141,17 @@ def status_of(text):
         head = re.sub(r"[\d,]+\s*명\s*신청중|신청중\s*/", " ", head)
         head = re.sub(r"취소\s*(가능|시|하면|정책|수수료)", " ", head)
         head = re.sub(r"(등록완료|종료)\s*(후|시|하면|일|예정)", " ", head)
+        # 카드 부속 문구는 앞부분 추정에서도 제외한다(표식 없으면 확인불가).
+        head = re.sub(r"오늘\s*마감|내일\s*마감|마감\s*임박", " ", head)
+        head = re.sub(r"(이미지|사진|썸네일)\s*등록\s*완료", " ", head)
+        head = re.sub(r"(리뷰|후기)\s*(링크|URL|주소)?\s*등록하기",
+                      " ", head, flags=re.I)
+        head = re.sub(r"(신청|모집|접수)\s*(마감\s*완료|종료)", " ", head)
+        head = re.sub(r"(체험|방문)\s*완료", " ", head)
+        head = re.sub(r"캠페인\s*진행중", " ", head)
+        head = re.sub(r"신청중\s*[\d,]+\s*명", " ", head)
+        head = re.sub(r"신청\s*[\d,]+\s*명?\s*/\s*(모집\s*)?[\d,]+\s*명?",
+                      " ", head)
         compact = re.sub(r"\s+", "", head)
         for cand in _STATUS_LABELS:
             if cand in compact:
@@ -1150,6 +1247,8 @@ def _unknown_status_tokens(text, attr_tokens=None, limit=8):
             continue
         if re.search(r"신청\s*[\d,]+\s*/|모집\s*[\d,]+", s):
             continue
+        if _is_accessory_line(s):
+            continue
         if kw.search(s) or (len(s) <= 12
                             and re.search(r"(중|완료|됨|대기)$", s)):
             add(s)
@@ -1200,6 +1299,32 @@ def _unknown_status_diagnostic(card, today=None):
     review_end = (card.get("reviewEndAt") or extract_deadline(
         text, ["리뷰 마감", "후기 마감"]))
     announce = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
+    if not apply_end:
+        # '오늘 마감'·D-n 상대 표기는 신청 마감일로만 기록한다.
+        # 상태 표식이 아니므로 신청중 등으로 단정하지 않는다.
+        for _m in re.finditer(
+                r"(오늘|내일)\s*마감|마감\s*(오늘|내일)|D\s*-\s*day\b",
+                text, re.I):
+            if not re.search(r"리뷰|후기",
+                             text[max(0, _m.start() - 8):_m.start()]):
+                _word = _m.group(1) or _m.group(2) or "오늘"
+                apply_end = (today + timedelta(
+                    days=1 if _word == "내일" else 0)).isoformat()
+                break
+        if not apply_end:
+            _rel = re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
+            if not _rel:
+                for _m in re.finditer(r"\bD\s*-\s*(\d{1,3})\b", text):
+                    if re.search(r"리뷰|후기|체험",
+                                 text[max(0, _m.start() - 14):_m.start()]):
+                        continue
+                    _rel = _m
+                    break
+            if not _rel:
+                _rel = re.search(r"(\d{1,3})\s*일\s*(?:남음|남았)", text)
+            if _rel:
+                apply_end = (today + timedelta(
+                    days=int(_rel.group(1)))).isoformat()
     basis_date = _deadline_date(review_end or apply_end, today)
     announce_date = _deadline_date(announce, today)
     expired = bool(basis_date and basis_date < today
