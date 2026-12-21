@@ -6,6 +6,11 @@
 parseStatus만 전송하고 중단한다.
 
 - 비고: 조사 시 네트워크 오류로 구조 미검증, 어디야와 같은 계열 추정
+- 업체명: title 속성·이중 이스케이프(&amp;lt;span...&amp;gt;)로
+  깨진 HTML이 업체명에 섞이면 정제해 복구하고, 복구 불가면
+  후보로 보내지 않는다(fail-closed). 복구한 정상 업체명은 같은
+  캠페인ID 후보 행이 기존 깨진 행을 교체하고, 후보 기준 미달·
+  복구불가 카드는 candidateNameFixes 신호로 교체·정리를 요청한다.
 - 후보 기준: 블로그 방문형만, 포함 지역(서울 강서/영등포·부천
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
   신청 300명 이상 = 후보, 지역 밖 서울·경기·인천 20:1 이상 =
@@ -299,16 +304,69 @@ def _applied_blank_count(items):
         or not it.get("contact") or not it.get("possibleTime")))
 
 
+
+_BROKEN_NAME_RE = re.compile(
+    r"<|>|&(?:lt|gt|quot|amp|#\d+);"
+    r"|\b(?:class|href|style|id|onclick|src)\s*=", re.I)
+
+
+def _is_broken_name(name):
+    """HTML 태그·엔티티·속성 조각이 섞인 업체명인지 여부."""
+    return bool(_BROKEN_NAME_RE.search(str(name or "")))
+
+
+def _sanitize_name(raw, limit=80):
+    """업체명/지역/제공에서 태그·엔티티·속성 조각을 걷어낸다.
+
+    이중 이스케이프(&amp;lt;span...&amp;gt;)와 title 속성 속
+    이스케이프된 태그가 업체명으로 새는 것을 막는다. 걷어낸 뒤에도
+    깨진 조각이 남으면 빈 문자열을 돌려 후보에서 제외한다
+    (fail-closed: 깨진 업체명 행을 새로 만들지 않는다).
+    """
+    s = str(raw or "")
+    for _ in range(3):
+        prev = s
+        s = html.unescape(s)
+        s = re.sub(r"<[^>]*>", " ", s)
+        if s == prev:
+            break
+    # JSON/RSC 문자열 꼬리("...","children":...)와 속성 조각 제거
+    s = re.split(r'"\s*[,}\]]', s)[0]
+    s = re.sub(r"\b(?:class|href|style|id|onclick|title|alt|src)\s*=\s*"
+               r"(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", " ", s, flags=re.I)
+    s = re.sub(r"</?[a-zA-Z][^>]*$", " ", s)  # 닫히지 않은 태그 꼬리
+    s = re.sub(r"\s+", " ", s).strip(" \t\r\n\"'>")
+    if len(s) < 2 or _is_broken_name(s):
+        return ""
+    if s in ("블로그", "방문형", "배송형", "기자단", "인스타", "릴스",
+             "클립", "유튜브", "맛집", "카페", "뷰티", "생활", "제품",
+             "서비스", "신청하기", "모집", "마감"):
+        return ""  # 채널·카테고리 단어만으로는 업체명이 아니다
+    return s[:limit].rstrip()
+
+
 def _merge_cards(old, new):
     """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
     def score(c):
+        # 깨진 HTML 업체명은 길어도 정상 업체명을 이기지 못한다.
+        clean_name = _sanitize_name(c.get("name") or "")
         return (1 if _explicit_status(c.get("text") or "") else 0,
                 1 if c.get("applicants") is not None else 0,
-                len(c.get("name") or ""), len(c.get("offer") or ""))
+                1 if clean_name else 0, len(clean_name),
+                len(c.get("offer") or ""))
     keep, other = (new, old) if score(new) > score(old) else (old, new)
     for k, v in other.items():
         if not keep.get(k) and v:
             keep[k] = v
+    keep["name"] = (_sanitize_name(keep.get("name") or "")
+                    or _sanitize_name(other.get("name") or ""))
+    keep["region"] = (_sanitize_name(keep.get("region") or "")
+                      or _sanitize_name(other.get("region") or ""))
+    keep["nameRecovered"] = bool(keep.get("nameRecovered")
+                                 or other.get("nameRecovered"))
+    keep["nameBroken"] = bool(not keep["name"]
+                              and (keep.get("nameBroken")
+                                   or other.get("nameBroken")))
     if other.get("text") and other["text"] not in (keep.get("text") or ""):
         # 상태 배지/신청자수가 한쪽에만 있을 수 있어 텍스트를 합친다.
         keep["text"] = ((keep.get("text") or "") + "\n"
@@ -344,7 +402,8 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 def send_webhook(session, applied_items, candidate_items, status=None,
-                 reason="", counts=None, removed_applied_ids=None, applied_checked=False):
+                 reason="", counts=None, removed_applied_ids=None, applied_checked=False,
+                 candidate_name_fixes=None):
     merged = {"applied": len(applied_items),
               "candidates": len(candidate_items)}
     merged.update(counts or {})
@@ -362,6 +421,11 @@ def send_webhook(session, applied_items, candidate_items, status=None,
         "candidateItems": candidate_items,
         "removedAppliedIds": (list(dict.fromkeys(str(x) for x in (removed_applied_ids or []) if str(x)))
                               if applied_checked else []),
+        # 깨진 업체명 행 교체·정리 신호. 후보 기준을 통과하지 못한
+        # 카드라도 정상 업체명을 복구했으면 같은 캠페인ID의 기존
+        # 깨진 행 storeName을 이 값으로 교체하고, 복구 불가면
+        # 깨진 행을 정리하라는 뜻이다(새 후보 행을 만들지 않음).
+        "candidateNameFixes": candidate_name_fixes or [],
         "parseStatus": parse_status_payload(status, reason, merged),
     }, timeout=60)
     session.headers.update(_saved_auth)
@@ -375,11 +439,17 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
     return {
         "platform": PLATFORM_NAME,
         "status": status,
-        "region": c.get("region", ""),
-        "storeName": c.get("name", ""),
-        "benefit": (globals()["clean_offer_value"](c.get("offer", ""))
+        "region": _sanitize_name(c.get("region", "")),
+        # 깨진 HTML 업체명은 payload에 실지 않는다. 정상 업체명이면
+        # 같은 캠페인ID의 기존 깨진 행을 이 값으로 교체하라는 신호를
+        # 함께 보낸다(storeNameVerified/replaceBrokenName).
+        "storeName": _sanitize_name(c.get("name", "")),
+        "storeNameVerified": bool(_sanitize_name(c.get("name", ""))),
+        "replaceBrokenName": bool(_sanitize_name(c.get("name", ""))),
+        "benefit": (globals()["clean_offer_value"](
+                        _sanitize_name(c.get("offer", ""), limit=120))
                     if "clean_offer_value" in globals()
-                    else c.get("offer", "")),
+                    else _sanitize_name(c.get("offer", ""), limit=120)),
         "possibleDays": "",
         "possibleTime": possible_time,
         "impossibleDays": "",
@@ -433,7 +503,12 @@ def clean(raw):
     txt = re.sub(r"<[^>]+>", " ", txt)
     txt = html.unescape(txt)
     # &lt;a class=...&gt;처럼 이스케이프된 태그는 unescape 뒤에야
-    # 태그 모양이 되므로 한 번 더 제거한다(츄블 제목 깨짐 방지).
+    # 태그 모양이 되므로 한 번 더 제거한다. 이중 이스케이프
+    # (&amp;lt;...&amp;gt;)도 엔티티가 남는 동안 반복해 걷어낸다.
+    for _ in range(2):
+        if not re.search(r"&(?:lt|gt|quot|amp|#\d+);", txt):
+            break
+        txt = re.sub(r"<[^>]+>", " ", html.unescape(txt))
     txt = re.sub(r"<[^>]+>", " ", txt)
     txt = txt.replace("\u00a0", " ").replace(
         "\u3000", " ").replace("\u200b", "").replace("\ufeff", "")
@@ -590,20 +665,59 @@ def parse_cards(page):
 def card_dict(link, cid, inner):
     inner = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>", "", inner)
     text = clean(inner)
+    # RSC 보일러플레이트 조각은 업체명·제공·유형 판정에 섞지 않는다.
+    text = "\n".join(l for l in text.splitlines()
+                     if "__next_f" not in l)
     # title 속성(디너의여왕·링블 h3)이 있으면 제목으로 우선 쓴다.
+    # 속성값에 이스케이프된 태그(&lt;span...&gt;)가 들어 있으면
+    # raw unescape만으로는 태그가 업체명으로 새므로 clean을 거친다.
     attr = re.search(r"title\s*=\s*[\'\"]([^\'\"]{2,120})[\'\"]", inner)
     if attr:
-        text = html.unescape(attr.group(1)) + "\n" + text
+        text = clean(attr.group(1)) + "\n" + text
     title_m = re.search(r"\[\s*([^\]]{1,30})\]\s*([^\n]{1,80})", text)
     region = title_m.group(1).strip() if title_m else ""
     if region in ("블로그", "방문형", "배송형", "기자단", "인스타",
                   "릴스", "클립", "유튜브", "맛집", "카페", "뷰티",
                   "생활", "제품", "서비스"):
         region = ""  # 유형/카테고리 bracket은 지역이 아니다
-    name = title_m.group(2).strip() if title_m else ""
-    name = re.sub(r"\s*신청하기\s*$", "", name)
-    name = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>\s*", "", name).strip()
-    name = re.split(r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d|\s+\[\d[\d,]*원", name)[0].strip()
+    raw_name = title_m.group(2).strip() if title_m else ""
+    raw_name = re.sub(r"\s*신청하기\s*$", "", raw_name)
+    raw_name = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>\s*", "", raw_name).strip()
+    raw_name = re.split(r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d|\s+\[\d[\d,]*원|\s+(?:블로그|방문형|배송형|기자단|인스타|릴스|클립)\b", raw_name)[0].strip()
+    # 깨진 HTML이 섞인 업체명은 정제해 복구하고, 복구 불가면
+    # 빈 값으로 두어 아래 줄 탐색·후보 제외(fail-closed)로 넘긴다.
+    name = _sanitize_name(raw_name)
+    # 원문에 이스케이프된 태그 엔티티가 있었으면 깨진 업체명을
+    # 복구한 카드로 표시한다(기존 깨진 행 교체 신호에 사용).
+    name_recovered = bool(name and (
+        _is_broken_name(raw_name)
+        or re.search(r"&(?:amp;)?(?:lt|gt|quot);", inner)))
+    region = _sanitize_name(region)
+    if not name:
+        # RSC/JSON 카드: title·children 등 문자열 필드에서 제목 복구
+        for _key in ("title", "storeName", "campaignName", "name",
+                     "subject", "children"):
+            _jm = re.search(r'"' + _key + r'"\s*:\s*"([^"]{2,80})"',
+                            inner)
+            if not _jm:
+                continue
+            _val = clean(_jm.group(1))
+            _tm = re.search(r"\[\s*([^\]]{1,30})\]\s*(.+)", _val)
+            if _tm:
+                region = region or _sanitize_name(_tm.group(1))
+                _val = _tm.group(2)
+            _val = re.split(r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d",
+                            _val)[0]
+            name = _sanitize_name(_val)
+            if name:
+                name_recovered = name_recovered or _is_broken_name(
+                    _jm.group(1))
+                break
+    if not region:
+        _rm = re.search(r'"(?:region|area|location)"\s*:\s*"([^"]{2,30})"',
+                        inner)
+        if _rm:
+            region = _sanitize_name(clean(_rm.group(1)))
     if not name:
         skip = ("블로그", "방문형", "배송형", "기자단", "인스타", "릴스",
                 "클립", "유튜브", "NEW", "주말", "추첨", "채널", "신청",
@@ -615,12 +729,23 @@ def card_dict(link, cid, inner):
                 continue
             if line.startswith("<") or "class=" in line or "href=" in line:
                 continue  # 태그 조각은 업체명이 아니다
+            if re.match(r'^"?(?:className|href|id|type|props|children'
+                        r'|title|name)"?\s*:', line):
+                continue  # RSC/JSON 키 조각은 업체명이 아니다
             if any(line.startswith(s) or line == s for s in skip):
                 continue
             if "·" in line and len(line) <= 20:
-                region = region or line
+                region = region or _sanitize_name(line)
                 continue
-            name = line[:60]
+            _cand = re.sub(r"^\[[^\]]{1,30}\]\s*", "", line)
+            _cand = re.split(
+                r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d"
+                r"|\s+(?:블로그|방문형|배송형|기자단|인스타|릴스|클립)\b",
+                _cand)[0]
+            name = _sanitize_name(_cand[:80])
+            if not name:
+                continue  # 깨진 줄·지역/채널뿐인 줄은 업체명이 아니다
+            name_recovered = name_recovered or _is_broken_name(line)
             break
     cnt = (re.search(r"신청\s*([\d,]+)\s*/\s*모집\s*([\d,]+)", text)
            or re.search(r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", text)
@@ -646,6 +771,22 @@ def card_dict(link, cid, inner):
             else:
                 applicants = int(rev.group(1).replace(",", ""))
                 recruit = int(rev.group(2).replace(",", ""))
+    if applicants is None or recruit is None:
+        # RSC/JSON 카드: 신청/모집 수가 숫자 필드로만 있을 수 있다.
+        if applicants is None:
+            _am = re.search(
+                r'"?(?:applicantCount|applyCount|appliedCount'
+                r'|currentApplicants|applicants|신청자수|신청수)"?'
+                r'\s*[:=]\s*"?([\d,]+)', inner)
+            if _am:
+                applicants = int(_am.group(1).replace(",", ""))
+        if recruit is None:
+            _rm2 = re.search(
+                r'"?(?:recruitCount|recruitmentCount|maxApplicants'
+                r'|recruit|모집인원|모집수|정원)"?\s*[:=]\s*"?([\d,]+)',
+                inner)
+            if _rm2:
+                recruit = int(_rm2.group(1).replace(",", ""))
     # 제공 내역: 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄
     offer = ""
     lines = text.splitlines()
@@ -653,14 +794,20 @@ def card_dict(link, cid, inner):
         if name and name[:20] in line:
             for nxt in lines[i + 1:i + 4]:
                 if not re.search(r"신청|마감|남음|Only|블로그|방문형|"
-                                 r"배송형|기자단", nxt) and len(nxt) >= 4 \
+                                 r"배송형|기자단|__next_f|href|children|"
+                                 r"className", nxt) and len(nxt) >= 4 \
                         and nxt != region:
-                    offer = nxt[:120]
-                    break
+                    offer = _sanitize_name(nxt, limit=120)
+                    if offer:
+                        break
             break
     return {"campaignId": cid, "link": link, "region": region,
             "name": name, "offer": offer, "applicants": applicants,
-            "recruit": recruit, "text": text}
+            "recruit": recruit, "text": text,
+            "nameRecovered": name_recovered,
+            "nameBroken": bool(not name and (
+                raw_name
+                or re.search(r"&(?:amp;)?(?:lt|gt|quot);", inner)))}
 
 
 CAPITAL_TOKENS = ["서울", "경기", "인천", "수원", "성남", "용인", "화성",
@@ -1239,6 +1386,8 @@ def candidate_status(c, applied_ids, seen_ids):
     """
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return ""
+    # 깨진 HTML 업체명은 정제 후에도 남으면 후보로 보내지 않는다.
+    c["name"] = _sanitize_name(c.get("name") or "")
     if not c["link"] or not c["name"]:
         return ""
     head = c["text"][:600]
@@ -1260,12 +1409,40 @@ def candidate_status(c, applied_ids, seen_ids):
     return ""
 
 
+def _candidate_name_fixes(cards, candidate_ids):
+    """깨진 업체명 행 교체·정리 신호 목록(캠페인ID별 1건).
+
+    - 정상 업체명을 복구한 카드(nameRecovered)가 후보로 이미
+      전송되면 그 행이 깨진 행을 교체하므로 신호를 따로 보내지
+      않는다. 후보 기준 미달이면 replace_store_name 신호만 보낸다.
+    - 업체명 복구가 안 된 카드(nameBroken)는 후보로 보내지 않고
+      remove_broken_name_row 신호로 기존 깨진 행 정리를 요청한다.
+    같은 ID에 복구·복구불가가 섞이면 복구(교체)를 우선한다.
+    """
+    fixes = {}
+    for c in cards:
+        cid = str(c.get("campaignId") or "")
+        if not cid:
+            continue
+        name = _sanitize_name(c.get("name") or "")
+        if name and c.get("nameRecovered") and cid not in candidate_ids:
+            fixes[cid] = {"platform": PLATFORM_NAME, "campaignId": cid,
+                          "storeName": name, "link": c.get("link", ""),
+                          "action": "replace_store_name"}
+        elif not name and c.get("nameBroken") and cid not in fixes:
+            fixes[cid] = {"platform": PLATFORM_NAME, "campaignId": cid,
+                          "storeName": "", "link": c.get("link", ""),
+                          "action": "remove_broken_name_row"}
+    return list(fixes.values())
+
+
 def fallback_candidate(cards, applied_ids, seen_ids):
     """플랫폼별 최소 1건: 기준 통과가 없을 때 가장 괜찮은 1건 추천."""
     pool = []
     for c in cards:
         if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
             continue
+        c["name"] = _sanitize_name(c.get("name") or "")
         if not c["link"] or not c["name"]:
             continue
         head = c["text"][:600]
@@ -1418,6 +1595,7 @@ def main():
             continue
         if _st == APPLIED_STATUS_UNKNOWN:
             continue  # 상태 미검증: 신청내역 행을 만들지 않는다
+        c["name"] = _sanitize_name(c.get("name") or "")
         if not c["name"]:
             c["name"] = "(업체명 확인불가)"  # 신청 대조 기록은 보존
         a, r = c["applicants"], c["recruit"]
@@ -1531,14 +1709,37 @@ def main():
                        applied_checked=applied_checked,
                        status=c.get("cand_status", "후보"))
         for c in ordered]
+    # 깨진 업체명 복구·제외 건수와 교체·정리 신호를 함께 남긴다.
+    # 중단 회차에서는 교체·정리 신호를 보내지 않는다(fail-closed).
+    name_fixes = ([] if STOP else
+                  _candidate_name_fixes(all_cards, set(candidates)))
+    broken_recovered = sum(1 for c in all_cards
+                           if c.get("nameRecovered")
+                           and _sanitize_name(c.get("name") or ""))
+    broken_dropped = sum(1 for c in all_cards
+                         if c.get("nameBroken")
+                         and not _sanitize_name(c.get("name") or ""))
+    if broken_recovered or broken_dropped:
+        print(f"깨진 업체명 복구 {broken_recovered}건·"
+              f"복구불가 제외 {broken_dropped}건·"
+              f"교체/정리 신호 {len(name_fixes)}건", flush=True)
+    _reason = (_applied_status_reason(status_counts, applied_items)
+               if applied_checked else "신청 목록 경로 확인 불가")
+    if broken_recovered or broken_dropped:
+        _reason = (f"깨진업체명 복구 {broken_recovered}건·"
+                   f"제외 {broken_dropped}건·" + _reason)
     send_webhook(session, applied_items, candidate_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
+                 candidate_name_fixes=name_fixes,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=_reason,
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
+                         "candidateBrokenNameRecovered": broken_recovered,
+                         "candidateBrokenNameDropped": broken_dropped,
+                         "candidateNameFixes": len(name_fixes),
                          **_applied_status_count_fields(status_counts),
                          "searchCalls": search_calls,
                          "searchCards": len(all_cards)})

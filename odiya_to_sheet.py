@@ -122,15 +122,47 @@ def _same_site_url(url, base=None):
 
 
 def _is_login_url(url):
-    """경로 구간이 login/signin일 때만 로그인으로 본다(?next=/login 오탐 방지)."""
-    from urllib.parse import urlsplit
+    """로그인 주소인지 본다.
+
+    경로 구간이 login/signin인 경우와, 어디야처럼 한 파일에서
+    mode 파라미터로 화면을 가르는 경우(?mode=login)를 함께 본다.
+    returnUrl/next 같은 복귀 주소 파라미터 속 login 문자열은
+    오탐이라 보지 않는다(?returnUrl=/login 오탐 방지).
+    """
+    from urllib.parse import parse_qsl, urlsplit
     try:
-        path = urlsplit(url or "").path.lower()
+        parts = urlsplit(url or "")
     except Exception:
         return False
-    segs = [s for s in re.split(r"[/._-]", path) if s]
-    return ("login" in segs or "signin" in segs
-            or ("sign" in segs and "in" in segs))
+    segs = [s for s in re.split(r"[/._-]", parts.path.lower()) if s]
+    if ("login" in segs or "signin" in segs
+            or ("sign" in segs and "in" in segs)):
+        return True
+    for key, val in parse_qsl(parts.query, keep_blank_values=True):
+        if key.lower() in ("mode", "type", "page", "act", "action",
+                           "cmd", "sub"):
+            v = re.sub(r"[^a-z]", "", (val or "").lower())
+            if v in ("login", "signin", "memberlogin", "loginform",
+                     "dologin"):
+                return True
+    return False
+
+
+def _looks_like_login_page(page):
+    """200으로 내려온 로그인 폼/로그인 요구 화면인지.
+
+    비밀번호 입력칸이 있고 로그아웃 표식이 없으면 로그인
+    화면으로 본다. 공개 페이지의 '로그인' 버튼 문구만으로는
+    단정하지 않는다(fail-closed: 인증 만료로 분류해 중단).
+    """
+    raw = page or ""
+    if not re.search(r"type\s*=\s*['\"]?password", raw, re.I):
+        return False
+    text = clean(raw) if "clean" in globals() else raw
+    if any(m in text for m in ("로그아웃", "LOGOUT", "Logout")):
+        return False
+    return any(m in text for m in ("로그인", "LOGIN", "Login",
+                                   "아이디", "비밀번호"))
 
 
 def _fix_encoding(res):
@@ -1168,51 +1200,100 @@ def _applied_status_reason(counts, applied_items):
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정", "종료"}
 
 
-def applied_page_evidence(page, cards, requested_path=""):
-    """신청 목록 페이지라는 근거가 있으면 True.
+APPLIED_SPECIFIC_MARKERS = (
+    "신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
+    "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
+    "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
+    "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
+    "참여내역", "참여 내역", "신청한 내역", "체험내역",
+    "진행중인 체험", "진행 중인 체험", "신청리스트", "신청 리스트",
+    "지원내역", "지원 내역", "지원현황", "참여현황", "참여 현황",
+    "체험신청내역", "나의 신청", "신청하신 캠페인")
+APPLIED_NAV_MARKERS = ("마이페이지", "마이 페이지", "로그아웃",
+                       "내 정보", "내정보", "회원정보", "MY PAGE",
+                       "MYPAGE", "LOGOUT", "Logout")
 
-    2026-12-21 수정: 근거 검사를 너무 좁혀 어제 통과하던
-    리뷰플레이스·츄블·어디야·아싸뷰·모두모여 등이 전부
-    not_found로 떨어졌다. 실제 신청 목록은 제목 문구가
-    플랫폼마다 달라(신청현황·참여내역 등) 고정 문구만으로는
-    못 잡는다. 대신 (1) 신청 카드 표식, (2) 신청 목록 제목,
-    (3) 요청한 마이페이지 경로에 그대로 머물렀고(메인으로
-    리다이렉트되지 않음) 로그인 내비가 있는 경우를 근거로
-    인정한다. 메인으로 떨어진 공개 카드 페이지는 최종 경로가
-    '/'라 (3)에 걸리지 않아 디너의여왕 가짜 신청 사고를 막는다.
+
+def _query_mode(url):
+    from urllib.parse import parse_qsl, urlsplit
+    try:
+        for key, val in parse_qsl(urlsplit(url or "").query):
+            if key.lower() == "mode":
+                return (val or "").lower()
+    except Exception:
+        pass
+    return ""
+
+
+def applied_evidence_diag(page, cards, requested_path=""):
+    """근거 판정 재료만 비밀값 없이 요약한다(다음 실행 진단용)."""
+    text = clean(page or "")
+    from urllib.parse import urlsplit as _us
+    final = globals().get("LAST_FINAL_URL") or ""
+    return {
+        "final_path": _us(final).path.lower(),
+        "final_mode": _query_mode(final),
+        "req_mode": _query_mode(requested_path),
+        "text_len": len(text),
+        "cards": len(cards or []),
+        "specific": [m for m in APPLIED_SPECIFIC_MARKERS if m in text][:4],
+        "nav": [m for m in APPLIED_NAV_MARKERS if m in text][:4],
+        "empty": [m for m in APPLIED_EMPTY_MARKERS if m in text][:4],
+        "login_url": _is_login_url(final),
+        "login_page": _looks_like_login_page(page),
+    }
+
+
+def applied_page_evidence(page, cards, requested_path=""):
+    """신청 목록 페이지라는 근거가 있으면 True. 근거가 약하면 False.
+
+    2026-12-21 어디야: /happy_member.php?mode=mypage 고정 후에도
+    대조 불가였다. 코드상 가능한 원인은 (a) 마이페이지 랜딩이
+    신청 목록이 아니라 하위 메뉴(신청내역 등)를 따로 눌러야 하는
+    구조인데 랜딩 링크를 따라가지 않음, (b) ?mode=login 리다이렉트를
+    경로만 봐서 인증 만료로 분류하지 못함, (c) 내비 표식이
+    내정보/MY PAGE/LOGOUT 같은 변형이라 놓침이다.
+    그래서 근거를 넓히되 fail-closed를 유지한다:
+    - 로그인 주소/로그인 폼이면 무조건 False
+    - 메인 리다이렉트면 False
+    - 요청 mode와 최종 mode가 다르면 '머물렀다'로 보지 않음
+      (?mode=mypage -> ?mode=login 을 신청 0건으로 오기록 방지)
+    - 카드 0건이면 빈 목록 문구나 신청 목록 제목이 있어야 True
+      (마이페이지 랜딩만으로 신청 0건 대조완료로 기록하지 않음)
+    - 마이페이지에 머물렀고 로그인 내비와 캠페인 카드가 함께
+      있으면 상태 문구가 없어도 신청 목록으로 본다
     """
     text = clean(page or "")
     from urllib.parse import urlsplit as _us
-    final_path = _us(globals().get("LAST_FINAL_URL") or "").path.lower()
+    final_url = globals().get("LAST_FINAL_URL") or ""
+    if _is_login_url(final_url) or _looks_like_login_page(page):
+        return False
+    final_path = _us(final_url).path.lower()
     req_path = _us(requested_path or "").path.lower()
     main_redirect = final_path in ("", "/", "/index.php", "/index.html",
                                   "/main.php", "/main")
-    specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
-                "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
-                "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
-                "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
-                "참여내역", "참여 내역", "신청한 내역", "체험내역",
-                "진행중인 체험", "진행 중인 체험")
-    if not main_redirect and any(m in text for m in specific):
+    if main_redirect:
+        return False
+    if any(m in text for m in APPLIED_SPECIFIC_MARKERS):
         return True
     if cards and any(_explicit_status(c.get("text") or "")
                      or any(m in (c.get("text") or "") for m in
                             ("신청취소", "리뷰작성", "발표일", "선정발표"))
                      for c in cards):
         return True
-    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
-                                  "마이 페이지"))
-    if not main_redirect and nav and any(m in text for m in ("신청내역", "신청 내역",
+    nav = any(m in text for m in APPLIED_NAV_MARKERS)
+    if nav and any(m in text for m in ("신청내역", "신청 내역",
                                        "신청 목록", "내 신청")):
         return True
-    if not main_redirect and nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
+    if nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
         return True
-    # 요청한 마이페이지 경로에 머물렀고 로그인 상태면 신청 목록으로 본다.
-    stayed = bool(req_path) and not main_redirect and (
+    req_mode, final_mode = _query_mode(requested_path), _query_mode(final_url)
+    mode_stayed = (not req_mode) or (not final_mode) or req_mode == final_mode
+    stayed = bool(req_path) and mode_stayed and (
         final_path == req_path or final_path.startswith(req_path.rstrip("/")))
     my_like = any(k in (req_path or final_path) for k in
                   ("mypage", "/my", "happy_member", "my_campaign"))
-    if stayed and my_like and nav:
+    if stayed and my_like and nav and cards:
         return True
     return False
 
@@ -1281,22 +1362,52 @@ def fallback_candidate(cards, applied_ids, seen_ids):
     return pool[0][3]
 
 
+APPLIED_ANCHOR_MARKERS = ("신청내역", "신청 내역", "신청현황", "신청 현황",
+                          "참여내역", "참여 내역", "참여현황", "지원내역",
+                          "내 캠페인", "나의 캠페인", "신청한 캠페인",
+                          "신청리스트", "체험내역", "마이페이지",
+                          "마이 페이지")
+
+
 def discover_applied_path(session, page):
     """마이페이지/신청 목록 링크를 페이지에서 찾아 후보로 둔다.
 
-    외부 도메인·프로토콜 상대 주소(//evil/...)는 인증 쿠키가
-    새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
-    않으며, &amp;를 풀고 중복을 제거한다.
+    주소 키워드만으로는 어디야처럼 /happy_member.php?mode=<값>으로
+    하위 화면을 가르는 구조를 놓친다(mode 값이 키워드와 무관할 수
+    있음). 그래서 앵커 텍스트가 신청내역/참여내역/마이페이지 등을
+    가리키면 주소 키워드와 무관하게 후보로 삼는다. 외부 도메인·
+    프로토콜 상대 주소는 인증 쿠키가 새지 않게 버리고, 신청하기
+    액션 링크와 로그인/로그아웃 링크는 방문하지 않는다.
     """
     found = []
-    for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
+    anchors = re.findall(
+        r"<a\b[^>]*href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+        page or "", flags=re.I | re.S)
+    # 앵커로 못 잡힌 href(스크립트 등)도 기존 방식으로 함께 본다.
+    anchors += [(h, "") for h in
+                re.findall(r"href\s*=\s*['\"]([^'\"]+)['\"]", page or "")]
+    for href, inner in anchors:
         href = html.unescape(href).strip()
         low = href.lower()
-        if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
+        anchor_text = clean(inner)
+        if any(k in low for k in ("logout", "sess_destroy", "partners",
+                                  "partner", "advertiser", "business",
                                   "register", "javascript:")):
             continue
-        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
-                                      "application", "applied")):
+        if _is_login_url(href) or "login" in low.split("returnurl")[0]:
+            continue
+        if any(m in anchor_text for m in ("로그인", "회원가입", "아이디 찾기",
+                                          "비밀번호 찾기", "로그아웃")):
+            continue
+        if any(k in low for k in ("mode=join", "mode=signup",
+                                  "mode=member_join", "mode=find",
+                                  "mode=logout")):
+            continue
+        by_anchor = any(m in anchor_text for m in APPLIED_ANCHOR_MARKERS)
+        by_url = any(k in low for k in ("mypage", "/my/", "/my?",
+                                        "my_campaign", "application",
+                                        "applied", "happy_member"))
+        if not (by_anchor or by_url):
             continue
         if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
             continue
@@ -1315,7 +1426,7 @@ def discover_applied_path(session, page):
         path = path.split("#")[0]
         if path and path not in found:
             found.append(path)
-    return found[:4]
+    return found[:6]
 
 
 def main():
@@ -1369,7 +1480,11 @@ def main():
     page = None
     applied_cards = []
     applied_checked = False
-    for path in paths[:6]:
+    tried = 0
+    queue = list(paths)
+    while queue and tried < 6:
+        path = queue.pop(0)
+        tried += 1
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
@@ -1377,15 +1492,33 @@ def main():
         if page is None:
             continue
         cards = parse_cards(page) if page else []
+        if _looks_like_login_page(page):
+            # 200 로그인 폼: 구조 문제가 아니라 인증 문제로 분류해
+            # 중단한다. 쿠키 재복사를 자동 요청하지 않고 기록만 남긴다.
+            mark_stop("auth_expired",
+                      "신청 목록 후보가 로그인 화면 -> 인증 만료 추정")
+            print("신청 목록 후보가 로그인 화면입니다 -> 인증 만료 추정, "
+                  "중단(재시도 없음)", flush=True)
+            break
         if applied_page_evidence(page, cards, path):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
             applied_cards = cards
             applied_checked = True
             break
+        diag = applied_evidence_diag(page, cards, path)
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
-              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
+              f"(카드 {len(cards)}건, 최종 {diag['final_path']}"
+              f"?mode={diag['final_mode'] or '-'}, 본문 {diag['text_len']}자, "
+              f"제목표식 {diag['specific']}, 내비 {diag['nav']}, "
+              f"빈목록 {diag['empty']}) -> 대조완료로 기록하지 않음",
               flush=True)
+        # 마이페이지 랜딩이면 그 안의 신청내역 하위 링크를 이어서
+        # 시도한다(총 시도 상한 6회 안에서만, 중복 제외).
+        for sub in discover_applied_path(session, page):
+            if sub not in queue and sub not in paths:
+                queue.append(sub)
+                paths.append(sub)
         page = None
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",

@@ -40,7 +40,10 @@ REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ['/mypage.php']
 SEARCH_URLS = [('인천', '/campaign_list.php?area=%EC%9D%B8%EC%B2%9C&type=area'), ('서울', '/campaign_list.php?area=%EC%84%9C%EC%9A%B8&type=area'), ('경기', '/campaign_list.php?area=%EA%B2%BD%EA%B8%B0&type=area')]
-CARD_LINK_RE = re.compile(r'''href\s*=\s*["']([^"']*campaign\.php\?cp_id=(\d+)[^"']*)["']''')
+CARD_LINK_RE = re.compile(
+    r'''href\s*=\s*["']([^"']*campaign\.php\?[^"']*?\bcp_id=(\d+)[^"']*)["']'''
+    r'''|href\s*=\s*([^\s>]*campaign\.php\?[^\s>]*?\bcp_id=(\d+)[^\s>]*)'''
+    r'''|location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*["']([^"']*campaign\.php\?[^"']*?\bcp_id=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
 
 INCLUDE_TOKENS = ["인천", "부천", "김포", "고양", "일산", "강서", "마곡",
@@ -186,6 +189,7 @@ def _follow_redirects(session, res, url, label):
     from urllib.parse import urljoin
     seen = {url}
     for _ in range(5):
+        _sync_cookie_header(session, res)
         if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
             return res
         loc = ""
@@ -274,12 +278,128 @@ def _is_closed_text(head):
         r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
 
 
+_COOKIE_ATTR_NAMES = {"path", "domain", "expires", "max-age", "httponly",
+                      "secure", "samesite", "partitioned", "priority"}
+
+
 def _clean_cookie_header(raw):
-    """Cookie: 접두사(대소문자 무관)·감싼 따옴표·개행을 제거한다."""
-    v = (raw or "").strip().strip("'\"").strip()
+    """복사 형식이 달라도 Cookie 헤더 값으로 정규화한다(값 자체는 불변).
+
+    - 'Cookie:' 접두사·감싼 따옴표 제거
+    - Set-Cookie를 복사한 경우 Path/Domain/Expires 등 속성 구간 제거
+      (속성을 쿠키로 보내면 서버가 세션을 못 알아볼 수 있다)
+    - 줄마다 name=value인 복사본은 '; '로 잇는다
+    - 쿠키 편집기 JSON({"이름":"값"} 또는 [{"name":..,"value":..}]) 변환
+    """
+    v = (raw or "").strip()
+    if v[:1] in ("{", "["):
+        try:
+            import json as _json
+            data = _json.loads(v)
+            pairs = []
+            if isinstance(data, dict):
+                pairs = [(str(k), str(val)) for k, val in data.items()]
+            elif isinstance(data, list):
+                pairs = [(str(r.get("name", "")), str(r.get("value", "")))
+                         for r in data if isinstance(r, dict)]
+            pairs = [(k.strip(), val) for k, val in pairs
+                     if k.strip() and k.strip().lower()
+                     not in _COOKIE_ATTR_NAMES]
+            if pairs:
+                return "; ".join(f"{k}={val}" for k, val in pairs)
+        except Exception:
+            pass
+    v = v.strip("'\"").strip()
     v = re.sub(r"(?i)^cookie\s*:\s*", "", v)
-    v = v.replace("\r", " ").replace("\n", " ").strip().strip("'\"").strip()
-    return v.rstrip(";").strip()
+    parts = []
+    for chunk in re.split(r"[;\r\n]+", v):
+        chunk = chunk.strip().strip("'\"").strip()
+        if not chunk:
+            continue
+        name = chunk.split("=", 1)[0].strip().lower()
+        if name in _COOKIE_ATTR_NAMES:
+            continue
+        if "=" not in chunk and name in ("httponly", "secure"):
+            continue
+        parts.append(chunk)
+    return "; ".join(parts)
+
+
+def _sync_cookie_header(session, res):
+    """서버 Set-Cookie를 수동 Cookie 헤더에 반영한다.
+
+    수동 헤더가 있으면 requests 쿠키 jar가 헤더를 만들지 못해,
+    서버가 회전시킨 세션 ID·보조 쿠키가 다음 요청에 실리지 않는다
+    (홈에서 세션을 새로 발급받고 마이페이지에서 못 알아보는 형태).
+    브라우저처럼 응답 쿠키로 헤더를 갱신하되, 빈 값은 삭제한다.
+    값은 로그에 남기지 않는다.
+    """
+    try:
+        jar = getattr(res, "cookies", None)
+        if not jar:
+            return
+        current = {}
+        for chunk in (session.headers.get("Cookie") or "").split(";"):
+            if "=" in chunk:
+                k, val = chunk.split("=", 1)
+                current[k.strip()] = val.strip()
+        changed = False
+        for c in jar:
+            if c.value:
+                if current.get(c.name) != c.value:
+                    current[c.name] = c.value
+                    changed = True
+            elif c.name in current:
+                del current[c.name]
+                changed = True
+        if changed:
+            if current:
+                session.headers["Cookie"] = "; ".join(
+                    f"{k}={val}" for k, val in current.items())
+            else:
+                session.headers.pop("Cookie", None)
+    except Exception:
+        pass
+
+
+def _match_href_id(m):
+    """CARD_LINK_RE 대안 그룹 쌍에서 (href, campaignId)를 꺼낸다."""
+    groups = m.groups()
+    for i in range(0, len(groups) - 1, 2):
+        if groups[i]:
+            return groups[i], groups[i + 1]
+    return "", ""
+
+
+def _login_required_signal(page):
+    """JS/메타 이동·로그인 요구 문구 신호. 없으면 빈 문자열.
+
+    한국 PHP 체험단은 미인증 마이페이지에 HTTP 리다이렉트 대신
+    alert('로그인 후...')+location.href 스텁을 주는 경우가 많다.
+    clean()이 script를 지우므로 원본 HTML에서 봐야 한다. 이 신호는
+    신청 확정 근거가 아니라 인증 상태 진단·기록용이다.
+    """
+    raw = page or ""
+    targets = re.findall(
+        r"location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*['\"]([^'\"]+)['\"]", raw)
+    targets += re.findall(
+        r"<meta[^>]+http-equiv\s*=\s*['\"]?refresh['\"]?[^>]+"
+        r"url\s*=\s*([^'\">\s]+)", raw, flags=re.I)
+    for t in targets:
+        if _is_login_url(t) or "login" in t.lower():
+            return "js_login"
+    if re.search(r"(alert|confirm)\s*\(\s*['\"][^'\"]*"
+                 r"(로그인\s*(후|해|이\s*필요|하세요)|회원만|"
+                 r"접근\s*권한|권한이\s*없)", raw):
+        return "alert_login"
+    if 'type="password"' in raw or "type='password'" in raw:
+        return "login_form"
+    for t in targets:
+        from urllib.parse import urlsplit as _us
+        if _us(t).path in ("", "/", "/index.php", "/index.html",
+                           "/main.php", "/main"):
+            return "js_main"
+    return ""
 
 
 def _card_dday_days(text):
@@ -502,6 +622,7 @@ def fetch(session, url, label, allow_404=False):
             print(f"{label} 제한/캡차 문구('{phrase}') -> 중단, 재시도 없음",
                   flush=True)
             return ""
+    _sync_cookie_header(session, res)
     _fix_encoding(res)
     return res.text
 
@@ -566,10 +687,10 @@ def parse_cards(page):
             matches = marked
     by_id = {}
     for i, m in enumerate(matches):
-        cid = m.group(2)
+        _href, cid = _match_href_id(m)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         inner = page[m.start():min(end, m.start() + 12000)]
-        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner)
+        card = card_dict(urljoin(BASE_URL, html.unescape(_href)), cid, inner)
         # 같은 캠페인이 캐러셀·목록에 중복되면 병합한다(상태 배지 보존).
         by_id[cid] = _merge_cards(by_id[cid], card) if cid in by_id else card
     return list(by_id.values())
@@ -632,7 +753,8 @@ def card_dict(link, cid, inner):
             else:
                 applicants = int(rev.group(1).replace(",", ""))
                 recruit = int(rev.group(2).replace(",", ""))
-    # 제공 내역: 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄
+    # 제공 내역: 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄.
+    # 그 줄이 제공형이 아니면 카드 앞 12줄에서 제공형 줄을 찾는다.
     offer = ""
     lines = text.splitlines()
     for i, line in enumerate(lines):
@@ -644,6 +766,17 @@ def card_dict(link, cid, inner):
                     offer = nxt[:120]
                     break
             break
+    _offer_good = re.compile(
+        r"\d[\d,]*\s*(원|만원)|세트|이용권|식사권|인분|코스|무료|제공|"
+        r"상품권|금액권|자유이용")
+    if not offer or not _offer_good.search(offer):
+        for nxt in lines[:12]:
+            if (len(nxt) >= 4 and _offer_good.search(nxt)
+                    and not re.search(r"신청|마감|남음|Only|모집", nxt)
+                    and (not name or name[:20] not in nxt)
+                    and nxt != region):
+                offer = nxt[:120]
+                break
     return {"campaignId": cid, "link": link, "region": region,
             "name": name, "offer": offer, "applicants": applicants,
             "recruit": recruit, "text": text}
@@ -868,6 +1001,13 @@ _OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권
 def clean_offer_value(v):
     """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
+    # '[서울 강서] 3만원 식사권'·'서울 강서 ] 3만원 식사권'처럼 지역
+    # bracket이 제공 앞에 붙은 값은 bracket만 떼고 살린다. '[2인] 세트'
+    # 처럼 숫자·인분이 든 bracket은 제공 정보라 떼지 않는다.
+    _bm = re.match(r"^\[?([^\[\]]{1,20})\]\s*(.+)$", v)
+    if _bm and _OFFER_GOOD.search(_bm.group(2)) and not re.search(
+            r"\d|원|인분|세트|코스", _bm.group(1)):
+        v = _bm.group(2).strip(" :-/")
     if len(v) < 3 or v.startswith("href="):
         return ""
     if len(v) > 200:
@@ -1184,25 +1324,30 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
                 "참여내역", "참여 내역", "신청한 내역", "체험내역",
                 "진행중인 체험", "진행 중인 체험")
-    if not main_redirect and any(m in text for m in specific):
-        return True
-    if cards and any(_explicit_status(c.get("text") or "")
-                     or any(m in (c.get("text") or "") for m in
-                            ("신청취소", "리뷰작성", "발표일", "선정발표"))
-                     for c in cards):
-        return True
     nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
                                   "마이 페이지"))
-    if not main_redirect and nav and any(m in text for m in ("신청내역", "신청 내역",
-                                       "신청 목록", "내 신청")):
-        return True
-    if not main_redirect and nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
-        return True
-    # 요청한 마이페이지 경로에 머물렀고 로그인 상태면 신청 목록으로 본다.
     stayed = bool(req_path) and not main_redirect and (
         final_path == req_path or final_path.startswith(req_path.rstrip("/")))
     my_like = any(k in (req_path or final_path) for k in
                   ("mypage", "/my", "happy_member", "my_campaign"))
+    if cards and any(_explicit_status(c.get("text") or "")
+                     or any(m in (c.get("text") or "") for m in
+                            ("신청취소", "신청 취소", "리뷰작성", "리뷰 작성",
+                             "발표일", "선정발표", "선정 발표"))
+                     for c in cards):
+        return True
+    if main_redirect:
+        return False
+    if not cards:
+        # 카드 0건은 빈 목록 명시 문구+로그인 내비가 있을 때만
+        # 신청 0건 대조완료다. 마이페이지 대시보드(nav·신청현황
+        # 메뉴만 있음)를 0건으로 오기록하지 않는다(fail-closed).
+        return nav and any(m in text for m in APPLIED_EMPTY_MARKERS)
+    if any(m in text for m in specific):
+        return True
+    if nav and any(m in text for m in ("신청내역", "신청 내역",
+                                       "신청 목록", "내 신청")):
+        return True
     if stayed and my_like and nav:
         return True
     return False
@@ -1223,9 +1368,14 @@ def _applied_diag(path, page, cards):
     empty = any(m in text for m in APPLIED_EMPTY_MARKERS)
     login_form = 'type="password"' in (page or "") or "type='password'" in (page or "")
     card_status = any(_explicit_status(c.get("text") or "") for c in (cards or []))
+    # 카드·nav·빈목록·로그인폼이 전부 0이면 목록 페이지가 아니라
+    # JS alert+location 로그인 스텁일 수 있어 신호를 함께 남긴다.
+    signal = _login_required_signal(page)
+    hangul = bool(re.search(r"[가-힣]", text))
     return (f"{req_path}->{final_path} 카드{len(cards or [])} "
             f"nav{int(nav)} 빈목록{int(empty)} 로그인폼{int(login_form)} "
-            f"카드상태{int(card_status)}")
+            f"카드상태{int(card_status)} 신호{signal or '-'} "
+            f"한글{int(hangul)} html{len(page or '')}")
 
 
 def applied_has_blanks(items):
@@ -1298,6 +1448,18 @@ def discover_applied_path(session, page):
     새지 않게 버리고, 신청하기 액션 링크(apply/숫자)는 방문하지
     않으며, &amp;를 풀고 중복을 제거한다.
     """
+    # 앵커 텍스트가 신청내역/신청현황인 링크는 경로 이름과 무관하게
+    # 후보로 둔다(경로 추측이 아니라 사이트가 건 링크). 확정은
+    # 각 플랫폼의 근거 검사(표식·건수 일치)가 따로 한다.
+    label_hrefs = set()
+    for href, label in re.findall(
+            r"<a\b[^>]*href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+            page or "", flags=re.I | re.S):
+        text = clean(label)
+        if any(k in text for k in ("신청내역", "신청 내역", "신청현황",
+                                   "신청 현황", "내 캠페인", "나의 캠페인",
+                                   "참여내역", "참여 내역", "신청한 캠페인")):
+            label_hrefs.add(html.unescape(href).strip())
     found = []
     for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
         href = html.unescape(href).strip()
@@ -1305,8 +1467,10 @@ def discover_applied_path(session, page):
         if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
                                   "register", "javascript:")):
             continue
-        if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
-                                      "application", "applied")):
+        if href not in label_hrefs and not any(
+                k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
+                                   "mycampaign", "my_list", "application",
+                                   "applied", "participate")):
             continue
         if re.search(r"apply[/_-]?\d|/apply/?($|\?)", low):
             continue
@@ -1380,6 +1544,7 @@ def main():
     applied_cards = []
     applied_checked = False
     applied_diag = []
+    auth_suspected = False
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
@@ -1396,6 +1561,9 @@ def main():
             applied_cards = cards
             applied_checked = True
             break
+        if _login_required_signal(page) in (
+                "js_login", "alert_login", "login_form"):
+            auth_suspected = True
         applied_diag.append(_applied_diag(path, page, cards))
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"({applied_diag[-1]}) -> 다음 후보, 대조완료로 기록하지 않음",
@@ -1411,6 +1579,8 @@ def main():
               "후보 수집만 계속합니다(신청 0건으로 기록하지 않음).",
               flush=True)
         applied_cards = []
+    if applied_checked:
+        auth_suspected = False
     applied_ids = {c["campaignId"] for c in applied_cards if c["campaignId"]}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출 "
           f"(대조 {'완료' if applied_checked else '불가'})", flush=True)
@@ -1490,6 +1660,11 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
+    # 추가 요청 없이 카드 텍스트에서 제공을 먼저 보완한다.
+    for c in candidates.values():
+        if not clean_offer_value(c.get("offer", "")):
+            c["offer"] = extract_offer_v2(c.get("text", ""),
+                                          c.get("offer", ""))
     ordered = sorted(
         candidates.values(),
         key=lambda c: (c.get("cand_status") != "후보",
@@ -1544,8 +1719,9 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가: " + "; ".join(applied_diag[:6]),
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else ("인증 미인식 추정(JS 로그인 이동·로그인 요구) / " if auth_suspected else "") + "신청 목록 확인 불가: " + "; ".join(applied_diag[:6]),
                  counts={"detailCalls": detail_calls,
+                         "authSuspected": 1 if auth_suspected else 0,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
