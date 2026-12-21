@@ -1230,6 +1230,11 @@ def extract_keywords(obj, detail=None, guide_text=""):
 
 _SELECTED_APPLY_STATUSES = {
     "APPROVED", "SELECTED", "SELECT", "REVIEW", "WIN", "WON",
+    # 2026-12-21 22:21 파싱 실측: 상태 확인불가 11건의 원본토큰이
+    # PROGRESS였고, 사용자 my_campaign 목록의 리뷰 등록+D-day 건
+    # (인라이크 #1590689 D-13 등)이 그 안에 있었다. 신청중 건
+    # (곰달래·248그릴)은 별도 토큰이라 섞이지 않는다.
+    "PROGRESS",
     "선정", "선정완료", "체험중", "당첨",
 }
 _PENDING_APPLY_STATUSES = {
@@ -1277,6 +1282,17 @@ def map_status_label(campaign, profile_active_ids=None):
     # 봐서 선정 건이 신청중/미선정으로 남을 수 있었다.
     if statuses & _COMPLETE_APPLY_STATUSES:
         return "등록완료"
+    if "PROGRESS" in statuses and not (
+            statuses & (_SELECTED_APPLY_STATUSES - {"PROGRESS"})):
+        # PROGRESS에는 리뷰 등록 대기(선정)뿐 아니라 등록 후 수정하기
+        # 건도 섞일 수 있다. 리뷰 마감일이 이미 지났으면 등록완료로,
+        # 마감일이 남아 있거나 없으면 선정(체험중)으로 본다.
+        review_end = format_date(
+            campaign.get("reviewEndAt")
+            or campaign.get("extendedReviewEndAt"))
+        if review_end and review_end < get_kst_now().strftime("%Y-%m-%d"):
+            return "등록완료"
+        return "선정(체험중)"
     if statuses & _SELECTED_APPLY_STATUSES:
         if "REVIEW" in statuses and not (
                 statuses & (_SELECTED_APPLY_STATUSES - {"REVIEW"})):
