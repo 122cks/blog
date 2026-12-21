@@ -362,6 +362,7 @@ def _card_dday_days(text):
 def _applied_blank_count(items):
     return sum(1 for it in items if it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime")))
 
@@ -465,6 +466,7 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "impossibleDays": impossible_days,
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
+        "announceAt": c.get("announce_at") or c.get("announceAt", ""),
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
@@ -974,6 +976,8 @@ def enrich_card_from_detail(c, text):
         c["review_end"] = extract_deadline(
             text, ["리뷰기간", "리뷰 등록기간", "리뷰 마감", "후기 마감",
                    "리뷰 등록"])
+    if not c.get("announce_at"):
+        c["announce_at"] = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
     c["contact"] = c.get("contact") or extract_contact_detail(text)
     c["guide"] = c.get("guide") or extract_guide_detail(text)
     c["keywords"] = c.get("keywords") or extract_keywords_detail(text)
@@ -991,12 +995,13 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     blanks = [it for it in applied_items if it.get("link") and
               it.get("status") not in ("종료",) and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime"))]
     today = kst_now().strftime("%Y-%m-%d")
     blanks.sort(key=lambda it: (
         0 if "선정" in str(it.get("status", "")) else 1,
-        -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime")
+        -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime", "announceAt")
              if not it.get(k)),
         _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
     for it in blanks:
@@ -1011,6 +1016,7 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
                 "experience_time": it.get("possibleTime", ""),
                 "apply_end": it.get("applyEndAt", ""),
                 "review_end": it.get("reviewEndAt", ""),
+                "announce_at": it.get("announceAt", ""),
                 "contact": it.get("contact", ""),
                 "guide": it.get("businessGuide", ""),
                 "keywords": it.get("keywords", "")}
@@ -1019,13 +1025,15 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         it["possibleTime"] = card.get("experience_time", "") or it.get("possibleTime", "")
         it["applyEndAt"] = card.get("apply_end", "") or it.get("applyEndAt", "")
         it["reviewEndAt"] = card.get("review_end", "") or it.get("reviewEndAt", "")
+        it["announceAt"] = card.get("announce_at", "") or it.get("announceAt", "")
         it["contact"] = card.get("contact", "") or it.get("contact", "")
         it["businessGuide"] = card.get("guide", "") or it.get("businessGuide", "")
         it["keywords"] = card.get("keywords", "") or it.get("keywords", "")
         print(f"신청 상세 보완 id={it.get('campaignId')} "
               f"{str(it.get('storeName',''))[:30]} "
               f"제공={'있음' if it['benefit'] else '빈칸'} "
-              f"리뷰마감={it['reviewEndAt'] or '빈칸'}", flush=True)
+              f"리뷰마감={it['reviewEndAt'] or '빈칸'} "
+              f"발표={it.get('announceAt') or '빈칸'}", flush=True)
     return detail_calls
 
 
@@ -1191,7 +1199,7 @@ def _unknown_status_diagnostic(card, today=None):
         text, ["신청 마감", "모집 마감", "마감"]))
     review_end = (card.get("reviewEndAt") or extract_deadline(
         text, ["리뷰 마감", "후기 마감"]))
-    announce = extract_deadline(text, ["선정 발표", "발표일", "발표"])
+    announce = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
     basis_date = _deadline_date(review_end or apply_end, today)
     announce_date = _deadline_date(announce, today)
     expired = bool(basis_date and basis_date < today
@@ -1291,6 +1299,7 @@ def applied_page_evidence(page, cards, requested_path=""):
 def applied_has_blanks(items):
     return any(it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime"))
         for it in items)
@@ -1318,6 +1327,7 @@ def parse_detail(page):
                         f"{int(review_dates.group(2)):02d}-"
                         f"{int(review_dates.group(3)):02d}"
                         if review_dates else ""),
+        "announce_at": extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
         "offer": extract_offer_v2(text),
         "contact": extract_contact_detail(text),
         "businessGuide": extract_guide_detail(text),
@@ -1560,7 +1570,7 @@ def main():
             "reviewEndAt": (c.get("reviewEndAt", "")
                             or extract_deadline(c.get("text") or "",
                                                 ["리뷰 마감", "후기 마감"])),
-            "announceAt": extract_deadline(c.get("text") or "", ["선정 발표", "발표일", "발표"]),
+            "announceAt": extract_deadline(c.get("text") or "", ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
             "contact": extract_contact_detail(c.get("text") or ""),
             "link": c.get("link", ""),
             "campaignId": c.get("campaignId", ""),

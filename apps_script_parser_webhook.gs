@@ -1117,7 +1117,7 @@ function fillParserAppliedBlanks_(ss, data) {
   var fieldMap = [
     ['지역', 'region'], ['제공 내역', 'benefit'], ['가능 요일', 'possibleDays'],
     ['가능 시간', 'possibleTime'], ['불가 요일', 'impossibleDays'],
-    ['마감일', 'reviewEndAt'], ['연락처', 'contact'],
+    ['발표일', 'announceAt'], ['마감일', 'reviewEndAt'], ['연락처', 'contact'],
     ['체험 가이드', 'businessGuide'], ['키워드', 'keywords']
   ];
   var filled = 0;
@@ -1137,7 +1137,7 @@ function fillParserAppliedBlanks_(ss, data) {
       var cur = parserText_(rows[rowIdx][col[pair[0]]]);
       var val = pair[0] === '제공 내역'
         ? parserCleanOffer_(item[pair[1]]) : parserText_(item[pair[1]]);
-      if (pair[0] === '마감일' && val) {
+      if ((pair[0] === '마감일' || pair[0] === '발표일') && val) {
         val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
       }
       // 빈칸뿐 아니라 '확인 불가' 자리표시도 실제 값으로 채운다.

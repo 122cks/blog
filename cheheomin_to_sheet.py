@@ -345,6 +345,7 @@ def _card_dday_days(text):
 def _applied_blank_count(items):
     return sum(1 for it in items if it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime")))
 
@@ -449,6 +450,7 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "impossibleDays": impossible_days,
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
+        "announceAt": c.get("announce_at") or c.get("announceAt", ""),
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
@@ -1101,6 +1103,7 @@ def applied_page_evidence(page, cards, requested_path=""):
 def applied_has_blanks(items):
     return any(it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime"))
         for it in items)
@@ -1151,12 +1154,13 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     blanks = [it for it in applied_items if it.get("link") and
               it.get("status") not in ("종료",) and (
         not it.get("benefit") or not it.get("reviewEndAt")
+        or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
         or not it.get("contact") or not it.get("possibleTime"))]
     today = kst_now().strftime("%Y-%m-%d")
     blanks.sort(key=lambda it: (
         0 if "선정" in str(it.get("status", "")) else 1,
-        -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime")
+        -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime", "announceAt")
              if not it.get(k)),
         _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
     for it in blanks:
@@ -1183,13 +1187,18 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
             detail_obj, ("applyend", "recruitend", "applicationend", "enddate")) or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
         it["reviewEndAt"] = it.get("reviewEndAt") or extract_json_deadline(
             detail_obj, ("reviewend", "reviewdeadline")) or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+        it["announceAt"] = it.get("announceAt") or extract_json_deadline(
+            detail_obj, ("announce", "selectiondate", "resultdate",
+                         "winnerdate", "publishdate")) or extract_deadline(
+            text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
         it["contact"] = it.get("contact") or _contact_value(text)
         it["businessGuide"] = it.get("businessGuide") or _label_value(text, ["체험 가이드", "방문 가이드", "이용 안내"], 300)
         it["keywords"] = it.get("keywords") or _label_value(text, ["키워드"])
         print(f"신청 상세 보완 id={it.get('campaignId')} "
               f"{str(it.get('storeName',''))[:30]} "
               f"제공={'있음' if it['benefit'] else '빈칸'} "
-              f"리뷰마감={it['reviewEndAt'] or '빈칸'}", flush=True)
+              f"리뷰마감={it['reviewEndAt'] or '빈칸'} "
+              f"발표={it.get('announceAt') or '빈칸'}", flush=True)
     return detail_calls
 
 
@@ -1475,7 +1484,7 @@ def main():
             "impossibleDays": "",
             "applyEndAt": extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"]),
             "reviewEndAt": extract_deadline(c["text"], ["리뷰 마감", "후기 마감"]),
-            "announceAt": extract_deadline(c["text"], ["선정 발표", "발표일", "발표"]),
+            "announceAt": extract_deadline(c["text"], ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
             "contact": "",
             "link": c["link"],
             "campaignId": c["campaignId"],
@@ -1584,6 +1593,10 @@ def main():
             extract_json_deadline(detail_obj, ("reviewend", "reviewdeadline"))
             or c.get("review_end")
             or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"]))
+        c["announce_at"] = c.get("announce_at") or extract_json_deadline(
+            detail_obj, ("announce", "selectiondate", "resultdate",
+                         "winnerdate", "publishdate")) or extract_deadline(
+            text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{((c['applicants'] or 0) / (c['recruit'] or 1)):.1f}대1 "
