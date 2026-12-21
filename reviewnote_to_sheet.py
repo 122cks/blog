@@ -32,6 +32,51 @@ TARGET_COUNT = 100
 MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만 (429 방지)
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
+# 신청 상태 집계(2026-12-21): 상태 표식이 없는 카드를 신청중으로
+# 단정해 가짜 신청 행을 만들지 않는다. 확인불가는 행을 만들지 않고
+# 조회 기록 사유에 건수만 남기며, 종료·미선정·취소·등록완료는
+# 신규 행 없이 만료 처리 대상으로 기록한다.
+APPLIED_STATUS_UNKNOWN = "상태 확인불가"
+
+
+def _new_applied_status_counts():
+    return {"신청중": 0, "선정": 0, "종료": 0, "미선정": 0,
+            "취소": 0, "등록완료": 0, "상태 확인불가": 0}
+
+
+def _count_applied_status(counts, status):
+    if status.startswith("선정"):
+        counts["선정"] += 1
+    elif status in counts:
+        counts[status] += 1
+    else:
+        counts["상태 확인불가"] += 1
+
+
+def _applied_status_count_fields(counts):
+    return {"appliedPending": counts["신청중"],
+            "appliedSelected": counts["선정"],
+            "appliedClosed": counts["종료"],
+            "appliedRejected": counts["미선정"],
+            "appliedCanceled": counts["취소"],
+            "appliedCompleted": counts["등록완료"],
+            "appliedStatusUnknown": counts["상태 확인불가"]}
+
+
+def _applied_status_reason(counts, applied_items):
+    expire_targets = (counts["종료"] + counts["미선정"]
+                      + counts["취소"] + counts["등록완료"])
+    deadline_missing = sum(
+        1 for it in applied_items
+        if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+    return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
+            f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
+            f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
+            f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
+            f"만료 처리 대상 {expire_targets}건·"
+            f"마감일 미확보 {deadline_missing}건")
+
+
 # 429 방지: 하루 4번만 허용한다(2026-12-21 사용자 지시로 2회 추가).
 # 평일 05:45/10:45/14:45/20:45, 주말 08:45/11:45/15:45/20:45
 # KST부터 45분 창 허용한다. 실패한 요청은 재시도하지 않는다.
@@ -1697,6 +1742,7 @@ def main():
 
     applied_items = []
     removed_applied_ids = []
+    status_counts = _new_applied_status_counts()
 
     for c in merged_campaigns:
         store_name = _s(c.get("title"))
@@ -1708,9 +1754,14 @@ def main():
         if cid and str(cid) in selected_ids and status_label not in (
                 "등록완료",):
             status_label = "선정(체험중)"
+        _count_applied_status(
+            status_counts, status_label or APPLIED_STATUS_UNKNOWN)
         if status_label in EXCLUDED_APPLIED_STATUSES:
             if cid:
                 removed_applied_ids.append(str(cid))
+            continue
+        if not status_label:
+            # 명시 상태가 없으면 신청중으로 단정하지 않는다.
             continue
 
         possible_days = _s(c.get("possibleDays"))
@@ -1816,12 +1867,13 @@ def main():
         metric_items=metric_items,
         status=("coverage_warning"
                 if coverage_warning and not STOP_REQUESTS else None),
-        reason="; ".join(warning_reasons),
+        reason="; ".join(warning_reasons + [_applied_status_reason(status_counts, applied_items)]),
         removed_applied_ids=removed_applied_ids,
         applied_checked=applied_checked,
         counts={"detailCalls": detail_calls,
                 "selected": len(items),
                 "removed": len(removed_applied_ids),
+                **_applied_status_count_fields(status_counts),
                 "appliedChecked": 1 if applied_checked else 0,
                 "selectedScanned": selected_stats.get("scanned", 0),
                 "selectedUnique": selected_stats.get("unique", 0),

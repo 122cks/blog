@@ -261,8 +261,8 @@ def _follow_redirects(session, res, url, label):
     return None
 
 
-_STATUS_LABELS = ("미선정", "리뷰등록완료", "등록완료", "취소완료", "취소",
-                  "선정완료", "선정", "체험중", "참여중", "진행중",
+_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료", "신청취소", "취소완료", "취소",
+                  "선정완료", "선정", "당첨", "체험중", "참여중", "진행중",
                   "신청완료", "신청중", "종료", "완료")
 
 
@@ -697,7 +697,53 @@ def has_applied_mark(page_html):
             and any(m in page for m in ("마이페이지", "로그아웃")))
 
 
-EXCLUDED_APPLIED_STATUSES = {"미선정", "종료", "리뷰등록완료"}
+EXCLUDED_APPLIED_STATUSES = {"미선정", "종료", "리뷰등록완료", "취소", "등록완료"}
+
+# 신청 상태 집계(2026-12-21): 상태 표식이 없는 카드를 신청중으로
+# 단정해 가짜 신청 행을 만들지 않는다. 확인불가는 행을 만들지 않고
+# 조회 기록 사유에 건수만 남기며, 종료·미선정·취소·등록완료는
+# 신규 행 없이 만료 처리 대상으로 기록한다.
+APPLIED_STATUS_UNKNOWN = "상태 확인불가"
+
+
+def _new_applied_status_counts():
+    return {"신청중": 0, "선정": 0, "종료": 0, "미선정": 0,
+            "취소": 0, "등록완료": 0, "상태 확인불가": 0}
+
+
+def _count_applied_status(counts, status):
+    if status.startswith("선정"):
+        counts["선정"] += 1
+    elif status in counts:
+        counts[status] += 1
+    else:
+        counts["상태 확인불가"] += 1
+
+
+def _applied_status_count_fields(counts):
+    return {"appliedPending": counts["신청중"],
+            "appliedSelected": counts["선정"],
+            "appliedClosed": counts["종료"],
+            "appliedRejected": counts["미선정"],
+            "appliedCanceled": counts["취소"],
+            "appliedCompleted": counts["등록완료"],
+            "appliedStatusUnknown": counts["상태 확인불가"]}
+
+
+def _applied_status_reason(counts, applied_items):
+    expire_targets = (counts["종료"] + counts["미선정"]
+                      + counts["취소"] + counts["등록완료"])
+    deadline_missing = sum(
+        1 for it in applied_items
+        if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+    return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
+            f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
+            f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
+            f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
+            f"만료 처리 대상 {expire_targets}건·"
+            f"마감일 미확보 {deadline_missing}건")
+
+
 
 
 def applied_has_blanks(items):
@@ -1044,18 +1090,21 @@ def title_of(card_text):
 
 
 def status_of_applied(card_text):
+    """명시 상태 표식만 인정한다. 없으면 신청중으로 단정하지 않는다."""
     text = card_text or ""
-    if "미선정" in text:
+    if "미선정" in text or "미당첨" in text:
         return "미선정"
-    if "선정" in text:
+    if "신청취소" in text or "취소완료" in text:
+        return "취소"
+    if "등록완료" in text or "리뷰등록완료" in text or "등록 완료" in text:
+        return "등록완료"
+    if "선정완료" in text or "체험중" in text:
         return "선정(체험중)"
+    if "신청완료" in text or "신청중" in text:
+        return "신청중"
     if "종료" in text:
         return "종료"
-    if "등록완료" in text or "리뷰등록" in text or "등록 완료" in text:
-        return "리뷰등록완료"
-    if "진행중" in text or "진행 중" in text:
-        return "진행중"
-    return "신청중"
+    return "상태 확인불가"
 
 
 def parse_applied_items(page_html, page_url):
@@ -1076,6 +1125,8 @@ def parse_applied_items(page_html, page_url):
             "impossibleDays": "",
             "applyEndAt": extract_deadline(text, ["신청 마감", "모집 마감", "마감"]),
             "reviewEndAt": extract_deadline(text, ["리뷰 마감", "후기 마감"]),
+            "announceAt": extract_deadline(
+                text, ["선정 발표", "발표일", "발표"]),
             "contact": "",
             "link": card["link"],
             "campaignId": card["campaignId"],
@@ -1529,12 +1580,16 @@ def main():
     # 끝난 신청(미선정·종료·리뷰등록완료)은 removed로 분리한다.
     # 대조 성공(auth ok)일 때만 보내고, 아니면 send_webhook 게이트가 막는다.
     removed_applied_ids = []
+    status_counts = _new_applied_status_counts()
     if auth_state == "ok":
         kept_applied = []
         for item in applied_items:
+            _count_applied_status(status_counts, item.get("status") or "")
             if item.get("status") in EXCLUDED_APPLIED_STATUSES:
                 if item.get("campaignId"):
                     removed_applied_ids.append(str(item["campaignId"]))
+            elif item.get("status") == APPLIED_STATUS_UNKNOWN:
+                continue  # 상태 미검증: 신청내역 행을 만들지 않는다
             else:
                 kept_applied.append(item)
         applied_items = kept_applied
@@ -1657,11 +1712,12 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=(auth_state == "ok"),
                  status=None if auth_state == "ok" else auth_state,
-                 reason="" if auth_state == "ok" else
+                 reason=_applied_status_reason(status_counts, applied_items) if auth_state == "ok" else
                  f"신청 목록 인증 미통과({auth_state}): 신청목록 확인불가, "
                  "GANGNAM_AUTH 쿠키 갱신 필요 가능",
                  counts={"detailCalls": detail_calls,
                          "removed": len(removed_applied_ids),
+                         **_applied_status_count_fields(status_counts),
                          "authState": auth_state,
                          "appliedChecked": 1 if auth_state == "ok" else 0})
 

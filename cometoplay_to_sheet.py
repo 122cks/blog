@@ -270,8 +270,8 @@ def _follow_redirects(session, res, url, label):
     return None
 
 
-_STATUS_LABELS = ("미선정", "리뷰등록완료", "등록완료", "취소완료", "취소",
-                  "선정완료", "선정", "체험중", "참여중", "진행중",
+_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료", "신청취소", "취소완료", "취소",
+                  "선정완료", "선정", "당첨", "체험중", "참여중", "진행중",
                   "신청완료", "신청중", "종료", "완료")
 
 
@@ -689,15 +689,17 @@ def status_of(text):
             if cand in head:
                 label = cand
                 break
-    if label in ("선정", "선정완료", "체험중", "참여중", "진행중"):
+    if label in ("선정", "선정완료", "당첨", "체험중", "참여중", "진행중"):
         return "선정(체험중)"
-    if label == "취소완료":
+    if label == "미당첨":
+        return "미선정"
+    if label in ("신청취소", "취소완료"):
         return "취소"
     if label in ("리뷰등록완료", "완료"):
         return "등록완료"
     if label == "신청완료":
         return "신청중"
-    return label or "신청중"
+    return label or "상태 확인불가"
 
 
 # 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
@@ -715,9 +717,54 @@ APPLIED_EMPTY_MARKERS = ("신청한 캠페인이 없", "신청 내역이 없",
                          "아직 신청", "신청한 내역이 없")
 APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료",
                                "신청완료", "참여중", "리뷰등록")
+
+# 신청 상태 집계(2026-12-21): 상태 표식이 없는 카드를 신청중으로
+# 단정해 가짜 신청 행을 만들지 않는다. 확인불가는 행을 만들지 않고
+# 조회 기록 사유에 건수만 남기며, 종료·미선정·취소·등록완료는
+# 신규 행 없이 만료 처리 대상으로 기록한다.
+APPLIED_STATUS_UNKNOWN = "상태 확인불가"
+
+
+def _new_applied_status_counts():
+    return {"신청중": 0, "선정": 0, "종료": 0, "미선정": 0,
+            "취소": 0, "등록완료": 0, "상태 확인불가": 0}
+
+
+def _count_applied_status(counts, status):
+    if status.startswith("선정"):
+        counts["선정"] += 1
+    elif status in counts:
+        counts[status] += 1
+    else:
+        counts["상태 확인불가"] += 1
+
+
+def _applied_status_count_fields(counts):
+    return {"appliedPending": counts["신청중"],
+            "appliedSelected": counts["선정"],
+            "appliedClosed": counts["종료"],
+            "appliedRejected": counts["미선정"],
+            "appliedCanceled": counts["취소"],
+            "appliedCompleted": counts["등록완료"],
+            "appliedStatusUnknown": counts["상태 확인불가"]}
+
+
+def _applied_status_reason(counts, applied_items):
+    expire_targets = (counts["종료"] + counts["미선정"]
+                      + counts["취소"] + counts["등록완료"])
+    deadline_missing = sum(
+        1 for it in applied_items
+        if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+    return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
+            f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
+            f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
+            f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
+            f"만료 처리 대상 {expire_targets}건·"
+            f"마감일 미확보 {deadline_missing}건")
+
 # 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
 # 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
-EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
+EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정", "종료"}
 
 
 def applied_page_evidence(page, cards, requested_path=""):
@@ -943,17 +990,22 @@ def main():
 
     applied_items = []
     removed_applied_ids = []
+    status_counts = _new_applied_status_counts()
     for c in applied_cards:
-        if status_of(c["text"]) in EXCLUDED_APPLIED_STATUSES:
+        _st = status_of(c["text"])
+        _count_applied_status(status_counts, _st)
+        if _st in EXCLUDED_APPLIED_STATUSES:
             if c["campaignId"]:
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
+        if _st == APPLIED_STATUS_UNKNOWN:
+            continue  # 상태 미검증: 신청내역 행을 만들지 않는다
         if not c["name"]:
             c["name"] = "(업체명 확인불가)"  # 신청 대조 기록은 보존
         a, r = c["applicants"], c["recruit"]
         applied_items.append({
             "platform": "놀러와체험단",
-            "status": status_of(c["text"]),
+            "status": _st,
             "region": c["region"],
             "storeName": c["name"],
             "benefit": c["offer"],
@@ -962,6 +1014,7 @@ def main():
             "impossibleDays": "",
             "applyEndAt": c["apply_end"],
             "reviewEndAt": c["review_end"],
+            "announceAt": extract_deadline(c["text"], ["선정 발표", "발표일", "발표"]),
             "contact": "",
             "link": c["link"],
             "campaignId": c["campaignId"],
@@ -1071,7 +1124,7 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "applied_unverified",
-                 reason="" if applied_checked else "신청 목록 근거 확인 불가",
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 근거 확인 불가",
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids)})
