@@ -97,7 +97,7 @@ def diagnose_not_found(page, final_path=""):
     else:
         kind = "로그인 문구 없음 -> 페이지 구조·추출 규칙 확인 필요"
     return f"{kind} (최종 경로 {final_path or '미확인'})"
-GRADE_WORDS = ["BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND",
+GRADE_WORDS = ["NEW", "BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND",
                "VIP", "VVIP", "BASIC", "PREMIUM", "브론즈", "실버",
                "골드", "플래티넘", "다이아몬드"]
 
@@ -133,7 +133,8 @@ def label_number(text, labels, max_value=None):
     사용자 값으로 오인하지 않도록 건너뛴다.
     """
     for label in labels:
-        pat = re.compile(re.escape(label) + r"\s*[:：]?\s*([\d,]+(?:\.\d+)?)")
+        pat = re.compile(re.escape(label) +
+                         r"(?:은|는|이|가)?\s*[:：]?\s*([\d,]+(?:\.\d+)?)")
         for m in pat.finditer(text):
             tail = text[m.end():m.end() + 12]
             if re.match(r"\s*점?\s*만점", tail) \
@@ -158,16 +159,65 @@ def label_number(text, labels, max_value=None):
     return None
 
 
+def unescape_raw(raw):
+    """이스케이프된 JSON(\\uXXXX, \\" 등)과 HTML 엔티티를 풀어 검색 가능하게 한다.
+
+    JS 렌더링 페이지(레뷰 대시보드 등)는 지표가 스크립트 안 JSON으로만
+    들어 있는 경우가 많아, 원문을 그대로 검색하면 키·값을 놓친다.
+    """
+    txt = html.unescape(raw or "")
+    txt = re.sub(r"\\\\u([0-9a-fA-F]{4})",
+                 lambda m: chr(int(m.group(1), 16)), txt)
+    return txt.replace('\\"', '"').replace("\\/", "/")
+
+
 def json_number(raw, keys, max_value=None):
-    """페이지 원문(JSON 포함)에서 키 이름으로 숫자 값을 찾는다."""
+    """페이지 원문(JSON 포함)에서 키 이름으로 숫자 값을 찾는다.
+
+    큰따옴표·작은따옴표·따옴표 없는 키, 이스케이프된 JSON을 모두 본다.
+    """
+    txt = unescape_raw(raw)
     for key in keys:
-        m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?([\d,]+(?:\.\d+)?)',
-                      raw or "")
-        if m:
+        pat = (r'["\']?' + re.escape(key) +
+               r'["\']?\s*[:=]\s*["\']?([\d,]+(?:\.\d+)?)')
+        for m in re.finditer(pat, txt):
             v = _num(m.group(1))
             if v is not None and (max_value is None or v <= max_value):
                 return v
     return None
+
+
+def json_grade(raw, keys):
+    """JSON 키(gradeName 등)에서 등급 문자열을 찾는다."""
+    txt = unescape_raw(raw)
+    for key in keys:
+        pat = (r'["\']?' + re.escape(key) +
+               r'["\']?\s*[:=]\s*["\']([A-Za-z][A-Za-z+]{1,14}|'
+               r'\d+\s*단계|[가-힣]{1,8})["\']')
+        m = re.search(pat, txt)
+        if m:
+            g = m.group(1).strip()
+            if g not in ("안내", "기준", "혜택", "조건"):
+                return g.upper() if g.isascii() else g.replace(" ", "")
+    return ""
+
+
+def attr_number(raw, attrs, max_value=None):
+    """data-score 같은 HTML 속성·게이지 너비(%)에서 값을 찾는다."""
+    txt = unescape_raw(raw)
+    for attr in attrs:
+        pat = re.escape(attr) + r'\s*=\s*["\']?([\d,]+(?:\.\d+)?)'
+        for m in re.finditer(pat, txt, flags=re.I):
+            v = _num(m.group(1))
+            if v is not None and (max_value is None or v <= max_value):
+                return v
+    return None
+
+
+def script_text(raw):
+    """스크립트 안 문자열까지 포함해 라벨 검색용 텍스트를 만든다."""
+    return clean(re.sub(r"</?script[^>]*>", "\n", unescape_raw(raw),
+                        flags=re.I))
 
 
 def context_grade(text):
@@ -179,23 +229,41 @@ def context_grade(text):
     for word in GRADE_WORDS:
         for m in re.finditer(re.escape(word), text, flags=re.I):
             window = text[max(0, m.start() - 40):m.end() + 40]
+            if "등급표" in window or "등급 안내" in window:
+                continue
+            if sum(1 for w in GRADE_WORDS
+                   if re.search(re.escape(w), window, flags=re.I)) >= 3:
+                continue
             if any(k in window for k in ("등급", "멤버십", "회원", "내 등급",
-                                         "현재", "마이페이지")):
+                                         "현재", "마이페이지", "참여점수",
+                                         "레벨", "level", "grade")):
                 return m.group(0).upper() if word.isascii() else m.group(0)
     return ""
 
 
 def labelled_grade(text):
     """'등급: X' / '내 등급 X' 형태의 등급 표기를 찾는다."""
-    m = re.search(r"(?:내|현재|회원|블로그|멤버십)?\s*등급\s*[:：]\s*"
-                  r"([A-Za-z][A-Za-z+]{0,14}|\d+\s*단계|[가-힣]{1,8})", text)
+    m = re.search(r"(?:내|현재|회원|블로그|멤버십)?\s*등급(?![표별])(?:은|는|이|가)?"
+                  r"\s*[:：]?\s*"
+                  r"([A-Za-z][A-Za-z+]{1,14}|\d+\s*단계|[가-힣]{1,8})", text)
     if m:
         g = m.group(1).strip()
-        if g not in ("안내", "기준", "혜택", "조건", "표", "별"):
-            return g.replace(" ", "")
+        if g not in ("안내", "기준", "혜택", "조건", "표", "별", "까지",
+                     "유지", "상승", "하락", "혜택은", "회원", "입니다",
+                     "이에요", "예요", "확인", "조회"):
+            return (g.upper() if g.isascii() else g).replace(" ", "")
+    m = re.search(r"([A-Za-z][A-Za-z+]{1,14}|[가-힣]{2,8})\s*등급"
+                  r"(?:입니다|이에요|예요|회원)", text)
+    if m:
+        g = m.group(1).strip()
+        return g.upper() if g.isascii() else g
     m = re.search(r"(\d+)\s*단계\s*(?:등급)?\s*(?:입니다|이에요|예요)", text)
     if m:
         return f"{m.group(1)}단계"
+    m = re.search(r"(?:레벨|level|lv)\.?\s*[:：]?\s*(\d{1,2})", text,
+                  flags=re.I)
+    if m:
+        return f"Lv.{m.group(1)}"
     return ""
 
 
@@ -246,14 +314,28 @@ def detail_items(cfg, now, source_url, pairs):
 # ---------------- 플랫폼별 추출 (확인된 지표만, 추측 금지) ----------------
 
 def extract_ohmyblog(cfg, text, raw, now, url):
-    """오마이블로그: 지수 0~100 + 7단계 등급(2026-12-20 확인)."""
-    index = label_number(text, ["블로그 지수", "블로그지수", "내 지수",
-                                "현재 지수", "종합 지수", "지수"],
-                         max_value=100)
+    """오마이블로그: 지수 0~100 + 7단계 등급(2026-12-20 확인).
+
+    지표 주소가 /user/myExperience로 설정된 경우 점수·등급 표기가
+    blog_score 페이지와 다를 수 있어, 라벨 변형(점수/스코어/레벨)과
+    스크립트 JSON·data 속성까지 함께 본다. 값 없는 항목은 지어내지 않는다.
+    """
+    all_text = text + "\n" + script_text(raw)
+    labels = ["블로그 지수", "블로그지수", "내 지수", "현재 지수",
+              "종합 지수", "블로그 점수", "블로그점수", "내 점수",
+              "현재 점수", "평가 점수", "지수", "스코어"]
+    index = label_number(all_text, labels, max_value=100)
     if index is None:
-        index = json_number(raw, ["blogScore", "blogIndex", "score", "index"],
+        index = json_number(raw, ["blogScore", "blog_score", "blogIndex",
+                                  "blog_index", "myScore", "my_score",
+                                  "experienceScore", "score", "index"],
                             max_value=100)
-    grade = labelled_grade(text)
+    if index is None:
+        index = attr_number(raw, ["data-score", "data-index",
+                                  "data-blog-score"], max_value=100)
+    grade = (labelled_grade(all_text) or context_grade(all_text)
+             or json_grade(raw, ["gradeName", "grade_name", "grade",
+                                 "levelName", "level_name", "tier"]))
     if index is None and not grade:
         return None, []
     item = metric_item(cfg, now, url, grade=grade, index_score=index,
@@ -322,16 +404,29 @@ def extract_bqueens(cfg, text, raw, now, url):
 
 
 def extract_revu(cfg, text, raw, now, url):
-    """레뷰: 등급(SILVER 등) 중심. JS 렌더링이라 원문 JSON도 함께 본다."""
-    grade = labelled_grade(text) or context_grade(text)
+    """레뷰: 등급(SILVER 등) 중심. JS 렌더링이라 원문 JSON도 함께 본다.
+
+    대시보드는 등급·참여점수가 스크립트 JSON(__NEXT_DATA__ 등)이나
+    이스케이프된 문자열로만 들어 있을 수 있어, 스크립트 텍스트와
+    JSON 키 변형(gradeName/memberGrade 등)까지 본다.
+    """
+    all_text = text + "\n" + script_text(raw)
+    grade = labelled_grade(all_text) or context_grade(all_text)
     if not grade:
-        m = re.search(r'"(?:grade|level|tier|membershipGrade)"\s*:\s*'
-                      r'"([A-Za-z]{2,15})"', raw or "")
-        grade = m.group(1).upper() if m else ""
-    exposure = label_number(text, ["노출 점수", "노출점수"])
-    visitors = label_number(text, ["방문자 수", "방문자수", "방문자"])
-    neighbors = label_number(text, ["이웃 수", "이웃수"])
-    if not grade and exposure is None and visitors is None:
+        grade = json_grade(raw, ["gradeName", "grade_name", "memberGrade",
+                                 "membershipGrade", "userGrade", "myGrade",
+                                 "grade", "tier", "levelName", "level"])
+    exposure = label_number(all_text, ["노출 점수", "노출점수"])
+    visitors = label_number(all_text, ["방문자 수", "방문자수", "방문자"])
+    neighbors = label_number(all_text, ["이웃 수", "이웃수"])
+    participate = label_number(all_text, ["참여 점수", "참여점수",
+                                          "등급 점수", "등급점수"])
+    if participate is None:
+        participate = json_number(raw, ["participateScore",
+                                        "participationScore",
+                                        "gradeScore", "gradePoint"])
+    if not grade and exposure is None and visitors is None \
+            and participate is None:
         return None, []
     item = metric_item(cfg, now, url, grade=grade,
                        exposure_score=exposure, visitors=visitors,
@@ -340,7 +435,8 @@ def extract_revu(cfg, text, raw, now, url):
                             "406 시 즉시 중단)")
     return item, detail_items(cfg, now, url,
                               [("노출점수", exposure), ("방문자", visitors),
-                               ("이웃수", neighbors)])
+                               ("이웃수", neighbors),
+                               ("참여점수", participate)])
 
 
 EXTRACTORS = {
