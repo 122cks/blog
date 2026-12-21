@@ -364,7 +364,8 @@ def _applied_blank_count(items):
     return sum(1 for it in items if it.get("link") and (
         not it.get("benefit") or not it.get("reviewEndAt")
         or not it.get("businessGuide") or not it.get("keywords")
-        or not it.get("contact") or not it.get("possibleTime")))
+        or not it.get("contact") or not it.get("possibleTime")
+        or not it.get("address")))
 
 
 def _merge_cards(old, new):
@@ -445,6 +446,203 @@ def send_webhook(session, applied_items, candidate_items, status=None,
     print("시트 반영 결과:", hook.text[:500], flush=True)
 
 
+
+# --- 블로그 체험단 N~U열용 상세 추출 (2026-12-22) ---
+# 이미 연 상세 텍스트/JSON에서만 뽑는다(추가 요청 없음). 값이 없으면
+# 빈 문자열로 두고 지어내지 않는다. 포스팅 가이드는 체험 가이드와
+# 라벨을 분리해 섞지 않는다.
+_ADDR_LABEL_RE = re.compile(
+    r"^(?:전체\s*)?(?:주소|위치|찾아오시는\s*길|오시는\s*길|매장\s*주소)"
+    r"\s*[:：]?\s*")
+_ADDR_ROAD_RE = re.compile(r"[가-힣0-9]+(?:대로|로|길)\s*\d+(?:-\d+)?")
+_ADDR_DONG_RE = re.compile(r"[가-힣]+(?:동|읍|면|리)\s*\d+(?:-\d+)?(?:번지)?")
+_ADDR_REGION_RE = re.compile(
+    r"서울|인천|경기|부산|대구|광주|대전|울산|세종|강원|충북|충남|"
+    r"전북|전남|경북|경남|제주|[가-힣]+(?:시|군|구)\s")
+_POSTING_LABEL_RE = re.compile(
+    r"포스팅\s*가이드|리뷰\s*작성\s*가이드|작성\s*가이드|블로그\s*가이드|"
+    r"포스팅\s*안내|리뷰\s*미션|포스팅\s*미션|리뷰\s*가이드")
+_SECTION_BREAK_RE = re.compile(
+    r"체험\s*가이드|방문\s*가이드|키워드|리뷰\s*마감|신청\s*마감|"
+    r"체험\s*시간|제공\s*내역|연락처|주소|위치|신청\s*기간|리뷰\s*기간|"
+    r"체험\s*기간|예약\s*조건|가까운\s*역")
+_RESERVATION_RE = re.compile(
+    r"예약\s*(?:필수|가능|불가|후\s*방문|전|문의|전화|안내|조건)|"
+    r"당일\s*예약|네이버\s*예약|전화\s*예약|방문\s*전\s*예약|"
+    r"\d+\s*일\s*전\s*(?:까지\s*)?예약|하루\s*전\s*예약|예약\s*없이")
+_STATION_RE = re.compile(r"([가-힣A-Za-z0-9]+역)([^\n]{0,30})")
+
+
+def _detail_lines(text):
+    return [l.strip() for l in (text or "").splitlines() if l.strip()]
+
+
+def extract_address_detail(text):
+    """라벨 줄·도로명/지번 패턴 줄에서 전체 주소만 채택한다."""
+    lines = _detail_lines(text)
+    cands = []
+    for i, line in enumerate(lines):
+        if _ADDR_LABEL_RE.match(line):
+            rest = _ADDR_LABEL_RE.sub("", line).strip()
+            cands.append(rest)
+            cands.extend(lines[i + 1:i + 3])
+        elif _ADDR_ROAD_RE.search(line) or _ADDR_DONG_RE.search(line):
+            cands.append(line)
+    for cand in cands:
+        cand = _ADDR_LABEL_RE.sub("", cand or "").strip(" :-·")
+        cand = re.sub(r"\s*(?:지도\s*보기|길찾기|네이버\s*지도|카카오\s*지도).*$",
+                      "", cand).strip()
+        if not (8 <= len(cand) <= 120):
+            continue
+        if re.search(r"신청|마감|리뷰|체험\s*시간|제공|키워드|가이드", cand):
+            continue
+        if (_ADDR_ROAD_RE.search(cand) or _ADDR_DONG_RE.search(cand)) \
+                and _ADDR_REGION_RE.search(cand):
+            return cand
+    return ""
+
+
+def extract_posting_guide_detail(text):
+    """포스팅/리뷰 작성 가이드 라벨 구간만 뽑는다(체험 가이드와 분리)."""
+    lines = _detail_lines(text)
+    for i, line in enumerate(lines):
+        if not _POSTING_LABEL_RE.search(line):
+            continue
+        parts = []
+        rest = _POSTING_LABEL_RE.sub("", line, count=1).strip(" :：-·")
+        if len(rest) >= 5:
+            parts.append(rest)
+        for nxt in lines[i + 1:i + 7]:
+            if _SECTION_BREAK_RE.search(nxt) and len(nxt) <= 30:
+                break
+            parts.append(nxt)
+            if sum(len(p) for p in parts) > 400:
+                break
+        val = " ".join(parts).strip()
+        if len(val) >= 5:
+            return val[:500]
+    return ""
+
+
+def extract_reservation_condition_detail(text):
+    """예약 필수/당일예약/네이버 예약 등 예약 조건 문장만 모은다."""
+    found = []
+    for line in _detail_lines(text):
+        for sent in re.split(r"(?<=[.!])\s+", line):
+            s = sent.strip(" :-·")
+            if not (5 <= len(s) <= 120) or not _RESERVATION_RE.search(s):
+                continue
+            if re.search(r"예약\s*조건\s*$", s):
+                continue
+            if s not in found:
+                found.append(s)
+            if len(found) >= 2:
+                return " / ".join(found)[:200]
+    return " / ".join(found)[:200]
+
+
+def extract_nearest_station_detail(text):
+    """본문에 명시된 가까운 역(출구·도보 표기 포함)만 채택한다."""
+    for line in _detail_lines(text):
+        if not re.search(r"가까운\s*역|지하철|오시는\s*길|역에서|역\s*도보|"
+                         r"\d+\s*번\s*출구", line):
+            continue
+        m = _STATION_RE.search(line)
+        if not m:
+            continue
+        tail = m.group(2).strip(" :-·,")
+        tail = re.split(r"[.!]|\s{2,}", tail)[0].strip()
+        if tail and not re.search(r"출구|도보|분|미터|m\b", tail):
+            tail = ""
+        return (m.group(1) + (" " + tail if tail else ""))[:60]
+    return ""
+
+
+def extract_tmap_url_detail(text, store_name=""):
+    """본문의 티맵 링크, 또는 명시 좌표(위도/경도)로만 만든다.
+
+    주소만 넣은 링크는 도착지가 빈칸으로 뜨므로 만들지 않는다.
+    """
+    t = text or ""
+    m = re.search(r"tmap://[^\s\"'<>]+|https://tmap\.life/[^\s\"'<>]+", t)
+    if m:
+        return m.group(0).rstrip(").,")
+    lat = re.search(r"(?:위도|latitude|lat|goaly)\D{0,4}(3[3-9]\.\d+)", t, re.I)
+    lng = re.search(r"(?:경도|longitude|lng|lon|goalx)\D{0,4}(12[4-9]\.\d+|13[0-2]\.\d+)",
+                    t, re.I)
+    if lat and lng:
+        from urllib.parse import quote as _q
+        return ("tmap://route?referrer=com.skt.Tmap"
+                f"&goalx={lng.group(1)}&goaly={lat.group(1)}"
+                f"&goalname={_q(str(store_name or ''))}")
+    return ""
+
+
+def sheet_fill_fields(text, store_name=""):
+    return {
+        "address": extract_address_detail(text),
+        "postingGuide": extract_posting_guide_detail(text),
+        "reservationCondition": extract_reservation_condition_detail(text),
+        "nearestStation": extract_nearest_station_detail(text),
+        "tmapUrl": extract_tmap_url_detail(text, store_name),
+    }
+
+
+def _walk_str_values(obj, key_hint=""):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk_str_values(v, str(k))
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_str_values(v, key_hint)
+    elif isinstance(obj, (str, int, float)):
+        yield key_hint, str(obj)
+
+
+def sheet_fill_fields_from_obj(obj, store_name=""):
+    """상세 JSON 키 힌트 + 전체 문자열 텍스트에서 N~U 필드를 뽑는다."""
+    pairs = list(_walk_str_values(obj)) if obj else []
+    by_key = {}
+    for key, val in pairs:
+        lk = re.sub(r"[^a-z]", "", key.lower())
+        if val.strip() and lk not in by_key:
+            by_key[lk] = val.strip()
+    joined = "\n".join(v for _, v in pairs if v.strip())
+
+    def pick(*keys):
+        for k in keys:
+            if by_key.get(k):
+                return by_key[k]
+        return ""
+
+    address = pick("address", "storeaddress", "roadaddress", "fulladdress",
+                   "locationaddress", "addr")
+    if address and not (_ADDR_ROAD_RE.search(address)
+                        or _ADDR_DONG_RE.search(address)):
+        address = ""
+    posting = pick("postingguide", "reviewguide", "blogguide", "postguide",
+                   "postingmission", "reviewmission", "writingguide")
+    station = pick("neareststation", "station", "subway", "subwaystation")
+    if station and "역" not in station:
+        station = ""
+    lat = pick("latitude", "lat", "goaly", "y")
+    lng = pick("longitude", "lng", "lon", "goalx", "x")
+    coord_text = f"위도 {lat} 경도 {lng}" if lat and lng else ""
+    fields = sheet_fill_fields(joined, store_name)
+    return {
+        "address": (address or fields["address"])[:120],
+        "postingGuide": (posting or fields["postingGuide"])[:500],
+        "reservationCondition": (
+            extract_reservation_condition_detail(
+                pick("reservationcondition", "reservationguide",
+                     "reservationinfo", "reservation"))
+            or fields["reservationCondition"]),
+        "nearestStation": (station or fields["nearestStation"])[:60],
+        "tmapUrl": fields["tmapUrl"] or extract_tmap_url_detail(
+            coord_text, store_name),
+    }
+
+
 def candidate_item(c, status="후보", possible_time="", apply_end="",
                    review_end="", impossible_days="", applied_checked=True):
     a, r = _to_int(c.get("applicants")), _to_int(c.get("recruit"))
@@ -466,6 +664,11 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "campaignId": str(c.get("campaignId", "")),
         "businessGuide": c.get("businessGuide", ""),
         "keywords": c.get("keywords", ""),
+        "address": c.get("address", ""),
+        "postingGuide": c.get("postingGuide", ""),
+        "reservationCondition": c.get("reservationCondition", ""),
+        "nearestStation": c.get("nearestStation", ""),
+        "tmapUrl": c.get("tmapUrl", ""),
         "applicants": a if a is not None else "",
         "recruit": r if r is not None else "",
         "competitionRatio": round(a / r, 1) if a is not None and r else "",
@@ -1709,6 +1912,8 @@ def fetch_candidates(session, applied_ids):
                     "contact": extract_contact(c),
                     "businessGuide": guide_text,
                     "keywords": extract_keywords(c, guide_text=guide_text),
+                    **sheet_fill_fields_from_obj(
+                        c, _s(c.get("title"))),
                     "possibleDays": str(c.get("possibleDays") or "").strip(),
                 },
                 status=status,
@@ -1741,6 +1946,8 @@ def fetch_candidates(session, applied_ids):
                 "contact": extract_contact(c),
                 "businessGuide": guide_text,
                 "keywords": extract_keywords(c, guide_text=guide_text),
+                **sheet_fill_fields_from_obj(
+                    c, _s(c.get("title"))),
                 "possibleDays": str(c.get("possibleDays") or "").strip(),
             },
             status="추천(플랫폼별 최소 1건)",
@@ -1924,13 +2131,17 @@ def main():
 
         avail_time = extract_available_time(c)
         contact = extract_contact(c)
+        fill_fields = sheet_fill_fields_from_obj(c, store_name)
         detail = {}
-        if cid and not rate_limited and (not has_clock_time(avail_time) or not contact):
+        if cid and not rate_limited and (not has_clock_time(avail_time) or not contact or not fill_fields["address"]):
             detail = get_detail(cid)
             detail_time = extract_available_time(detail)
             if has_clock_time(detail_time) or not avail_time:
                 avail_time = detail_time or avail_time
             contact = contact or extract_contact(detail)
+            for _k, _v in sheet_fill_fields_from_obj(
+                    detail, store_name).items():
+                fill_fields[_k] = fill_fields.get(_k) or _v
 
         items.append({
             "targetSheet": target_sheet,
@@ -1943,6 +2154,9 @@ def main():
             "note": "체험중",
             "link": link,
             "contact": contact,
+            "businessGuide": extract_business_guide(c, detail),
+            "keywords": extract_keywords(c, detail),
+            **fill_fields,
         })
 
     print("2. 신청내역 목록 조회 중...", flush=True)
@@ -2035,9 +2249,10 @@ def main():
         review_end = c.get("reviewEndAt") or c.get("extendedReviewEndAt")
         business_guide = extract_business_guide(c)
         keywords = extract_keywords(c, None, business_guide)
+        fill_fields = sheet_fill_fields_from_obj(c, store_name)
 
         detail = {}
-        if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide):
+        if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide or not fill_fields["address"]):
             detail = get_detail(cid)
             possible_days = possible_days or _s(detail.get("possibleDays"))
             detail_time = extract_available_time(detail)
@@ -2051,6 +2266,9 @@ def main():
             business_guide = extract_business_guide(c, detail)
             if not keywords:
                 keywords = extract_keywords(c, detail, business_guide)
+            for _k, _v in sheet_fill_fields_from_obj(
+                    detail, store_name).items():
+                fill_fields[_k] = fill_fields.get(_k) or _v
 
         applied_items.append({
             "platform": "리뷰노트",
@@ -2068,6 +2286,7 @@ def main():
             "campaignId": str(cid) if cid else "",
             "businessGuide": business_guide,
             "keywords": keywords,
+            **fill_fields,
         })
 
     # 선정으로 확인된 ID는 옛 미선정 레코드 때문에 삭제 목록에 넣지 않는다.

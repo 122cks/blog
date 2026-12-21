@@ -16,6 +16,7 @@
  *      result.candidateSkipped = parserResult.candidateSkipped;
  *      result.appliedMarked = parserResult.appliedMarked;
  *      result.appliedBlanksFilled = parserResult.appliedBlanksFilled;
+ *      result.blogBlanksFilled = parserResult.blogBlanksFilled;
  *      result.garbageCleaned = parserResult.garbageCleaned;
  *      result.datesNormalized = parserResult.datesNormalized;
  *      result.parseStatusAppended = parserResult.parseStatusAppended;
@@ -109,6 +110,8 @@ function parserMetricPlatform_(v) {
 var PARSER_CANDIDATE_EXTRA_HEADERS_ = [
   '캠페인ID', '가능 요일', '불가 요일', '연락처', '체험 가이드',
   '키워드', '신청목록 대조', '출처', '확인 일시',
+  // 블로그 체험단 N~U열 채움용(없을 때만 뒤에 append).
+  '전체 주소', '가까운 역', '예약 조건', '포스팅 가이드', '티맵 링크',
   // 아래 4열은 현 시트에 이미 있고, 없을 때만 뒤에 append한다.
   '추천 여부', '보완 필요', '만료 여부', '날짜 확인',
   // 추천 사유 전용 열이 없어 새로 append한다(기존 열 순서는 그대로).
@@ -126,6 +129,7 @@ function handleParserPayload_(data) {
     candidateSkipped: 0,
     appliedMarked: 0,
     appliedBlanksFilled: 0,
+    blogBlanksFilled: 0,
     garbageCleaned: 0,
     datesNormalized: 0,
     parseStatusAppended: 0,
@@ -245,6 +249,12 @@ function handleParserPayload_(data) {
       });
       runStage_('신청내역 빈칸 채움', function () {
         result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
+      });
+    }
+    if (hasCandidates || hasApplied) {
+      // 블로그 체험단 N~U열 빈칸을 payload·신청내역·후보 상태 값으로 채운다.
+      runStage_('블로그 체험단 빈칸 채움', function () {
+        result.blogBlanksFilled = fillParserBlogBlanks_(ss, data);
       });
     }
     // 지표·상태 전용 payload에서는 후보/신청내역 전체 스캔을 하지 않는다.
@@ -440,6 +450,12 @@ function parserMergeCandidateRow_(row, col, item) {
   set('연락처', parserText_(item.contact));
   set('체험 가이드', parserText_(item.businessGuide));
   set('키워드', parserText_(item.keywords));
+  set('전체 주소', parserText_(item.address));
+  set('가까운 역', parserText_(item.nearestStation));
+  set('예약 조건', parserText_(item.reservationCondition ||
+    item.reservationGuide || item.reservation));
+  set('포스팅 가이드', parserText_(item.postingGuide));
+  set('티맵 링크', parserTmapUrl_(item));
   // 출처를 안 보낸 payload가 수동 기록 등 기존 출처를 'parser'로 덮지 않는다.
   if (parserText_(item.source)) set('출처', parserText_(item.source));
   else if (!parserRowText_(row, col, '출처')) set('출처', 'parser');
@@ -1100,6 +1116,265 @@ function parserIsOfferGarbage_(v) {
     /확인하시어|환불해야|신청해주시기|유의사항을 확인/.test(s);
 }
 
+/* ---------------- '블로그 체험단' N~U열 빈칸 채움 ----------------
+ * 전체 주소·가까운 역·예약 조건·체험 가이드·키워드·포스팅 가이드·
+ * 경쟁률·티맵 링크를 payload(appliedItems/candidateItems)와
+ * '신청내역'·'후보 상태' 기존 값으로 채운다. 빈칸·자리표시만 채우고
+ * 기존 값은 절대 덮지 않는다. 후보 값은 신청/선정 상태이거나
+ * 플랫폼+업체명이 후보 안에서 유일할 때만 써서 동명 타 캠페인을 막는다.
+ */
+var PARSER_BLOG_SHEET_ = '블로그 체험단';
+var PARSER_BLOG_FILL_HEADERS_ = [
+  '전체 주소', '가까운 역', '예약 조건', '체험 가이드', '키워드',
+  '포스팅 가이드', '경쟁률', '티맵 링크'
+];
+
+// 업체명 정규화: 앞 번호('8. ')·공백 제거, 소문자화.
+function parserBlogNameKey_(platform, storeName) {
+  var name = parserCleanName_(storeName)
+    .replace(/^\d+\s*[.)]\s*/, '')
+    .replace(/\s+/g, '').toLowerCase();
+  if (!name || !parserText_(platform)) return '';
+  return parserText_(platform) + '|bname:' + name;
+}
+
+function parserBlogNameKeys_(platform, storeName) {
+  var keys = [];
+  var full = parserBlogNameKey_(platform, storeName);
+  if (full) keys.push(full);
+  // 괄호 지점 표기를 뗀 이름도 보조 키로 둔다(예: '업체명(부평점)').
+  var stripped = parserCleanName_(storeName).replace(/\([^)]*\)\s*$/, '');
+  var alt = parserBlogNameKey_(platform, stripped);
+  if (alt && keys.indexOf(alt) < 0) keys.push(alt);
+  return keys;
+}
+
+// 경쟁률 표기: 신청/모집이 있으면 '340/10 34.0:1', 없으면 '34.0:1'.
+function parserCompetitionText_(applicants, recruit, ratio) {
+  var a = parserCount_(applicants);
+  var r = parserCount_(recruit);
+  var ratioNum = parserCount_(ratio);
+  if (ratioNum === '' && a !== '' && r) {
+    ratioNum = Math.round((a / r) * 10) / 10;
+  }
+  var ratioText = ratioNum === '' ? '' : Number(ratioNum).toFixed(1) + ':1';
+  if (a !== '' && r) {
+    return a + '/' + r + (ratioText ? ' ' + ratioText : '');
+  }
+  return ratioText;
+}
+
+// 티맵 링크: payload 링크(tmap://·tmap.life)나 명시 좌표로만 만든다.
+// 주소만 넣은 링크는 도착지가 빈칸으로 떠서 만들지 않는다.
+function parserTmapUrl_(item) {
+  var url = parserText_(item && item.tmapUrl);
+  if (/^tmap:\/\/[^\s]+$/i.test(url) ||
+      /^https:\/\/tmap\.life\/[^\s]+$/i.test(url)) return url;
+  var lat = parserNumber_(item && (item.latitude !== undefined
+    ? item.latitude : (item.lat !== undefined ? item.lat : item.goaly)));
+  var lng = parserNumber_(item && (item.longitude !== undefined
+    ? item.longitude : (item.lng !== undefined ? item.lng
+      : (item.lon !== undefined ? item.lon : item.goalx))));
+  if (lat === '' || lng === '' || lat < 33 || lat > 39.5 ||
+      lng < 124 || lng > 132) return '';
+  var goalName = parserCleanName_(item.storeName) ||
+    parserText_(item.address);
+  return 'tmap://route?referrer=com.skt.Tmap&goalx=' + lng +
+    '&goaly=' + lat + '&goalname=' + encodeURIComponent(goalName);
+}
+
+// payload item -> 블로그 채움 값 묶음
+function parserBlogValuesFromItem_(item) {
+  return {
+    '전체 주소': parserText_(item.address),
+    '가까운 역': parserText_(item.nearestStation),
+    '예약 조건': parserText_(item.reservationCondition ||
+      item.reservationGuide || item.reservation),
+    '체험 가이드': parserText_(item.businessGuide),
+    '키워드': parserText_(item.keywords),
+    '포스팅 가이드': parserText_(item.postingGuide),
+    '경쟁률': parserCompetitionText_(item.applicants, item.recruit,
+      item.competitionRatio),
+    '티맵 링크': parserTmapUrl_(item)
+  };
+}
+
+// 시트 행 -> 블로그 채움 값 묶음 (신청내역/후보 상태 헤더 기준)
+function parserBlogValuesFromRow_(row, col) {
+  function v(header) { return parserRowText_(row, col, header); }
+  var applicants = v('신청자수');
+  var recruit = v('모집인원');
+  var ratio = v('경쟁률');
+  var pair = v('신청자수/모집인원').match(/([\d,]+)\s*\/\s*([\d,]+)/);
+  if (pair && !applicants) {
+    applicants = pair[1].replace(/,/g, '');
+    recruit = pair[2].replace(/,/g, '');
+  }
+  var ratioNum = ratio.match(/([\d.]+)\s*:\s*1/);
+  return {
+    '전체 주소': v('전체 주소'),
+    '가까운 역': v('가까운 역'),
+    '예약 조건': v('예약 조건'),
+    '체험 가이드': v('체험 가이드'),
+    '키워드': v('키워드'),
+    '포스팅 가이드': v('포스팅 가이드'),
+    '경쟁률': parserCompetitionText_(applicants, recruit,
+      ratioNum ? ratioNum[1] : ''),
+    '티맵 링크': v('티맵 링크')
+  };
+}
+
+function fillParserBlogBlanks_(ss, data) {
+  var sheet = ss.getSheetByName(PARSER_BLOG_SHEET_);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var headers = parserReadHeaders_(sheet);
+  var col = parserHeaderMap_(headers);
+  if (!('업체명' in col) || !('플랫폼' in col)) return 0;
+  var fillCols = PARSER_BLOG_FILL_HEADERS_.filter(function (h) {
+    return h in col;
+  });
+  if (!fillCols.length) return 0;
+  var width = headers.length;
+  var lastRow = sheet.getLastRow();
+  var rows = sheet.getRange(2, 1, lastRow - 1, width).getValues();
+
+  // 체험단 링크 열은 표시 텍스트('O')일 수 있어 수식의 HYPERLINK URL도 본다.
+  var linkHeader = '체험단 링크' in col ? '체험단 링크'
+    : ('링크' in col ? '링크' : '');
+  var linkFormulas = [];
+  if (linkHeader) {
+    try {
+      linkFormulas = sheet.getRange(2, col[linkHeader] + 1,
+        lastRow - 1, 1).getFormulas();
+    } catch (e) { linkFormulas = []; }
+  }
+
+  // 값 풀: 키 -> {헤더: 값}. 먼저 넣은 값 우선
+  // (payload 신청 > 신청내역 > 후보 상태 > payload 후보 순으로 넣는다).
+  var pool = {};
+  function poolAdd(keys, values) {
+    keys.forEach(function (key) {
+      if (!key) return;
+      if (!pool[key]) pool[key] = {};
+      PARSER_BLOG_FILL_HEADERS_.forEach(function (h) {
+        var val = parserText_(values[h]);
+        if (val && !parserIsPlaceholder_(val) && !pool[key][h]) {
+          pool[key][h] = val;
+        }
+      });
+    });
+  }
+  function itemKeys(item) {
+    var platform = parserText_(item.platform);
+    return parserItemKeys_(platform, parserText_(item.campaignId),
+      parserCleanLink_(item.link), '', '')
+      .concat(parserBlogNameKeys_(platform, item.storeName));
+  }
+  function rowKeys(row, rowCol) {
+    var platform = parserRowText_(row, rowCol, '플랫폼');
+    return parserRowKeys_(row, rowCol)
+      .concat(parserBlogNameKeys_(platform,
+        parserRowText_(row, rowCol, '업체명')));
+  }
+
+  (data.appliedItems || []).forEach(function (item) {
+    if (item && typeof item === 'object') {
+      poolAdd(itemKeys(item), parserBlogValuesFromItem_(item));
+    }
+  });
+  // 선정 items(items 배열, targetSheet 블로그 체험단)도 같은 값으로 본다.
+  (data.items || []).forEach(function (item) {
+    if (item && typeof item === 'object' &&
+        (!item.targetSheet || item.targetSheet === PARSER_BLOG_SHEET_)) {
+      poolAdd(itemKeys(item), parserBlogValuesFromItem_(item));
+    }
+  });
+
+  [['신청내역', false], [PARSER_CANDIDATE_SHEET_, true]].forEach(
+    function (spec) {
+      var src = ss.getSheetByName(spec[0]);
+      if (!src || src.getLastRow() < 2) return;
+      var srcHeaders = parserReadHeaders_(src);
+      var srcCol = parserHeaderMap_(srcHeaders);
+      var srcRows = src.getRange(2, 1, src.getLastRow() - 1,
+        srcHeaders.length).getValues();
+      var nameCounts = {};
+      if (spec[1]) {
+        srcRows.forEach(function (row) {
+          parserBlogNameKeys_(parserRowText_(row, srcCol, '플랫폼'),
+            parserRowText_(row, srcCol, '업체명')).forEach(function (k) {
+              nameCounts[k] = (nameCounts[k] || 0) + 1;
+            });
+        });
+      }
+      srcRows.forEach(function (row) {
+        if (spec[1]) {
+          var status = parserRowText_(row, srcCol, '신청 상태');
+          var nameKeys = parserBlogNameKeys_(
+            parserRowText_(row, srcCol, '플랫폼'),
+            parserRowText_(row, srcCol, '업체명'));
+          var unique = nameKeys.length &&
+            nameKeys.every(function (k) { return nameCounts[k] === 1; });
+          if (!parserIsAppliedStatus_(status) && !unique) return;
+        }
+        poolAdd(rowKeys(row, srcCol),
+          parserBlogValuesFromRow_(row, srcCol));
+      });
+    });
+
+  var candItems = (data.candidateItems || []).filter(function (item) {
+    return item && typeof item === 'object';
+  });
+  var candNameCounts = {};
+  candItems.forEach(function (item) {
+    parserBlogNameKeys_(item.platform, item.storeName)
+      .forEach(function (k) {
+        candNameCounts[k] = (candNameCounts[k] || 0) + 1;
+      });
+  });
+  candItems.forEach(function (item) {
+    var nameKeys = parserBlogNameKeys_(item.platform, item.storeName);
+    var unique = nameKeys.length &&
+      nameKeys.every(function (k) { return candNameCounts[k] === 1; });
+    if (!parserIsAppliedStatus_(parserText_(item.status)) && !unique) return;
+    poolAdd(itemKeys(item), parserBlogValuesFromItem_(item));
+  });
+
+  var filled = 0;
+  rows.forEach(function (row, i) {
+    var platform = parserRowText_(row, col, '플랫폼');
+    var storeName = parserRowText_(row, col, '업체명');
+    if (!platform || !storeName) return;
+    var link = linkHeader ? parserCleanLink_(row[col[linkHeader]]) : '';
+    if (!parserIsHttpLink_(link) && linkFormulas[i]) {
+      var fm = parserText_(linkFormulas[i][0])
+        .match(/HYPERLINK\(\s*"([^"]+)"/i);
+      if (fm) link = fm[1];
+    }
+    var keys = parserItemKeys_(platform, '', link, '', '')
+      .concat(parserBlogNameKeys_(platform, storeName));
+    // 키 우선순위대로 값을 합친다(ID/링크 키가 업체명 키보다 우선).
+    var merged = {};
+    keys.forEach(function (key) {
+      var values = pool[key];
+      if (!values) return;
+      fillCols.forEach(function (h) {
+        if (!merged[h] && values[h]) merged[h] = values[h];
+      });
+    });
+    fillCols.forEach(function (h) {
+      var cur = parserText_(row[col[h]]);
+      var val = merged[h];
+      if (val && parserIsPlaceholder_(cur)) {
+        sheet.getRange(i + 2, col[h] + 1).setValue(val);
+        row[col[h]] = val;
+        filled++;
+      }
+    });
+  });
+  return filled;
+}
+
 // 신청내역 빈칸을 appliedItems/candidateItems 상세 값으로 채운다(빈칸만).
 function fillParserAppliedBlanks_(ss, data) {
   var sheet = ss.getSheetByName('신청내역');
@@ -1118,7 +1393,10 @@ function fillParserAppliedBlanks_(ss, data) {
     ['지역', 'region'], ['제공 내역', 'benefit'], ['가능 요일', 'possibleDays'],
     ['가능 시간', 'possibleTime'], ['불가 요일', 'impossibleDays'],
     ['발표일', 'announceAt'], ['마감일', 'reviewEndAt'], ['연락처', 'contact'],
-    ['체험 가이드', 'businessGuide'], ['키워드', 'keywords']
+    ['체험 가이드', 'businessGuide'], ['키워드', 'keywords'],
+    ['전체 주소', 'address'], ['가까운 역', 'nearestStation'],
+    ['예약 조건', 'reservationCondition'],
+    ['포스팅 가이드', 'postingGuide'], ['티맵 링크', 'tmapUrl']
   ];
   var filled = 0;
   var items = (data.appliedItems || []).concat(data.candidateItems || []);
@@ -1136,7 +1414,9 @@ function fillParserAppliedBlanks_(ss, data) {
       if (!(pair[0] in col)) return;
       var cur = parserText_(rows[rowIdx][col[pair[0]]]);
       var val = pair[0] === '제공 내역'
-        ? parserCleanOffer_(item[pair[1]]) : parserText_(item[pair[1]]);
+        ? parserCleanOffer_(item[pair[1]])
+        : (pair[0] === '티맵 링크' ? parserTmapUrl_(item)
+          : parserText_(item[pair[1]]));
       if ((pair[0] === '마감일' || pair[0] === '발표일') && val) {
         val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
       }
