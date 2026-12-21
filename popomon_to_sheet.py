@@ -9,14 +9,11 @@ parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으�
 떨어지면 세션 만료로 보고 즉시 중단·재시도하지 않으며, 신청
 0건으로 기록하지 않는다.
 
-- 신청 목록: 메인에서 '지원현황' 등 신청 목록 라벨 링크를
-  발견하면 그 1개만 시도한다. 메인 헤더는 클라이언트 렌더링이라
-  서버 HTML에 마이페이지·지원현황 링크가 없을 수 있어(2026-12-21
-  12:51·12:56 실행에서 라벨 링크 없음으로 확인불가), 그 경우
-  실측 확인된 마이페이지(/next/mypage, 로그인 시 프로필 표시
-  확인) 1개만 열어 그 안에서 라벨 링크를 찾는다. 그 외 경로
-  추측·후보 순회는 하지 않으며, 그래도 라벨 링크가 없으면
-  발견한 라벨 목록을 사유에 남기고 확인불가로 분리한다.
+- 신청 목록: 지원현황 URL /next/mycampaign 으로 고정한다
+  (2026-12-21 확인). 메인·마이페이지에서 라벨 링크를 탐색하지
+  않고 이 경로 1개만 직접 연다. 그 외 경로 추측·후보 순회는
+  하지 않으며, 내용 근거가 없으면 신청 0건으로 기록하지 않고
+  확인불가로 분리한다.
 - 비고: 목록 주소 미확인이라 메인 카드 수집
 - 후보 기준: 블로그 방문형만, 포함 지역(서울 강서/영등포·부천
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
@@ -1130,7 +1127,9 @@ APPLIED_STRONG_MARKERS = ("신청한 캠페인", "신청캠페인", "신청 캠�
                           "마이 캠페인", "내 신청")
 APPLIED_EMPTY_MARKERS = ("신청한 캠페인이 없", "신청 내역이 없",
                          "신청내역이 없", "캠페인이 없", "내역이 없",
-                         "아직 신청", "신청한 내역이 없")
+                         "아직 신청", "신청한 내역이 없",
+                         "지원한 캠페인이 없", "지원 내역이 없",
+                         "지원내역이 없", "지원현황이 없")
 APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료",
                                "신청완료", "참여중", "리뷰등록")
 # 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
@@ -1170,11 +1169,18 @@ def applied_page_evidence(page, cards, requested_path="", link_label=""):
             r"<(?:h[1-4]|title)\b[^>]*>(.*?)</(?:h[1-4]|title)>",
             page or "", flags=re.I | re.S))
     heading_norm = re.sub(r"[^0-9A-Za-z가-힣]", "", headings)
-    if any(re.sub(r"[^0-9A-Za-z가-힣]", "", m) in heading_norm
-           for m in APPLIED_STRONG_MARKERS + ("지원현황", "지원 현황",
-                                              "신청현황", "참여내역")) \
-            and re.search(r"(지원|신청|선정|참여|총)[^\n]{0,12}\d+\s*(건|개)",
-                          text):
+    heading_hit = any(
+        re.sub(r"[^0-9A-Za-z가-힣]", "", m) in heading_norm
+        for m in APPLIED_STRONG_MARKERS + ("지원현황", "지원 현황",
+                                           "신청현황", "참여내역"))
+    if heading_hit and re.search(
+            r"(지원|신청|선정|참여|총)[^\n]{0,12}\d+\s*(건|개)", text):
+        return True
+    # 고정 지원현황 경로에 그대로 도달했고 제목이 지원현황이면
+    # 건수 표기가 없어도 신청 목록으로 인정한다(메인 리다이렉트와
+    # 프로필 화면은 위에서 이미 걸러짐). 내비 문구만으로는 안 된다.
+    if (requested_path == VERIFIED_APPLIED_PATH
+            and final_path == VERIFIED_APPLIED_PATH and heading_hit):
         return True
     return False
 
@@ -1321,10 +1327,9 @@ def _extract_anchors(page):
     return anchors
 
 
-# 실측 확인된 마이페이지 경로(2026-12-20 브라우저에서 로그인 시
-# 프로필 표시 확인, 2026-12-21 12:48 파싱에서 로그인 리다이렉트
-# 확인). 메인 서버 HTML에 라벨 링크가 없을 때만 이 1개를 연다.
-VERIFIED_MYPAGE_PATH = "/next/mypage"
+# 확인된 지원현황 경로(2026-12-21 확인). 신청 목록은 이 경로
+# 1개로 고정하고 메인·마이페이지 라벨 탐색을 하지 않는다.
+VERIFIED_APPLIED_PATH = "/next/mycampaign"
 
 
 def _extract_rsc_anchors(page):
@@ -1453,59 +1458,30 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록. 실제 링크 라벨 근거로만 이동한다.
-    # 메인에 신청 목록 라벨 링크가 있으면 그 1개만, 없으면 메인에서
-    # '마이페이지' 라벨 링크로 도달한 페이지에서 신청 목록 라벨
-    # 링크를 찾아 그 1개만 시도한다. 하드코딩 경로·URL 추측·
-    # 후보 순회는 하지 않는다. 링크가 없으면 확인불가로 분리한다.
-    home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
-    if STOP:
-        send_webhook(session, [], [], counts={"detailCalls": 0})
-        return
+    # 1단계: 내 신청 목록. 확인된 지원현황 경로 1개로 고정한다.
+    # 메인·마이페이지 라벨 탐색·경로 추측·후보 순회는 하지 않는다.
     applied_cards = []
     applied_checked = False
-    target = discover_applied_links(home)
-    via = "메인"
-    diag_labels = _anchor_labels(home)
-    if not target and home:
-        my_path = discover_mypage_path(home) or VERIFIED_MYPAGE_PATH
-        if my_path:
-            my_page = fetch(session, urljoin(BASE_URL, my_path),
-                            f"마이페이지 링크({my_path})", allow_404=True)
-            if not STOP and my_page:
-                my_cards = parse_cards(my_page)
-                if applied_page_evidence(my_page, my_cards, my_path,
-                                         "마이페이지"):
-                    print(f"마이페이지({my_path}) 자체가 신청 목록 근거를 "
-                          f"갖춤(카드 {len(my_cards)}건)", flush=True)
-                    applied_cards = my_cards
-                    applied_checked = True
-                else:
-                    target = discover_applied_links(my_page)
-                    via = f"마이페이지({my_path})"
-                    diag_labels = _anchor_labels(my_page)
-                    if not target:
-                        print("마이페이지에서 신청 목록 라벨 링크를 찾지 "
-                              f"못함. 발견한 링크 라벨: "
-                              f"{diag_labels}", flush=True)
-    if target and not applied_checked and not STOP:
-        path, label = target[0]
-        print(f"신청 목록 링크 확정: {via}의 '{label}' -> {path} "
-              f"(라벨 링크 {len(target)}개 중 1개만 시도, 순회 없음)",
-              flush=True)
-        page = fetch(session, urljoin(BASE_URL, path),
-                     f"신청 목록({path})", allow_404=True)
-        if not STOP and page:
-            cards = parse_cards(page)
-            if applied_page_evidence(page, cards, path, label):
-                print(f"신청 목록 근거 확인: {path} (카드 {len(cards)}건)",
-                      flush=True)
-                applied_cards = cards
-                applied_checked = True
-            else:
-                print(f"신청 목록 링크 {path}: 신청 목록 내용 근거 없음"
-                      f"(카드 {len(cards)}건) -> 다른 경로를 추측해 "
-                      "순회하지 않고 확인불가로 분리", flush=True)
+    diag_labels = []
+    page = fetch(session, urljoin(BASE_URL, VERIFIED_APPLIED_PATH),
+                 f"신청 목록({VERIFIED_APPLIED_PATH})", allow_404=True)
+    if not STOP and page:
+        cards = parse_json_cards(page) or parse_cards(page)
+        if applied_page_evidence(page, cards, VERIFIED_APPLIED_PATH,
+                                 "지원현황"):
+            print(f"신청 목록 근거 확인: {VERIFIED_APPLIED_PATH} "
+                  f"(카드 {len(cards)}건)", flush=True)
+            applied_cards = cards
+            applied_checked = True
+        else:
+            diag_labels = _anchor_labels(page)
+            print(f"신청 목록 {VERIFIED_APPLIED_PATH}: 신청 목록 내용 "
+                  f"근거 없음(카드 {len(cards)}건) -> 다른 경로를 "
+                  "추측해 순회하지 않고 확인불가로 분리", flush=True)
+    # 후보 수집용 메인은 신청 목록 확인 뒤 1회만 연다.
+    home = ""
+    if not STOP:
+        home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
@@ -1648,8 +1624,8 @@ def main():
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
                  reason="" if applied_checked else (
-                     "신청 목록 경로 확인 불가(메인·마이페이지에서 "
-                     "지원현황 라벨 링크 없음, 발견 라벨: "
+                     "신청 목록 내용 근거 확인 불가(고정 경로 "
+                     "/next/mycampaign, 발견 라벨: "
                      + ",".join(diag_labels[:12]) + ")"),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
