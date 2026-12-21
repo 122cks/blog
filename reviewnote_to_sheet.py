@@ -27,7 +27,11 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 평일 05:45/14:45, 주말 08:45/15:45 KST부터 45분 창 허용한다.
 # 후보 수집(2026-12-20 추가): 공개 목록 API(/api/v2/campaigns) 최대
 # 2페이지(page=0,1), 간격 10초, 상세 접속 없이 목록 카드 정보만으로
-# 후보를 뽑는다. 체험시간은 확인 불가로 표시한다. 실패하면 그 회차
+# 후보를 뽑는다. channel=BLOG&sort=VISIT&limit=96을 반드시 붙인다.
+# limit을 안 주면 페이지당 16건만 와서 2페이지 32건만 스캔하게 되고,
+# 블로그 방문형이 아닌 카드까지 섞여 강서구 등 포함 지역 후보가
+# 누락된다(2026-12-21 limit 누락 복원). 체험시간은 확인 불가로
+# 표시한다. 실패하면 그 회차
 # 전부 중단·재시도 없음(fetch_json의 중단 규칙 그대로).
 # 기준: 포함 지역(서울 강서·영등포, 부천, 김포·고양, 인천 제외구 제외)
 # 경쟁률 5:1 이상 또는 신청 300명 이상. 지역 밖이어도 서울·경기·인천
@@ -994,6 +998,7 @@ def parse_region(c):
 
 CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
 CANDIDATE_MAX_PAGES = 2
+CANDIDATE_PAGE_SIZE = 96
 CANDIDATE_PAGE_DELAY = 10.0
 EXCLUDED_REGION_TOKENS = [
     "종로", "용산", "천호", "광진", "성북", "동작", "서초", "강남구",
@@ -1042,7 +1047,12 @@ def fetch_candidates(session, applied_ids):
             break
         if page:
             time.sleep(CANDIDATE_PAGE_DELAY)
-        data = fetch_json(session, f"{CANDIDATE_LIST_API}?page={page}")
+        # limit 누락 시 페이지당 16건만 온다(2페이지 32건 스캔 원인).
+        # channel/sort로 블로그 방문형만 받아 스캔 범위를 넓힌다.
+        data = fetch_json(
+            session,
+            f"{CANDIDATE_LIST_API}?page={page}"
+            f"&channel=BLOG&sort=VISIT&limit={CANDIDATE_PAGE_SIZE}")
         batch = extract_campaigns(data)
         if not batch:
             break
