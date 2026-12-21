@@ -10,7 +10,10 @@ import requests
 REVIEWNOTE_PAUSED = False
 
 REVIEWNOTE_API_URL = os.environ.get("REVIEWNOTE_API_URL", "").strip()
-DEFAULT_APPLIED_API_URL = "https://www.reviewnote.co.kr/api/v2/applies/myCampaigns?tab=all&page=1"
+DEFAULT_APPLIED_API_URL = (
+    "https://www.reviewnote.co.kr/api/v2/applies/myCampaigns"
+    "?tab=all&page=1&limit=100"
+)
 REVIEWNOTE_APPLIED_API_URL = (
     os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").strip() or DEFAULT_APPLIED_API_URL
 )
@@ -19,7 +22,13 @@ REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
-TARGET_COUNT = 50
+# 선정/신청 목록은 요청 횟수를 늘리지 않고(각각 최대 2페이지) 페이지당
+# limit=100을 명시해 스캔 범위를 넓힌다. 기존에는 size 파라미터가 URL에
+# 있을 때만 target을 넣고 수집 상한도 50건이라, tab=all의 과거 미선정·
+# 완료 건이 앞쪽을 채우면 새로 선정된 건이 50건 밖으로 밀려 누락될 수
+# 있었다(2026-12-21 인라이크 선정 점검). 상한에 닿으면 정상 ok로 숨기지
+# 않고 coverage_warning과 스캔 건수를 기록한다.
+TARGET_COUNT = 100
 MAX_PAGES = 2  # 목록은 선정/신청내역 각각 최대 2페이지까지만 (429 방지)
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
@@ -587,6 +596,10 @@ def normalize_campaign_record(raw):
             merged["_applyStatus"] = raw.get("status")
         if raw.get("createdAt") and not merged.get("_appliedAt"):
             merged["_appliedAt"] = raw.get("createdAt")
+        # 신청 레코드에만 있는 상태/applies를 버리면 선정 건이 신청중·
+        # 미선정으로 남거나 선정 목록에서 빠질 수 있다.
+        if isinstance(raw.get("applies"), list) and not merged.get("applies"):
+            merged["applies"] = raw.get("applies")
         return merged
     return raw
 
@@ -724,22 +737,32 @@ def update_query_params(url, updates):
                        urlencode(params), parts.fragment))
 
 
-def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT):
+def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT,
+                              stats=None):
+    """선정/신청 목록을 최대 2페이지까지만 읽고 스캔 범위를 기록한다.
+
+    size 계열 파라미터가 없으면 limit=target_count를 명시한다. 기존에는
+    파라미터가 이미 있을 때만 크기를 넣어 서버 기본 페이지 크기에 맡겼고,
+    수집 상한 50건에 닿아도 정상 완료처럼 보였다. 요청 횟수는 그대로다.
+    """
     parts = urlsplit(base_url)
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
 
-    size_key = None
-    for k in ("limit", "size", "perPage", "per_page", "count"):
-        if k in params:
-            size_key = k
-            break
-
-    first_url = update_query_params(base_url, {size_key: target_count}) if size_key else base_url
+    size_key = next(
+        (k for k in ("limit", "size", "perPage", "per_page", "count")
+         if k in params), None)
+    # 후보 API와 같은 v2 목록 규약인 limit을 기본값으로 명시한다.
+    first_url = update_query_params(
+        base_url, {(size_key or "limit"): target_count})
 
     collected = []
     seen_ids = set()
+    page_sizes = []
+    scanned_raw = 0
+    duplicate_scanned = 0
 
     def add_unique(raw_list):
+        nonlocal duplicate_scanned
         added = 0
         for raw in raw_list:
             c = normalize_campaign_record(raw)
@@ -747,6 +770,7 @@ def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT):
                 continue
             cid = c.get("id") or c.get("title")
             if cid in seen_ids:
+                duplicate_scanned += 1
                 continue
             seen_ids.add(cid)
             collected.append(c)
@@ -755,43 +779,66 @@ def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT):
 
     first_data = fetch_json(session, first_url)
     first_batch = extract_campaigns(first_data)
+    page_sizes.append(len(first_batch))
+    scanned_raw += len(first_batch)
     add_unique(first_batch)
 
-    if len(collected) >= target_count or not first_batch:
-        return collected[:target_count]
+    if len(collected) < target_count and first_batch:
+        page_key = next((k for k in ("page", "pageNum", "pageNumber")
+                         if k in params), None)
+        offset_key = next((k for k in ("offset", "skip")
+                           if k in params), None)
+        batch_size = len(first_batch)
+        start_page = (int(params[page_key])
+                      if page_key and params[page_key].isdigit() else 1)
+        start_offset = (int(params[offset_key])
+                        if offset_key and params[offset_key].isdigit() else 0)
 
-    page_key = next((k for k in ("page", "pageNum", "pageNumber") if k in params), None)
-    offset_key = next((k for k in ("offset", "skip") if k in params), None)
+        for step in range(1, MAX_PAGES):
+            if len(collected) >= target_count:
+                break
+            if page_key:
+                next_url = update_query_params(
+                    first_url, {page_key: start_page + step})
+            elif offset_key:
+                next_url = update_query_params(
+                    first_url,
+                    {offset_key: start_offset + step * batch_size})
+            else:
+                next_url = update_query_params(
+                    first_url, {"page": start_page + step})
+            try:
+                time.sleep(LIST_PAGE_DELAY)
+                data = fetch_json(session, next_url)
+                batch = extract_campaigns(data)
+            except Exception:
+                break
+            page_sizes.append(len(batch))
+            scanned_raw += len(batch)
+            if not batch:
+                break
+            if add_unique(batch) == 0:
+                break
 
-    batch_size = len(first_batch)
-    start_page = int(params[page_key]) if (page_key and params[page_key].isdigit()) else 1
-    start_offset = int(params[offset_key]) if (offset_key and params[offset_key].isdigit()) else 0
-
-    for step in range(1, MAX_PAGES):
-        if len(collected) >= target_count:
-            break
-
-        if page_key:
-            next_url = update_query_params(first_url, {page_key: start_page + step})
-        elif offset_key:
-            next_url = update_query_params(first_url, {offset_key: start_offset + step * batch_size})
-        else:
-            next_url = update_query_params(first_url, {"page": start_page + step})
-
-        try:
-            time.sleep(LIST_PAGE_DELAY)
-            data = fetch_json(session, next_url)
-            batch = extract_campaigns(data)
-        except Exception:
-            break
-
-        if not batch:
-            break
-
-        if add_unique(batch) == 0:
-            break
-
-    return collected[:target_count]
+    result = collected[:target_count]
+    # 상한과 정확히 같거나 마지막 페이지가 가득 찼으면 뒤 페이지에
+    # 선정 건이 더 있을 가능성을 배제할 수 없다. 정상 ok로 숨기지 않는다.
+    truncated = bool(
+        len(collected) >= target_count
+        or (len(page_sizes) >= MAX_PAGES and page_sizes
+            and page_sizes[0] > 0 and page_sizes[-1] >= page_sizes[0])
+        or (len(page_sizes) > 1 and page_sizes[-1] > 0
+            and duplicate_scanned >= page_sizes[-1]))
+    if stats is not None:
+        stats.update({
+            "scanned": scanned_raw,
+            "unique": len(result),
+            "pageSizes": page_sizes,
+            "duplicateScanned": duplicate_scanned,
+            "truncated": 1 if truncated else 0,
+            "target": target_count,
+        })
+    return result
 
 
 def fetch_campaign_detail_once(session, cid):
@@ -961,37 +1008,151 @@ def extract_keywords(obj, detail=None, guide_text=""):
     return ", ".join(tokens)[:300]
 
 
+_SELECTED_APPLY_STATUSES = {
+    "APPROVED", "SELECTED", "SELECT", "REVIEW", "WIN", "WON",
+    "선정", "선정완료", "체험중", "당첨",
+}
+_PENDING_APPLY_STATUSES = {
+    "APPLY", "APPLIED", "WAIT", "WAITING", "PENDING", "READY",
+    "신청", "신청중", "선정대기", "대기",
+}
+_COMPLETE_APPLY_STATUSES = {
+    "COMPLETE", "COMPLETED", "DONE", "등록완료", "리뷰등록완료", "완료",
+}
+_EXCLUDED_APPLY_STATUSES = {
+    "REJECTED", "FAIL", "FAILED", "CANCELED", "CANCELLED", "CANCEL",
+    "미선정", "취소", "취소완료",
+}
+
+
+def raw_apply_statuses(campaign):
+    """신청 상태 후보를 전부 모은다(대소문자·applies 중첩 차이 흡수)."""
+    values = []
+    if not isinstance(campaign, dict):
+        return values
+    for key in ("_applyStatus", "applyStatus", "status"):
+        value = str(campaign.get(key) or "").strip().upper()
+        if value and value not in values:
+            values.append(value)
+    applies = campaign.get("applies")
+    if isinstance(applies, list):
+        for apply_item in applies:
+            if not isinstance(apply_item, dict):
+                continue
+            value = str(apply_item.get("status") or "").strip().upper()
+            if value and value not in values:
+                values.append(value)
+    return values
+
+
 def map_status_label(campaign, profile_active_ids=None):
     cid_str = str(campaign.get("id") or "").strip()
-    raw_status = str(campaign.get("_applyStatus") or "").upper()
-    applies = campaign.get("applies")
-    if not raw_status and isinstance(applies, list) and applies and isinstance(applies[0], dict):
-        raw_status = str(applies[0].get("status") or "").upper()
-    if not raw_status:
-        raw_status = str(campaign.get("status") or "").upper()
-
-    mapping = {
-        "APPROVED": "선정(체험중)",
-        "SELECTED": "선정(체험중)",
-        "SELECT": "선정(체험중)",
-        "REVIEW": "선정(리뷰등록)",
-        "COMPLETE": "등록완료",
-        "COMPLETED": "등록완료",
-        "APPLY": "신청중",
-        "APPLIED": "신청중",
-        "WAIT": "신청중",
-        "PENDING": "신청중",
-        "READY": "신청중",
-        "REJECTED": "미선정",
-        "FAIL": "미선정",
-        "CANCELED": "취소",
-        "CANCEL": "취소",
-        "PROGRESS": "",
-    }
-    mapped = mapping.get(raw_status, "")
-    if not mapped and cid_str and profile_active_ids and cid_str in profile_active_ids:
+    statuses = set(raw_apply_statuses(campaign))
+    # 같은 캠페인이 신청 목록과 선정 목록에 서로 다른 상태로 잡히면
+    # 더 진행된 상태를 우선한다. 기존에는 applies[0] 또는 status 하나만
+    # 봐서 선정 건이 신청중/미선정으로 남을 수 있었다.
+    if statuses & _COMPLETE_APPLY_STATUSES:
+        return "등록완료"
+    if statuses & _SELECTED_APPLY_STATUSES:
+        if "REVIEW" in statuses and not (
+                statuses & (_SELECTED_APPLY_STATUSES - {"REVIEW"})):
+            return "선정(리뷰등록)"
         return "선정(체험중)"
-    return mapped
+    if statuses & _PENDING_APPLY_STATUSES:
+        return "신청중"
+    if statuses & {"REJECTED", "FAIL", "FAILED", "미선정"}:
+        return "미선정"
+    if statuses & {"CANCELED", "CANCELLED", "CANCEL", "취소", "취소완료"}:
+        return "취소"
+    if cid_str and profile_active_ids and cid_str in profile_active_ids:
+        return "선정(체험중)"
+    return ""
+
+
+def is_selected_campaign(campaign, profile_active_ids=None):
+    """선정 목록 레코드를 블로그/릴스 선정 행으로 보낼지 판정한다.
+
+    기존에는 applies 안에 정확히 대문자 APPROVED가 있을 때만 통과시켜
+    selected/review/소문자 approved 같은 표기 차이를 전부 버렸다.
+    명시 상태가 아예 없으면 선정 전용 목록에서 온 레코드라는 기존
+    전제를 유지하고, 명시 상태가 있으면 선정 상태일 때만 통과시킨다.
+    """
+    label = map_status_label(campaign, profile_active_ids)
+    if label.startswith("선정"):
+        return True
+    return not raw_apply_statuses(campaign)
+
+
+def _status_rank(campaign):
+    label = map_status_label(campaign)
+    if label == "등록완료":
+        return 5
+    if label.startswith("선정"):
+        return 4
+    if label == "신청중":
+        return 3
+    if label in EXCLUDED_APPLIED_STATUSES:
+        return 1
+    return 0
+
+
+def merge_campaign_records(base, extra):
+    """같은 캠페인의 신청/선정 레코드를 합치되 진행된 상태를 보존한다."""
+    merged = dict(base or {})
+    for key, value in (extra or {}).items():
+        if key == "applies":
+            continue
+        if value not in (None, "", [], {}):
+            merged[key] = value
+    applies = []
+    seen = set()
+    for source in (base or {}, extra or {}):
+        raw_applies = source.get("applies")
+        if not isinstance(raw_applies, list):
+            continue
+        for apply_item in raw_applies:
+            if not isinstance(apply_item, dict):
+                continue
+            marker = (
+                str(apply_item.get("id") or ""),
+                str(apply_item.get("status") or "").upper(),
+            )
+            if marker in seen:
+                continue
+            seen.add(marker)
+            applies.append(apply_item)
+    if applies:
+        merged["applies"] = applies
+    # _applyStatus/status는 더 진행된 쪽을 남긴다. 선정 레코드가 뒤에
+    # 와도 신청 목록의 옛 미선정 상태가 선정 상태를 덮지 못하게 한다.
+    if _status_rank(extra or {}) >= _status_rank(base or {}):
+        for key in ("_applyStatus", "applyStatus", "status"):
+            if (extra or {}).get(key):
+                merged[key] = extra[key]
+    else:
+        for key in ("_applyStatus", "applyStatus", "status"):
+            if (base or {}).get(key):
+                merged[key] = base[key]
+    return merged
+
+
+def merge_applied_and_selected(applied_raw, selected_campaigns):
+    merged_by_id = {}
+    order = []
+    for campaign in list(applied_raw or []) + list(selected_campaigns or []):
+        if not isinstance(campaign, dict):
+            continue
+        cid = campaign.get("id") or campaign.get("title")
+        if not cid:
+            continue
+        key = str(cid)
+        if key not in merged_by_id:
+            merged_by_id[key] = dict(campaign)
+            order.append(key)
+        else:
+            merged_by_id[key] = merge_campaign_records(
+                merged_by_id[key], campaign)
+    return [merged_by_id[key] for key in order]
 
 
 def parse_region(c):
@@ -1443,8 +1604,15 @@ def main():
     session.headers.update(build_headers(REVIEWNOTE_AUTH))
 
     print("1. 선정 캠페인 목록 조회 중...", flush=True)
-    selected_campaigns = fetch_campaigns_paginated(session, REVIEWNOTE_API_URL, TARGET_COUNT)
+    selected_stats = {}
+    selected_campaigns = fetch_campaigns_paginated(
+        session, REVIEWNOTE_API_URL, TARGET_COUNT, stats=selected_stats)
     profile_active_ids = fetch_profile_active_ids(session, REVIEWNOTE_PROFILE_URL)
+    selected_ids = {
+        str(c.get("id")) for c in selected_campaigns
+        if isinstance(c, dict) and c.get("id")
+        and is_selected_campaign(c, profile_active_ids)
+    }
 
     items = []
     detail_cache = {}
@@ -1477,10 +1645,8 @@ def main():
         if not isinstance(c, dict):
             continue
 
-        applies = c.get("applies")
-        if isinstance(applies, list) and applies:
-            if not any(isinstance(a, dict) and a.get("status") == "APPROVED" for a in applies):
-                continue
+        if not is_selected_campaign(c, profile_active_ids):
+            continue
 
         store_name = _s(c.get("title"))
         if not store_name:
@@ -1515,22 +1681,18 @@ def main():
     print("2. 신청내역 목록 조회 중...", flush=True)
     if not STOP_REQUESTS:
         time.sleep(LIST_PAGE_DELAY)  # 직전 요청과 간격 유지
-    applied_raw = fetch_campaigns_paginated(session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT)
+    applied_stats = {}
+    applied_raw = fetch_campaigns_paginated(
+        session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT,
+        stats=applied_stats)
     # 신청 목록 API가 중단 없이 끝났을 때만 대조완료로 보고
     # removedAppliedIds를 보낸다(실패 회차 오삭제 방지).
     applied_checked = not STOP_REQUESTS
 
-    merged_campaigns = []
-    seen_cids = set()
-
-    for c in list(applied_raw) + list(selected_campaigns):
-        if not isinstance(c, dict):
-            continue
-        cid = c.get("id") or c.get("title")
-        if not cid or cid in seen_cids:
-            continue
-        seen_cids.add(cid)
-        merged_campaigns.append(c)
+    # 신청 목록을 먼저 넣고 같은 ID를 버리던 기존 방식은 선정 레코드의
+    # APPROVED 상태를 잃었다. 두 레코드를 합쳐 진행된 상태를 보존한다.
+    merged_campaigns = merge_applied_and_selected(
+        applied_raw, selected_campaigns)
 
     applied_items = []
     removed_applied_ids = []
@@ -1542,6 +1704,9 @@ def main():
 
         cid = c.get("id")
         status_label = map_status_label(c, profile_active_ids)
+        if cid and str(cid) in selected_ids and status_label not in (
+                "등록완료",):
+            status_label = "선정(체험중)"
         if status_label in EXCLUDED_APPLIED_STATUSES:
             if cid:
                 removed_applied_ids.append(str(cid))
@@ -1589,6 +1754,12 @@ def main():
             "keywords": keywords,
         })
 
+    # 선정으로 확인된 ID는 옛 미선정 레코드 때문에 삭제 목록에 넣지 않는다.
+    removed_applied_ids = [
+        cid for cid in dict.fromkeys(removed_applied_ids)
+        if cid not in selected_ids
+    ]
+
     # 후보 수집: 신청·선정 동기화가 끝난 뒤 목록 API 최대 2페이지.
     # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
     candidate_items = []
@@ -1618,20 +1789,57 @@ def main():
     )
     # 추출 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
     # 후보 수집 범위가 줄었으면 신청 대조가 됐더라도 ok로 기록하지 않는다.
-    coverage_warning = bool(
+    candidate_warning = bool(
         CANDIDATE_COVERAGE.get("candidateCoverageWarning"))
+    selected_truncated = bool(selected_stats.get("truncated"))
+    applied_truncated = bool(applied_stats.get("truncated"))
+    coverage_warning = bool(
+        candidate_warning or selected_truncated or applied_truncated)
+    warning_reasons = []
+    if candidate_warning and CANDIDATE_COVERAGE_REASON:
+        warning_reasons.append(CANDIDATE_COVERAGE_REASON)
+    if selected_truncated:
+        warning_reasons.append(
+            "선정 목록 수집 상한 도달"
+            f"(스캔 {selected_stats.get('scanned', 0)}건·"
+            f"고유 {selected_stats.get('unique', 0)}건·"
+            f"페이지 {selected_stats.get('pageSizes', [])})")
+    if applied_truncated:
+        warning_reasons.append(
+            "신청 목록 수집 상한 도달"
+            f"(스캔 {applied_stats.get('scanned', 0)}건·"
+            f"고유 {applied_stats.get('unique', 0)}건·"
+            f"페이지 {applied_stats.get('pageSizes', [])})")
     send_webhook(
         session, applied_items, candidate_items, items=items,
         metric_items=metric_items,
         status=("coverage_warning"
                 if coverage_warning and not STOP_REQUESTS else None),
-        reason=CANDIDATE_COVERAGE_REASON if coverage_warning else "",
+        reason="; ".join(warning_reasons),
         removed_applied_ids=removed_applied_ids,
         applied_checked=applied_checked,
         counts={"detailCalls": detail_calls,
                 "selected": len(items),
                 "removed": len(removed_applied_ids),
                 "appliedChecked": 1 if applied_checked else 0,
+                "selectedScanned": selected_stats.get("scanned", 0),
+                "selectedUnique": selected_stats.get("unique", 0),
+                "selectedPage0Size": (
+                    selected_stats.get("pageSizes", [0])[0]
+                    if selected_stats.get("pageSizes") else 0),
+                "selectedPage1Size": (
+                    selected_stats.get("pageSizes", [0, 0])[1]
+                    if len(selected_stats.get("pageSizes", [])) > 1 else 0),
+                "selectedTruncated": 1 if selected_truncated else 0,
+                "appliedScanned": applied_stats.get("scanned", 0),
+                "appliedUnique": applied_stats.get("unique", 0),
+                "appliedPage0Size": (
+                    applied_stats.get("pageSizes", [0])[0]
+                    if applied_stats.get("pageSizes") else 0),
+                "appliedPage1Size": (
+                    applied_stats.get("pageSizes", [0, 0])[1]
+                    if len(applied_stats.get("pageSizes", [])) > 1 else 0),
+                "appliedTruncated": 1 if applied_truncated else 0,
                 **CANDIDATE_COVERAGE})
 
 

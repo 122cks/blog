@@ -76,7 +76,7 @@ function appendStatus(status, counts, reason = '') {
 
 // 옛 파서처럼 스캔 건수를 안 보내면 ok로 남지 않는다.
 let row = appendStatus('ok', {applied: 1, candidates: 0});
-assert.match(row['이상 징조'], /후보 수집 범위 경고/);
+assert.match(row['이상 징조'], /수집 범위 경고/);
 assert.match(row['비고'], /후보 스캔 건수 미기록/);
 assert.match(row['로그인 대조 결과'], /신청 1건 대조/);
 
@@ -128,4 +128,17 @@ ctx.parserRecomputeCandidateDerived_(
 assert.strictEqual(candidateRow[col['추천 여부']], '조건밖 추천');
 assert.match(candidateRow[col['추천 사유']], /신청 400명 이상/);
 
-console.log('apps script coverage guard: 4 passed');
+// 선정/신청 목록 상한 도달도 ok로 숨기지 않고 스캔 범위를 기록한다.
+row = appendStatus('ok', {
+  applied: 10, selected: 10, candidates: 3, candidateMain: 1,
+  candidateScanned: 96, candidatePage0Size: 96, candidatePage1Size: 0,
+  selectedScanned: 100, selectedPage0Size: 50, selectedPage1Size: 50,
+  selectedTruncated: 1,
+  appliedScanned: 100, appliedPage0Size: 50, appliedPage1Size: 50,
+  appliedTruncated: 1
+});
+assert.match(row['이상 징조'], /선정 목록 수집 상한 도달/);
+assert.match(row['이상 징조'], /신청 목록 수집 상한 도달/);
+assert.match(row['비고'], /선정 스캔 100건\(페이지 50\+50\), 신청 스캔 100건\(페이지 50\+50\)/);
+
+console.log('apps script coverage guard: 5 passed');

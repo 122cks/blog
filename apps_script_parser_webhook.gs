@@ -1632,7 +1632,7 @@ function appendParserStatus_(ss, st, candidateResult) {
     not_found: '신청 목록 주소 확인 불가',
     config_missing: '설정 누락(비밀값 미설정/빈값)',
     skipped_window: '예약 실행 창 벗어나 스킵',
-    coverage_warning: '후보 수집 범위 경고',
+    coverage_warning: '수집 범위 경고',
     stopped: '중단',
     error: '오류'
   };
@@ -1655,9 +1655,19 @@ function appendParserStatus_(ss, st, candidateResult) {
     if (counts.candidateCoverageWarning) {
       coverageNotes.push('파서 수집 범위 경고 표시');
     }
+    if (counts.selectedTruncated) {
+      coverageNotes.push('선정 목록 수집 상한 도달(스캔 ' +
+        (counts.selectedScanned != null ? counts.selectedScanned : '?') +
+        '건)');
+    }
+    if (counts.appliedTruncated) {
+      coverageNotes.push('신청 목록 수집 상한 도달(스캔 ' +
+        (counts.appliedScanned != null ? counts.appliedScanned : '?') +
+        '건)');
+    }
     if (coverageNotes.length) {
       status = 'coverage_warning';
-      if (!reason) reason = '후보 수집 범위 경고: ' + coverageNotes.join('; ');
+      if (!reason) reason = '수집 범위 경고: ' + coverageNotes.join('; ');
     }
   }
   var anomaly = anomalyLabels[status] || status;
@@ -1667,7 +1677,7 @@ function appendParserStatus_(ss, st, candidateResult) {
   if (status === 'ok' || status === 'coverage_warning') {
     loginResult = '신청 ' + (counts.applied != null ? counts.applied : '?') + '건 대조';
     if (counts.authState) loginResult += ' (인증 ' + counts.authState + ')';
-    if (status === 'coverage_warning') loginResult += ' / 후보 수집 범위 경고';
+    if (status === 'coverage_warning') loginResult += ' / 수집 범위 경고';
   } else if (status === 'auth_expired') {
     loginResult = '대조 불가(인증 만료 추정)';
   } else if (status === 'config_missing') {
@@ -1689,6 +1699,21 @@ function appendParserStatus_(ss, st, candidateResult) {
   if (counts.detailCalls != null) noteParts.push('상세 ' + counts.detailCalls + '회');
   if (counts.searchCalls != null) noteParts.push('검색 ' + counts.searchCalls + '회');
   if (counts.selected != null) noteParts.push('선정 ' + counts.selected + '건');
+  if (counts.selectedScanned != null || counts.appliedScanned != null) {
+    noteParts.push('선정 스캔 ' +
+      (counts.selectedScanned != null ? counts.selectedScanned : '?') +
+      '건(페이지 ' +
+      (counts.selectedPage0Size != null ? counts.selectedPage0Size : '?') +
+      '+' +
+      (counts.selectedPage1Size != null ? counts.selectedPage1Size : '?') +
+      '), 신청 스캔 ' +
+      (counts.appliedScanned != null ? counts.appliedScanned : '?') +
+      '건(페이지 ' +
+      (counts.appliedPage0Size != null ? counts.appliedPage0Size : '?') +
+      '+' +
+      (counts.appliedPage1Size != null ? counts.appliedPage1Size : '?') +
+      ')');
+  }
   if (counts.removed != null) noteParts.push('삭제 ' + counts.removed + '건');
   if (counts.candidateScanned != null) {
     var coverageText = '후보 스캔 ' + counts.candidateScanned + '건';

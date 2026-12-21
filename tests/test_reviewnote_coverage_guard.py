@@ -193,3 +193,77 @@ class ReviewnoteCoverageGuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewnoteSelectedSyncTest(unittest.TestCase):
+    def setUp(self):
+        parser.STOP_REQUESTS = False
+        parser.STOP_KIND = ""
+        parser.STOP_REASON = ""
+
+    def test_selected_status_variants_are_not_dropped(self):
+        for status in ("APPROVED", "approved", "SELECTED", "selected",
+                       "REVIEW", "선정", "당첨"):
+            campaign = {"id": 1, "title": "인라이크",
+                        "applies": [{"status": status}]}
+            self.assertTrue(parser.is_selected_campaign(campaign), status)
+            self.assertTrue(
+                parser.map_status_label(campaign).startswith("선정"), status)
+        self.assertFalse(parser.is_selected_campaign(
+            {"id": 2, "applies": [{"status": "PENDING"}]}))
+        self.assertFalse(parser.is_selected_campaign(
+            {"id": 3, "applies": [{"status": "REJECTED"}]}))
+
+    def test_nested_apply_status_is_preserved(self):
+        raw = {"status": "approved", "applies": [{"status": "approved"}],
+               "campaign": {"id": 10, "title": "인라이크"}}
+        normalized = parser.normalize_campaign_record(raw)
+        self.assertEqual(parser.map_status_label(normalized), "선정(체험중)")
+        self.assertTrue(parser.is_selected_campaign(normalized))
+
+    def test_selected_record_wins_over_old_applied_record(self):
+        applied = [{"id": 10, "title": "인라이크", "status": "REJECTED",
+                    "offer": "홀체험 4만원권"}]
+        selected = [{"id": 10, "title": "인라이크",
+                     "applies": [{"status": "approved"}]}]
+        merged = parser.merge_applied_and_selected(applied, selected)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(parser.map_status_label(merged[0]), "선정(체험중)")
+        self.assertEqual(merged[0]["offer"], "홀체험 4만원권")
+
+    def test_applied_pagination_adds_limit_and_records_truncation(self):
+        urls = []
+        pages = {
+            1: [{"id": i, "title": f"캠페인 {i}"} for i in range(50)],
+            2: [{"id": 100 + i, "title": f"캠페인 {100+i}"}
+                for i in range(50)],
+        }
+
+        def fake_fetch_json(_session, url):
+            urls.append(url)
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            return pages[page]
+
+        stats = {}
+        with mock.patch.object(parser, "fetch_json", fake_fetch_json), \
+                mock.patch.object(parser.time, "sleep", lambda _s: None):
+            result = parser.fetch_campaigns_paginated(
+                object(),
+                "https://www.reviewnote.co.kr/api/v2/applies/"
+                "myCampaigns?tab=all&page=1",
+                target_count=100, stats=stats)
+        self.assertEqual(len(result), 100)
+        self.assertEqual(len(urls), 2)
+        for url in urls:
+            self.assertEqual(parse_qs(urlsplit(url).query)["limit"], ["100"])
+        self.assertEqual(stats["pageSizes"], [50, 50])
+        self.assertEqual(stats["scanned"], 100)
+        self.assertEqual(stats["truncated"], 1)
+
+    def test_apps_script_records_selected_scan_coverage(self):
+        text = (ROOT / "apps_script_parser_webhook.gs").read_text(
+            encoding="utf-8")
+        for required in ("selectedScanned", "appliedScanned",
+                         "selectedTruncated", "appliedTruncated",
+                         "선정 스캔"):
+            self.assertIn(required, text)
