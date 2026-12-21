@@ -38,7 +38,8 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-APPLIED_PATH_CANDIDATES = ['/mypage.php', '/mypage', '/my/']
+# 2026-12-21 PC 크롬 확인: 마이페이지 링크 returnUrl=/happy_member.php?mode=mypage
+APPLIED_PATH_CANDIDATES = ['/happy_member.php?mode=mypage']
 SEARCH_URLS = [('맛집', '/category.php?category=829'), ('체험', '/category.php?category=832')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']([^"']*detail\.php\?number=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
