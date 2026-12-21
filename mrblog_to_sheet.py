@@ -724,10 +724,95 @@ def extract_period_end(text, labels):
                             int(last.group(2)) < int(first.group(2)):
                         y += 1
                 return _fmt_deadline_date(y, last.group(2), last.group(3))
-            if len(dates) == 1 and "마감" in label:
+            if len(dates) == 1 and ("마감" in label or re.search(
+                    r"^\s*(까지|이내)", cand[dates[0].end():dates[0].end() + 8])):
+                # '리뷰등록기간 2026-12-28까지'처럼 기간 라벨에 마감일
+                # 하나만 있는 표기. '부터'만 있는 시작일은 잡지 않는다.
                 d = dates[0]
                 return _fmt_deadline_date(d.group(1), d.group(2), d.group(3))
     return ""
+
+
+REVIEW_PERIOD_LABELS = [
+    "리뷰등록기간", "리뷰 등록 기간", "리뷰 등록 마감", "콘텐츠 등록 기간",
+    "콘텐츠 등록 마감", "리뷰기간", "리뷰 기간", "리뷰 마감", "후기 마감",
+    "후기 등록 기간", "리뷰 작성 기간", "리뷰 작성 마감", "포스팅 기간",
+    "포스팅 마감", "등록 기간", "등록 마감",
+]
+APPLY_PERIOD_LABELS = [
+    "신청기간", "신청 기간", "모집기간", "모집 기간", "신청 마감",
+    "모집 마감", "캠페인 신청",
+]
+
+
+def extract_review_deadline(text):
+    """리뷰 마감: 기간 종료일 -> 상대 표기 원문 순으로 뽑는다.
+
+    '선정 후 7일 이내'·'체험 후 7일 이내'·'상시등록' 같은 상대 표기는
+    날짜로 바꾸지 않고 원문 그대로 둔다(보고 규칙). 상대 표기는
+    리뷰/후기/등록 라벨 근처(같은 줄~다음 80자)에 있을 때만 인정해
+    신청 안내 문장의 '선정 후 개별 연락' 등을 오인하지 않는다.
+    """
+    text = text or ""
+    got = extract_period_end(text, REVIEW_PERIOD_LABELS)
+    if got:
+        return got
+    got = extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록 마감"])
+    if got:
+        return got
+    rel_re = re.compile(
+        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:후|로부터|이후)\s*\d{1,3}\s*일\s*이내"
+        r"|상시\s*등록)")
+    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅", text):
+        m = rel_re.search(text[km.start():km.start() + 120])
+        if m:
+            return re.sub(r"\s+", " ", m.group(1)).strip()
+    return ""
+
+
+def extract_experience_time(text):
+    """체험/방문 가능시간 추출. 라벨과 값이 다른 줄인 표 구조도 본다.
+
+    우선순위: 체험·방문 가능시간 > 체험/방문 시간 > 가능시간 >
+    영업·운영시간(값 앞에 '영업시간' 표시를 붙여 체험시간과 구분).
+    명시 라벨 뒤의 '확인 후 진행 필수' 같은 안내도 값으로 인정한다.
+    """
+    text = text or ""
+    lines = [l.strip() for l in text.splitlines()]
+    label_groups = [
+        (r"(?:체험|방문)\s*가능\s*시간", ""),
+        (r"(?:체험|방문)\s*시간", ""),
+        (r"가능\s*시간", ""),
+        (r"(?:영업|운영)\s*시간", "영업시간 "),
+    ]
+    other_label = re.compile(
+        r"^(제공|신청|모집|리뷰|후기|키워드|체험\s*가이드|예약|연락처|주소|"
+        r"캠페인|선정|발표)")
+    for pat, prefix in label_groups:
+        for i, line in enumerate(lines):
+            m = re.search(pat + r"\s*[:：]?", line)
+            if not m:
+                continue
+            seg = line[m.end():].strip(" :-")
+            if not (re.search(r"\d{1,2}:\d{2}", seg)
+                    or re.search(r"확인|협의|예약|매일|평일|주말", seg)):
+                # 값이 다음 줄에 있는 표 구조
+                for nxt in lines[i + 1:i + 3]:
+                    if not nxt:
+                        continue
+                    if other_label.search(nxt):
+                        break
+                    seg = nxt.strip(" :-")
+                    break
+            if seg and not other_label.search(seg) and (
+                    re.search(r"\d{1,2}:\d{2}", seg)
+                    or (not prefix and re.search(
+                        r"확인|협의|예약\s*후|매일|평일|주말", seg))):
+                return (prefix + seg[:80]).strip()
+    m = re.search(
+        r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?"
+        r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
+    return m.group(1).strip() if m else ""
 
 
 def dday_to_date(dday):
@@ -996,10 +1081,9 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
             break
         text = clean_fn(detail)
         it["benefit"] = extract_offer_detail(text, it.get("benefit", ""))
-        _m = re.search(r"(?:체험|방문)\s*가능\s*시간[^\n]*\n?\s*([^\n]{1,60})", text)
-        it["possibleTime"] = it.get("possibleTime") or (_m.group(1).strip() if _m else "")
-        it["applyEndAt"] = it.get("applyEndAt") or extract_period_end(text, ["신청기간", "신청 기간", "모집기간", "모집 기간", "신청 마감", "모집 마감"])
-        it["reviewEndAt"] = it.get("reviewEndAt") or extract_period_end(text, ["리뷰등록기간", "리뷰 등록 기간", "콘텐츠 등록 기간", "리뷰기간", "리뷰 기간", "리뷰 마감", "후기 마감"])
+        it["possibleTime"] = it.get("possibleTime") or extract_experience_time(text)
+        it["applyEndAt"] = it.get("applyEndAt") or extract_period_end(text, APPLY_PERIOD_LABELS)
+        it["reviewEndAt"] = it.get("reviewEndAt") or extract_review_deadline(text)
         it["contact"] = it.get("contact") or _contact_value(text)
         it["businessGuide"] = it.get("businessGuide") or _label_value(text, ["체험 가이드", "방문 가이드", "이용 안내"], 300)
         it["keywords"] = it.get("keywords") or _label_value(text, ["키워드"])
@@ -1179,26 +1263,11 @@ def main():
             break
         text = clean(detail)
         c["offer"] = extract_offer_detail(text, c.get("offer", ""))
-        c["experience_time"] = ""
-        # 체험/방문 가능시간 라벨이 있는 줄을 우선한다(운영시간 오인 방지)
-        for line in text.splitlines():
-            if re.search(r"(체험|방문)\s*가능\s*시간|체험\s*시간|방문\s*시간", line):
-                seg = re.sub(r"^.*?(?:체험|방문)\s*(?:가능\s*)?시간\s*[:：]?", "", line).strip()
-                if re.search(r"\d{1,2}:\d{2}", seg) or re.search(r"(매일|평일|주말|월|화|수|목|금|토|일)", seg):
-                    c["experience_time"] = seg[:80]
-                    break
-        if not c["experience_time"]:
-            m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})", text)
-            if m:
-                c["experience_time"] = m.group(1).strip()
+        c["experience_time"] = extract_experience_time(text)
         c["possibleDays"], c["impossibleDays"] = extract_days(
             text, c["experience_time"])
-        c["apply_deadline"] = extract_period_end(
-            text, ["신청기간", "신청 기간", "모집기간", "모집 기간",
-                   "신청 마감", "모집 마감", "캠페인 신청"])
-        c["review_deadline"] = extract_period_end(
-            text, ["리뷰등록기간", "리뷰 등록 기간", "콘텐츠 등록 기간",
-                   "리뷰기간", "리뷰 기간", "리뷰 마감", "후기 마감"])
+        c["apply_deadline"] = extract_period_end(text, APPLY_PERIOD_LABELS)
+        c["review_deadline"] = extract_review_deadline(text)
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {c['applicants']}명·모집 {c['recruit']}명 "
               f"{((c['applicants'] or 0) / (c['recruit'] or 1)):.1f}대1 "
@@ -1221,7 +1290,9 @@ def main():
             apply_end=(c.get("apply_deadline")
                        or extract_deadline(c["text"], ["신청 마감", "모집 마감"])
                        or dday_to_date(c.get("dday", ""))),
-            review_end=c.get("review_deadline", ""),
+            review_end=(c.get("review_deadline", "")
+                        or extract_deadline(c["text"],
+                                            ["리뷰 마감", "후기 마감"])),
             impossible_days=c.get("impossibleDays", ""),
             applied_checked=applied_checked)
         for c in ordered]
