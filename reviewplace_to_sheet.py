@@ -884,6 +884,15 @@ def clean_offer_value(v):
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
     if len(v) < 3 or v.startswith("href="):
         return ""
+    # 라벨 자체('제공 내역')·지역 bracket 잔재('서울 강서 ]')·HTML
+    # 조각은 제공이 아니다. 빈칸으로 돌려 상세 보완 우선순위에
+    # 오르게 한다(2026-12-21 디너의여왕 후보 27건 중 20건이 이런 값).
+    if re.fullmatch(r"(제공\s*(내역|내용|혜택|상품)|리뷰\s*정보|"
+                    r"체험\s*(상품|내역)|협찬\s*상품|진행\s*옵션)", v):
+        return ""
+    if re.fullmatch(r"[^\[\]]{1,20}\]", v) or \
+            re.search(r"<|>|href\s*=|type\s*=|name\s*=", v):
+        return ""
     if len(v) > 200:
         v = v[:200].rstrip() if _OFFER_GOOD.search(v) else ""
         if not v:
@@ -1320,7 +1329,22 @@ def discover_applied_path(session, page):
         path = path.split("#")[0]
         if path and path not in found:
             found.append(path)
-    return found[:4]
+    # 신청 목록일 가능성이 높은 링크를 먼저 시도한다(시도 상한은
+    # 그대로). 멤버십·포인트·프로필 같은 마이페이지 부속 링크가
+    # 상한 밖으로 실제 신청 목록을 밀어내지 않게 한다.
+    def _score(path):
+        low = path.lower()
+        score = 0
+        if any(k in low for k in ("campaign", "review", "apply",
+                                  "applied", "participat", "history",
+                                  "list")):
+            score += 2
+        if any(k in low for k in ("membership", "point", "profile",
+                                  "password", "withdraw", "coupon",
+                                  "grade", "level")):
+            score -= 2
+        return -score
+    return sorted(found, key=_score)[:4]
 
 
 def metric_due(now):
@@ -1435,23 +1459,34 @@ def main():
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
-    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
-    paths = list(APPLIED_PATH_CANDIDATES)
-    for p in discover_applied_path(session, home):
+    # 메인에서 발견한 실제 마이페이지 링크를 추측 경로보다 먼저
+    # 시도한다(총 시도 상한 6회는 그대로, 추가 접속 없음).
+    paths = discover_applied_path(session, home)
+    for p in APPLIED_PATH_CANDIDATES:
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
     page = None
     applied_cards = []
     applied_checked = False
+    applied_diag = []
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
             break
         if page is None:
+            applied_diag.append(f"{path} 응답없음/404")
             continue
         cards = parse_cards(page) if page else []
+        from urllib.parse import urlsplit as _usplit
+        _final = _usplit(LAST_FINAL_URL or "").path or "?"
+        _text = clean(page)
+        applied_diag.append(
+            f"{path}→{_final} 카드={len(cards)} "
+            f"제목표식={'있음' if any(m in _text for m in APPLIED_STRONG_MARKERS) else '없음'} "
+            f"내비={'있음' if any(m in _text for m in ('마이페이지', '로그아웃')) else '없음'} "
+            f"html={len(page)}자")
         if applied_page_evidence(page, cards, path):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
@@ -1608,7 +1643,7 @@ def main():
                  applied_checked=applied_checked,
                  metric_items=metric_items,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가: " + "; ".join(applied_diag),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),

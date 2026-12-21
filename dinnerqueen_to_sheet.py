@@ -617,7 +617,10 @@ def card_dict(link, cid, inner):
         if name and name[:20] in line:
             cands = [nxt for nxt in lines[i + 1:i + 7]
                      if not re.search(r"신청|마감|남음|Only", nxt)
-                     and len(nxt) >= 4]
+                     and len(nxt) >= 4
+                     and not re.fullmatch(
+                         r"(제공\s*(내역|내용|혜택|상품)|리뷰\s*정보|"
+                         r"[^\[\]]{1,20}\])", nxt.strip())]
             for nxt in cands:
                 if re.search(r"\d[\d,]*\s*(원|만원)|세트|이용권|식사권|"
                              r"인분|코스|무료|제공", nxt):
@@ -819,6 +822,15 @@ def clean_offer_value(v):
     """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
     if len(v) < 3 or v.startswith("href="):
+        return ""
+    # 라벨 자체('제공 내역')·지역 bracket 잔재('서울 강서 ]')·HTML
+    # 조각은 제공이 아니다. 빈칸으로 돌려 상세 보완 우선순위에
+    # 오르게 한다(2026-12-21 디너의여왕 후보 27건 중 20건이 이런 값).
+    if re.fullmatch(r"(제공\s*(내역|내용|혜택|상품)|리뷰\s*정보|"
+                    r"체험\s*(상품|내역)|협찬\s*상품|진행\s*옵션)", v):
+        return ""
+    if re.fullmatch(r"[^\[\]]{1,20}\]", v) or \
+            re.search(r"<|>|href\s*=|type\s*=|name\s*=", v):
         return ""
     if len(v) > 200:
         v = v[:200].rstrip() if _OFFER_GOOD.search(v) else ""
@@ -1343,15 +1355,28 @@ def main():
     page = None
     applied_cards = []
     applied_checked = False
+    applied_diag = []
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
             break
         if page is None:
+            applied_diag.append(f"{path} 응답없음/404")
             continue
         cards = parse_applied_cards(page) if page else []
         summary = applied_summary_counts(page) if page else {}
+        # 다음 검증용 진단만 기록한다(추가 접속 없음, 확정 기준 불변):
+        # 최종 경로·요약 건수·표식 카드 수·로그인 문구·HTML 길이.
+        from urllib.parse import urlsplit as _usplit
+        _final = _usplit(LAST_FINAL_URL or "").path or "?"
+        _text = clean(page)
+        applied_diag.append(
+            f"{path}→{_final} 요약 신청={summary.get('applied')} "
+            f"선정={summary.get('selected')} 리뷰={summary.get('reviewed')} "
+            f"표식카드={len(cards)} "
+            f"로그인문구={'있음' if '로그아웃' in _text else '없음'} "
+            f"html={len(page)}자")
         if applied_page_evidence(page, cards):
             print(f"신청 목록 확정: {path} (신청 {summary.get('applied')}건·"
                   f"선정 {summary.get('selected')}건·추출 {len(cards)}건 일치)",
@@ -1510,7 +1535,12 @@ def main():
                  applied_checked=applied_checked,
                  metric_items=metric_items,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=(_applied_status_reason(status_counts, applied_items)
+                         if applied_checked else
+                         "신청 목록 경로 확인 불가: "
+                         + "; ".join(applied_diag))
+                        + f" / 후보 제공 빈칸 "
+                          f"{sum(1 for c in ordered if not clean_offer_value(c.get('offer', '')))}/{len(ordered)}건",
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),

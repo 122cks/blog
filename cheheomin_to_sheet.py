@@ -610,6 +610,19 @@ def parse_cards(page):
     return list(by_id.values())
 
 
+def _decode_escapes(text):
+    """RSC/JSON 페이로드의 \\uXXXX·\\/·\\\" 이스케이프를 푼다.
+
+    Next.js 마이페이지는 제목·상태 문구가 스크립트 페이로드에만
+    이스케이프돼 있어, 풀지 않으면 신청 목록 근거와 명시 상태
+    표식을 못 읽는다. 이미 받은 HTML만 변환한다(추가 접속 없음).
+    """
+    t = text or ""
+    t = re.sub(r"\\u([0-9a-fA-F]{4})",
+               lambda m: chr(int(m.group(1), 16)), t)
+    return t.replace("\\/", "/").replace('\\"', '"')
+
+
 def parse_applied_fallback(page):
     """마이페이지가 Next.js 렌더링이라 href 카드가 없을 때의 보완 추출.
 
@@ -617,20 +630,18 @@ def parse_applied_fallback(page):
     캠페인 ID·제목을 찾는다. 추가 접속 없이 이미 받은 HTML만 쓴다.
     (2026-12-20: 신청 1건인데 카드 0건으로 잡힌 문제)
     """
-    texts = [page or ""]
+    # 디코딩본을 먼저 본다: 원본 이스케이프 카드가 먼저 잡히면
+    # 같은 ID의 디코딩 카드(제목·상태 표식 있음)가 중복으로 버려진다.
+    texts = [_decode_escapes(page or ""), page or ""]
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
                   page or "", re.S)
     if m:
-        texts.append(m.group(1))
-    # RSC 페이로드는 \" 이스케이프된 JSON 문자열로 들어온다.
-    try:
-        texts.append(json.loads('"' + (page or "").replace('"', '\\"') + '"')
-                     if False else (page or "").replace('\\"', '"')
-                     .replace("\\/", "/"))
-    except Exception:
-        pass
+        texts.append(_decode_escapes(m.group(1)))
     out, seen = [], set()
     for text in texts:
+        # 스크립트 태그만 벗긴다: 내용을 남기지 않으면 card_dict의
+        # clean()이 RSC 페이로드 전체를 지워 제목·상태가 빈 값이 된다.
+        text = re.sub(r"</?script\b[^>]*>", " ", text)
         for mm in re.finditer(r"/campaign/(visit|delivery|takeout|press|etc)/(\d+)", text):
             cid = mm.group(2)
             if cid in seen:
@@ -892,7 +903,9 @@ def applied_page_evidence(page, cards, requested_path=""):
     인정한다. 메인으로 떨어진 공개 카드 페이지는 최종 경로가
     '/'라 (3)에 걸리지 않아 디너의여왕 가짜 신청 사고를 막는다.
     """
-    text = clean(page or "")
+    # 스크립트 페이로드에만 있는 제목·내비 문구도 근거로 읽되,
+    # 로그인 페이지로 떨어진 경우는 아래에서 근거로 인정하지 않는다.
+    text = clean(page or "") + "\n" + _decode_escapes(page or "")
     from urllib.parse import urlsplit as _us
     final_path = _us(globals().get("LAST_FINAL_URL") or "").path.lower()
     req_path = _us(requested_path or "").path.lower()
@@ -904,6 +917,8 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
                 "참여내역", "참여 내역", "신청한 내역", "체험내역",
                 "진행중인 체험", "진행 중인 체험")
+    if "login" in final_path:
+        return False
     if not main_redirect and any(m in text for m in specific):
         return True
     if cards and any(_explicit_status(c.get("text") or "")
@@ -1218,15 +1233,26 @@ def main():
     page = None
     applied_cards = []
     applied_checked = False
+    applied_diag = []
     for path in APPLIED_PATH_CANDIDATES:
         page = fetch(session, BASE_URL + path, f"신청 목록({path})", allow_404=True)
         if STOP:
             break
         if page is None:
+            applied_diag.append(f"{path} 응답없음/404")
             continue
         cards = parse_cards(page)
         if not cards:
             cards = parse_applied_fallback(page)
+        from urllib.parse import urlsplit as _usplit
+        _final = _usplit(LAST_FINAL_URL or "").path or "?"
+        _decoded = _decode_escapes(page)
+        applied_diag.append(
+            f"{path}→{_final} 카드={len(cards)} "
+            f"제목표식={'있음' if any(m in _decoded for m in ('신청한 캠페인', '신청현황', '참여내역')) else '없음'} "
+            f"내비={'있음' if any(m in _decoded for m in ('마이페이지', '로그아웃')) else '없음'} "
+            f"RSC={'있음' if '__next_f' in page or '__NEXT_DATA__' in page else '없음'} "
+            f"html={len(page)}자")
         if applied_page_evidence(page, cards, path):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건, "
                   "신청 목록 근거 확인)", flush=True)
@@ -1415,7 +1441,7 @@ def main():
                  status=None if applied_verified else "applied_unverified",
                  reason=_applied_status_reason(status_counts, applied_items) if applied_verified else
                  "신청 목록 근거 확인 불가: 실제 0건인지 렌더링 누락인지 "
-                 "구분 불가, 신청목록 확인불가",
+                 "구분 불가, 신청목록 확인불가: " + "; ".join(applied_diag),
                  metric_items=metric_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
