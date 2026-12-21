@@ -436,6 +436,11 @@ function parserMergeCandidateRow_(row, col, item) {
   set('업체명', parserCleanName_(item.storeName));
   set('지역', parserText_(item.region));
   set('제공', parserCleanOffer_(item.benefit));
+  // 기존 제공 셀이 CSS 클래스 토큰 등 명백한 쓰레기면 비운다
+  // (빈 값 병합으로는 기존 오염이 지워지지 않음, 폴트버거 사례).
+  if ('제공' in col && parserIsOfferGarbage_(parserText_(row[col['제공']]))) {
+    if (row[col['제공']] !== '') { row[col['제공']] = ''; changed.push(col['제공']); }
+  }
   set('신청자수', applicants);
   set('모집인원', recruit);
   set('경쟁률', ratio === '' ? '' : Number(ratio).toFixed(1) + ':1');
@@ -1101,6 +1106,8 @@ function parserCleanLink_(v) {
 function parserCleanOffer_(v) {
   var s = parserStripHtml_(v);
   if (!s || s.indexOf('href=') === 0 || parserIsPlaceholder_(s)) return '';
+  // CSS 클래스 토큰 잔재('qz-collapse' 등)는 제공이 아니다.
+  if (/^[a-z][a-z0-9_-]*$/.test(s)) return '';
   var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권|\d+인/.test(s);
   // 짧아도 '2인' 같은 실제 제공은 살리고, 안내문 패턴만 쓰레기로 본다.
   if (s.length < 3 && !good) return '';
@@ -1112,7 +1119,7 @@ function parserCleanOffer_(v) {
 // 명백한 안내문 쓰레기인지(기존 셀을 지울 때 쓰는 엄격한 기준).
 function parserIsOfferGarbage_(v) {
   var s = parserText_(v);
-  return /^href=/.test(s) ||
+  return /^href=/.test(s) || /^[a-z][a-z0-9_-]*$/.test(s) ||
     /확인하시어|환불해야|신청해주시기|유의사항을 확인/.test(s);
 }
 

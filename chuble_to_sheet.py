@@ -338,6 +338,9 @@ def _sanitize_name(raw, limit=80):
     s = re.sub(r"\s+", " ", s).strip(" \t\r\n\"'>")
     if len(s) < 2 or _is_broken_name(s):
         return ""
+    if re.match(r"(체험\s*상품|제공\s*(내역|내용|혜택|상품)|협찬\s*상품|"
+                r"진행\s*옵션|리뷰\s*정보)\s*[:：]", s):
+        return ""  # '체험상품 : ...' 라벨 줄은 업체명이 아니다(9331)
     if s in ("블로그", "방문형", "배송형", "기자단", "인스타", "릴스",
              "클립", "유튜브", "맛집", "카페", "뷰티", "생활", "제품",
              "서비스", "신청하기", "모집", "마감"):
@@ -686,6 +689,10 @@ def card_dict(link, cid, inner):
     raw_name = re.split(r"\s+D-?Day\b|\s+\d+명\s*신청|\s+신청\s*\d|\s+\[\d[\d,]*원|\s+(?:블로그|방문형|배송형|기자단|인스타|릴스|클립)\b", raw_name)[0].strip()
     # 깨진 HTML이 섞인 업체명은 정제해 복구하고, 복구 불가면
     # 빈 값으로 두어 아래 줄 탐색·후보 제외(fail-closed)로 넘긴다.
+    _label_m = re.match(
+        r"(체험\s*상품|제공\s*(내역|내용|혜택|상품)|협찬\s*상품|"
+        r"진행\s*옵션|리뷰\s*정보)\s*[:：]\s*(.+)", raw_name)
+    label_offer = _label_m.group(3).strip() if _label_m else ""
     name = _sanitize_name(raw_name)
     # 원문에 이스케이프된 태그 엔티티가 있었으면 깨진 업체명을
     # 복구한 카드로 표시한다(기존 깨진 행 교체 신호에 사용).
@@ -734,6 +741,18 @@ def card_dict(link, cid, inner):
                 continue  # RSC/JSON 키 조각은 업체명이 아니다
             if any(line.startswith(s) or line == s for s in skip):
                 continue
+            if re.match(r"(체험\s*상품|제공\s*(내역|내용|혜택|상품)|"
+                        r"협찬\s*상품|진행\s*옵션|리뷰\s*정보)\s*[:：]",
+                        line):
+                continue  # 라벨 줄은 제공이지 업체명이 아니다
+            if re.search(r"리뷰\s*작성|작성\s*필수|방문자리뷰|"
+                         r"^\d+\.\s", line):
+                continue  # 가이드 문구는 업체명이 아니다
+            if re.fullmatch(r"(평일|주말|매일|월|화|수|목|금|토|일)?"
+                            r"[\s~\-·,/월화수목금토일]*"
+                            r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2}",
+                            line):
+                continue  # 체험시간 줄은 업체명이 아니다
             if "·" in line and len(line) <= 20:
                 region = region or _sanitize_name(line)
                 continue
@@ -787,10 +806,13 @@ def card_dict(link, cid, inner):
                 inner)
             if _rm2:
                 recruit = int(_rm2.group(1).replace(",", ""))
-    # 제공 내역: 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄
-    offer = ""
+    # 제공 내역: '체험상품 : ...' 라벨 내용이 있으면 그것이 제공이다.
+    # 없으면 제목 다음 줄들 중 신청/마감 표기가 아닌 첫 줄.
+    offer = label_offer
     lines = text.splitlines()
     for i, line in enumerate(lines):
+        if offer:
+            break
         if name and name[:20] in line:
             for nxt in lines[i + 1:i + 4]:
                 if not re.search(r"신청|마감|남음|Only|블로그|방문형|"
@@ -1021,7 +1043,9 @@ def extract_period_end(text, labels):
 
 # --- 빈칸 보완 추출 (2026-12-20 개선3) ---
 _OFFER_GARBAGE = ("확인하시어", "환불해야", "신청해주시기", "유의사항",
-                  "키워드", "해시태그", "블로그 작성", "사진", "지도 삽입")
+                  "키워드", "해시태그", "블로그 작성", "사진 필수", "사진 등록",
+                  "지도 삽입",
+                  "리뷰 작성", "작성 필수", "방문자리뷰")
 _OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|"
                          r"인분|코스|무료|제공|상품권|금액권|자유이용")
 
@@ -1029,6 +1053,9 @@ _OFFER_GOOD = re.compile(r"\d[\d,]*\s*(원|만원)|식사권|이용권|체험권
 def clean_offer_value(v):
     """제공으로 보기 어려운 문장(안내문·키워드 나열)은 버린다."""
     v = re.sub(r"\s+", " ", str(v or "")).strip(" :-/")
+    # '체험상품 : 증명사진 택1'처럼 라벨이 붙은 제공은 라벨만 뗀다.
+    v = re.sub(r"^(체험\s*상품|제공\s*(내역|내용|혜택|상품)|협찬\s*상품|"
+               r"진행\s*옵션|리뷰\s*정보)\s*[:：]\s*", "", v)
     if len(v) < 3 or v.startswith("href="):
         return ""
     if len(v) > 200:

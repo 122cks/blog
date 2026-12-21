@@ -1244,6 +1244,42 @@ def applied_evidence_diag(page, cards, requested_path=""):
     }
 
 
+def applied_diag_reason(diags):
+    """신청 목록 대조 불가 사유를 mode/표식 기준으로 구분해 적는다.
+
+    기존에는 '신청 목록 경로 확인 불가'로 뭉개져 시트만으로는
+    (a) mode=login 튕김(인증) (b) 마이페이지 랜딩에 신청 표식·
+    빈목록 문구 없음 (c) 내비 표식 자체 없음 중 무엇인지 알 수
+    없었다(2026-12-22 어디야 진단). 비밀값 없이 최종 경로·mode·
+    카드 수·표식 유무만 남긴다.
+    """
+    if not diags:
+        return "신청목록 대조 불가(시도 경로 없음·링크 발견 실패)"
+    parts = []
+    for d in diags[:3]:
+        if d.get("http") == 404:
+            parts.append(f"{d.get('req_path') or '?'} 404")
+            continue
+        marks = []
+        if d.get("specific"):
+            marks.append("제목표식 있음")
+        if d.get("nav"):
+            marks.append("내비표식 있음")
+        if d.get("empty"):
+            marks.append("빈목록 문구 있음")
+        if not marks:
+            marks.append("신청·내비·빈목록 표식 없음")
+        login = "·로그인화면" if (d.get("login_url")
+                                  or d.get("login_page")) else ""
+        parts.append(
+            f"최종 {d.get('final_path') or '?'}"
+            f"?mode={d.get('final_mode') or '-'}"
+            f"(요청 mode={d.get('req_mode') or '-'}) "
+            f"카드 {d.get('cards', 0)}·본문 {d.get('text_len', 0)}자·"
+            + "·".join(marks) + login)
+    return "신청목록 대조 불가(" + " / ".join(parts) + ")"
+
+
 def applied_page_evidence(page, cards, requested_path=""):
     """신청 목록 페이지라는 근거가 있으면 True. 근거가 약하면 False.
 
@@ -1480,6 +1516,7 @@ def main():
     page = None
     applied_cards = []
     applied_checked = False
+    applied_diags = []
     tried = 0
     queue = list(paths)
     while queue and tried < 6:
@@ -1490,6 +1527,7 @@ def main():
         if STOP:
             break
         if page is None:
+            applied_diags.append({"http": 404, "req_path": path})
             continue
         cards = parse_cards(page) if page else []
         if _looks_like_login_page(page):
@@ -1507,6 +1545,7 @@ def main():
             applied_checked = True
             break
         diag = applied_evidence_diag(page, cards, path)
+        applied_diags.append(diag)
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"(카드 {len(cards)}건, 최종 {diag['final_path']}"
               f"?mode={diag['final_mode'] or '-'}, 본문 {diag['text_len']}자, "
@@ -1663,7 +1702,7 @@ def main():
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else "신청 목록 경로 확인 불가",
+                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else applied_diag_reason(applied_diags),
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),

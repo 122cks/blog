@@ -334,16 +334,39 @@ def _candidate_card_values(c):
     return experience_time, review_deadline
 
 
-def _candidate_detail_sort_key(c):
-    """상세 배분 순서: 체험시간·리뷰 마감 빈칸 많은 후보 먼저.
+def _candidate_blank_count(c):
+    """카드 단계 빈칸 수(체험시간·리뷰 마감·제공·신청 마감).
 
-    카드에 두 값이 다 있는 후보는 상세 없이도 보고할 수 있어 뒤로
+    제공·신청 마감 빈칸도 상세로 채울 수 있어 배분 우선순위에
+    함께 센다(신규 후보 제공 빈칸이 시간 빈칸보다 뒤로 밀려
+    상한 밖으로 나가는 경우 방지, 2026-12-22).
+    """
+    experience_time, review_deadline = _candidate_card_values(c)
+    offer = c.get("offer") or ""
+    if "clean_offer_value" in globals():
+        offer = globals()["clean_offer_value"](offer)
+    apply_deadline = (c.get("apply_deadline") or c.get("applyEndAt")
+                      or extract_deadline(c.get("text") or "",
+                                          ["신청 마감", "모집 마감"])
+                      or (dday_to_date(c.get("dday", ""))
+                          if "dday_to_date" in globals() else ""))
+    return ((0 if experience_time else 1)
+            + (0 if review_deadline else 1)
+            + (0 if offer else 1)
+            + (0 if apply_deadline else 1))
+
+
+def _candidate_detail_sort_key(c):
+    """상세 배분 순서: 빈칸 많은 후보 먼저, 마감 임박·경쟁률 순.
+
+    카드에 값이 다 있는 후보는 상세 없이도 보고할 수 있어 뒤로
     미루고, 빈칸 후보끼리는 신청 마감이 임박한 순(D-day 오름차순),
     그다음 경쟁률 높은 순으로 채운다. 동남집처럼 마감 당일인데
     경쟁률만으로 뒤로 밀려 빈칸으로 남는 경우를 막기 위함이다.
+    만료(마감 경과) 후보는 후보 수집 단계에서 제외되므로 상세
+    슬롯을 쓰지 않는다.
     """
-    experience_time, review_deadline = _candidate_card_values(c)
-    blanks = (0 if experience_time else 1) + (0 if review_deadline else 1)
+    blanks = _candidate_blank_count(c)
     dday = _card_dday_days(f"{c.get('dday', '')} {c.get('text', '')}")
     ratio = (c.get("applicants") or 0) / (c.get("recruit") or 1)
     return (-blanks, dday, -ratio)
@@ -1289,7 +1312,7 @@ def main():
     detail_order = sorted(ordered, key=_candidate_detail_sort_key)
     for rank, c in enumerate(detail_order, 1):
         _exp, _rev = _candidate_card_values(c)
-        _blanks = (0 if _exp else 1) + (0 if _rev else 1)
+        _blanks = _candidate_blank_count(c)
         print(f"상세 배분 {rank}순위 id={c['campaignId']} {c['name'][:30]} "
               f"빈칸 {_blanks}개(체험시간={'있음' if _exp else '빈칸'}·"
               f"리뷰마감={'있음' if _rev else '빈칸'}) "

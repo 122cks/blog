@@ -948,6 +948,8 @@ def card_dict(link, cid, inner):
         r"상품권|금액권|자유이용")
     def _offer_cand(nxt):
         return (len(nxt) >= 4
+                # CSS 클래스 토큰 잔재(qz-collapse 등)는 제공 후보 아님
+                and not re.fullmatch(r"[a-z][a-z0-9_-]*", nxt.strip())
                 and not re.search(r"신청|마감|남음|Only|모집", nxt)
                 and not re.fullmatch(
                     r"(제공\s*(내역|내용|혜택|상품)|리뷰\s*정보|"
@@ -1170,6 +1172,14 @@ def clean_offer_value(v):
             r"\d|원|인분|세트|코스", _bm.group(1)):
         v = _bm.group(2).strip(" :-/")
     if len(v) < 3 or v.startswith("href="):
+        return ""
+    # CSS 클래스 토큰 잔재('qz-collapse' 등, 2026-12-22 폴트버거
+    # 제공 오염)는 제공이 아니다. 한글·금액 없이 영문 소문자
+    # 식별자만으로 된 값과 qz- 접두 토큰을 버려 빈칸으로 돌린다
+    # (상세 보완 우선순위에 오르고, 라벨 뒤 실제 제공 줄을 막지 않음).
+    if re.fullmatch(r"[a-z][a-z0-9_-]*", v) or \
+            re.search(r"(^|\s)qz-[a-z0-9_-]+(\s|$)", v) and \
+            not _OFFER_GOOD.search(v):
         return ""
     # 라벨 자체('제공 내역')·지역 bracket 잔재('서울 강서 ]')·HTML
     # 조각은 제공이 아니다. 빈칸으로 돌려 상세 보완 우선순위에
