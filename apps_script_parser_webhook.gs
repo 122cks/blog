@@ -747,7 +747,8 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
 // 최종 행 값으로 파생 열을 재계산한다. parserHint는 파서가 보낸
 // '추천(...)'/'후보' 표시(없으면 기존 행의 추천 표시에서 복원).
 // 추천 기준: 포함지역 경쟁률 5:1 이상 또는 신청 300명 이상 = 본리스트,
-// 포함지역 3:1~5:1 또는 수도권(제외지역 제외) 20:1 이상 = 조건밖 추천.
+// 포함지역 3:1~5:1 또는 수도권(제외지역 제외) 20:1 이상·신청 400명 이상
+// = 조건밖 추천.
 // 신청함·만료·제외지역·시간 부적합은 추천에서 분리해 제외로 표시한다.
 function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var changed = [];
@@ -903,10 +904,15 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     recommend = '조건밖 추천';
     reason = '포함지역(' + region.token + ') 3:1~5:1, ' + ratioText +
       ', ' + timeClass.reason;
-  } else if (region.kind === '수도권' && cr.ratio !== '' && cr.ratio >= 20) {
+  } else if (region.kind === '수도권' &&
+             ((cr.ratio !== '' && cr.ratio >= 20) ||
+              (cr.applicants !== '' && cr.applicants >= 400))) {
     recommend = '조건밖 추천';
-    reason = '수도권(' + region.token + ') 20:1 이상, ' + ratioText +
-      ', ' + timeClass.reason;
+    reason = '수도권(' + region.token + ') ' +
+      (cr.applicants !== '' && cr.applicants >= 400
+        ? '신청 400명 이상' : '20:1 이상') + ', ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '') + ', ' +
+      timeClass.reason;
   } else if (parserHint === '추천(플랫폼별 최소 1건)' &&
              (region.kind === '포함' || region.kind === '수도권')) {
     recommend = '조건밖 추천';
@@ -932,8 +938,9 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
       reason += ' / 신청 마감 ' + applyIso + ' (D-' + dday + ')';
     }
   }
-  if (parserHint === '후보' && recommend.indexOf('추천') < 0 &&
-      recommend.indexOf('제외') !== 0) {
+  if (((parserHint === '후보' || parserHint.indexOf('추천') === 0) &&
+       recommend.indexOf('추천') < 0 &&
+       recommend.indexOf('제외') !== 0)) {
     reason += ' / 파서 후보 표시와 시트 기준 불일치';
   }
   if (caveats.length && recommend.indexOf('제외') !== 0) {
@@ -1625,16 +1632,42 @@ function appendParserStatus_(ss, st, candidateResult) {
     not_found: '신청 목록 주소 확인 불가',
     config_missing: '설정 누락(비밀값 미설정/빈값)',
     skipped_window: '예약 실행 창 벗어나 스킵',
+    coverage_warning: '후보 수집 범위 경고',
     stopped: '중단',
     error: '오류'
   };
+  // 2차 방어: 파서가 경고를 못 붙였어도 리뷰노트 스캔 범위가 줄었거나
+  // 스캔 건수 자체가 기록되지 않았으면 정상 ok로 남기지 않는다.
+  var coverageNotes = [];
+  if (platform === '리뷰노트' && status === 'ok') {
+    if (counts.candidateScanned == null) {
+      coverageNotes.push('후보 스캔 건수 미기록(수집 범위 확인 불가)');
+    } else if (counts.candidateScanned <= 32) {
+      coverageNotes.push('후보 스캔 ' + counts.candidateScanned +
+        '건으로 수집 범위 축소 의심');
+    }
+    if (counts.candidatePage0Size != null &&
+        counts.candidatePage0Size > 0 &&
+        counts.candidatePage0Size <= 16) {
+      coverageNotes.push('후보 목록 페이지당 ' +
+        counts.candidatePage0Size + '건만 반환(limit 미적용 의심)');
+    }
+    if (counts.candidateCoverageWarning) {
+      coverageNotes.push('파서 수집 범위 경고 표시');
+    }
+    if (coverageNotes.length) {
+      status = 'coverage_warning';
+      if (!reason) reason = '후보 수집 범위 경고: ' + coverageNotes.join('; ');
+    }
+  }
   var anomaly = anomalyLabels[status] || status;
   if (status !== 'ok' && reason) anomaly += ': ' + reason;
 
   var loginResult;
-  if (status === 'ok') {
+  if (status === 'ok' || status === 'coverage_warning') {
     loginResult = '신청 ' + (counts.applied != null ? counts.applied : '?') + '건 대조';
     if (counts.authState) loginResult += ' (인증 ' + counts.authState + ')';
+    if (status === 'coverage_warning') loginResult += ' / 후보 수집 범위 경고';
   } else if (status === 'auth_expired') {
     loginResult = '대조 불가(인증 만료 추정)';
   } else if (status === 'config_missing') {
@@ -1657,6 +1690,36 @@ function appendParserStatus_(ss, st, candidateResult) {
   if (counts.searchCalls != null) noteParts.push('검색 ' + counts.searchCalls + '회');
   if (counts.selected != null) noteParts.push('선정 ' + counts.selected + '건');
   if (counts.removed != null) noteParts.push('삭제 ' + counts.removed + '건');
+  if (counts.candidateScanned != null) {
+    var coverageText = '후보 스캔 ' + counts.candidateScanned + '건';
+    if (counts.candidatePage0Size != null ||
+        counts.candidatePage1Size != null) {
+      coverageText += '(페이지 ' +
+        (counts.candidatePage0Size != null ? counts.candidatePage0Size : '?') +
+        '+' +
+        (counts.candidatePage1Size != null ? counts.candidatePage1Size : '?') +
+        ')';
+    }
+    if (counts.candidateIncludedRegionScanned != null) {
+      coverageText += ', 포함지역 ' +
+        counts.candidateIncludedRegionScanned + '건';
+    }
+    if (counts.candidateMain != null) {
+      coverageText += ', 본후보 ' + counts.candidateMain + '건';
+    }
+    if (counts.candidateRecommendation != null) {
+      coverageText += ', 추천 ' + counts.candidateRecommendation + '건';
+    }
+    if (counts.candidateApplicants400 != null) {
+      coverageText += ', 신청400+ ' + counts.candidateApplicants400 + '건';
+    }
+    if (counts.candidateTotalAvailable) {
+      coverageText += ', 전체 ' + counts.candidateTotalAvailable + '건';
+    }
+    noteParts.push(coverageText);
+  } else if (platform === '리뷰노트') {
+    noteParts.push('후보 스캔 건수 미기록');
+  }
   noteParts.push('후보 반영 추가 ' + candidateResult.candidateAdded +
                  '·갱신 ' + candidateResult.candidateUpdated +
                  '·건너뜀 ' + candidateResult.candidateSkipped);
@@ -1674,9 +1737,12 @@ function appendParserStatus_(ss, st, candidateResult) {
     '플랫폼': platform,
     '접속 방법': 'GitHub Actions 파싱',
     '로그인 대조 결과': loginResult,
-    '후보 수': counts.candidates != null ? counts.candidates : '',
+    // 후보 수 열은 본 리스트 수다. 추천까지 섞인 candidates를 쓰지 않는다.
+    '후보 수': counts.candidateMain != null ? counts.candidateMain
+      : (counts.candidates != null ? counts.candidates : ''),
     '이상 징조': anomaly,
-    '시도 주소(실패 시)': status === 'ok' ? '' : attemptUrl,
+    '시도 주소(실패 시)': (status === 'ok' ||
+      status === 'coverage_warning') ? '' : attemptUrl,
     '비고': noteParts.join(' / ')
   };
 

@@ -34,9 +34,14 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 표시한다. 실패하면 그 회차
 # 전부 중단·재시도 없음(fetch_json의 중단 규칙 그대로).
 # 기준: 포함 지역(서울 강서·영등포, 부천, 김포·고양, 인천 제외구 제외)
-# 경쟁률 5:1 이상 또는 신청 300명 이상. 지역 밖이어도 서울·경기·인천
-# 안에서 경쟁률 20:1 이상이면 추천 후보로 포함해 표시한다.
+# 경쟁률 5:1 이상 또는 신청 300명 이상은 본 후보, 포함 지역 3:1~5:1은
+# 조건밖 추천으로 함께 수집한다. 지역 밖이어도 서울·경기·인천 안에서
+# 경쟁률 20:1 이상 또는 신청 400명 이상이면 추천 후보로 포함해 표시한다.
 # 제외 지역(종로·용산·연수 등)은 추천에도 넣지 않는다.
+# 재발 방지(2026-12-21): 요청 URL 불변조건을 코드로 검증하고, 페이지별
+# 반환 건수·스캔 범위·지역/기준별 탈락 건수를 parseStatus counts에 남긴다.
+# 페이지당 16건(limit 미적용 기본값)처럼 수집 범위가 줄면 정상 ok로
+# 기록하지 않고 coverage_warning으로 분리한다.
 REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (14, 45))
 REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (15, 45))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 45
@@ -999,7 +1004,112 @@ def parse_region(c):
 CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
 CANDIDATE_MAX_PAGES = 2
 CANDIDATE_PAGE_SIZE = 96
+CANDIDATE_MIN_PAGE_SIZE = 96
+CANDIDATE_DEFAULT_PAGE_SIZE = 16
+CANDIDATE_CHANNEL = "BLOG"
+CANDIDATE_SORT = "VISIT"
 CANDIDATE_PAGE_DELAY = 10.0
+
+# 후보 수집 범위 진단. main()이 parseStatus counts에 그대로 실어
+# 시트 '조회 기록'에 남긴다. 후보 0건/추가 0건만 보고 정상으로
+# 오인하지 않도록, 실제로 몇 건을 어떤 기준으로 걸렀는지 남긴다.
+CANDIDATE_COVERAGE = {}
+
+
+def _reset_candidate_coverage():
+    CANDIDATE_COVERAGE.clear()
+    CANDIDATE_COVERAGE.update({
+        "candidatePagesRequested": 0,
+        "candidatePage0Size": 0,
+        "candidatePage1Size": 0,
+        "candidateScanned": 0,
+        "candidateUniqueScanned": 0,
+        "candidateDuplicateScanned": 0,
+        "candidatePage1DuplicateScanned": 0,
+        "candidateAppliedExcluded": 0,
+        "candidateChannelExcluded": 0,
+        "candidateSortExcluded": 0,
+        "candidateIncludedRegionScanned": 0,
+        "candidateCapitalRegionScanned": 0,
+        "candidateExcludedRegionScanned": 0,
+        "candidateOutsideRegionScanned": 0,
+        "candidateApplicantMissing": 0,
+        "candidateIncludedBelowThreshold": 0,
+        "candidateCapitalBelowThreshold": 0,
+        "candidateMain": 0,
+        "candidateRecommendation": 0,
+        "candidateApplicants400": 0,
+        "candidateTotalAvailable": 0,
+        "candidateCoverageComplete": 0,
+        "candidateCoverageWarning": 0,
+    })
+    return CANDIDATE_COVERAGE
+
+
+_reset_candidate_coverage()
+CANDIDATE_COVERAGE_REASON = ""
+
+
+def validate_candidate_list_url(url):
+    """후보 목록 요청의 불변조건 검증.
+
+    channel/sort/limit 중 하나라도 빠지거나 limit이 줄면 수집 범위가
+    조용히 축소되므로, 요청 전에 실패시켜 정상 수집으로 기록되지
+    않게 한다. 반환값은 (정상 여부, 사유).
+    """
+    parts = urlsplit(url or "")
+    if (parts.scheme != "https" or parts.netloc != "www.reviewnote.co.kr"
+            or parts.path != "/api/v2/campaigns"):
+        return False, "후보 목록 API 주소 불일치"
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    params = {}
+    for key, value in pairs:
+        if key in params:
+            return False, f"후보 목록 쿼리 중복({key})"
+        params[key] = value
+    if set(params) != {"page", "channel", "sort", "limit"}:
+        return False, "후보 목록 쿼리 누락/추가(page·channel·sort·limit 필요)"
+    if params["channel"] != CANDIDATE_CHANNEL:
+        return False, "후보 목록 channel=BLOG 아님"
+    if params["sort"] != CANDIDATE_SORT:
+        return False, "후보 목록 sort=VISIT 아님"
+    page = _to_int(params["page"])
+    limit = _to_int(params["limit"])
+    if page is None or page < 0 or page >= CANDIDATE_MAX_PAGES:
+        return False, "후보 목록 page 범위 오류"
+    if limit is None or limit < CANDIDATE_MIN_PAGE_SIZE:
+        return False, f"후보 목록 limit {limit} < {CANDIDATE_MIN_PAGE_SIZE}"
+    return True, ""
+
+
+def build_candidate_list_url(page):
+    """검증된 후보 목록 URL만 만든다. 상수가 바뀌어도 여기서 걸린다."""
+    url = CANDIDATE_LIST_API + "?" + urlencode([
+        ("page", page),
+        ("channel", CANDIDATE_CHANNEL),
+        ("sort", CANDIDATE_SORT),
+        ("limit", CANDIDATE_PAGE_SIZE),
+    ])
+    ok, reason = validate_candidate_list_url(url)
+    if not ok:
+        raise ValueError(reason)
+    return url
+
+
+def _candidate_total_available(data):
+    """응답 메타데이터에 전체 건수가 있으면 읽는다. 없으면 0."""
+    if not isinstance(data, dict):
+        return 0
+    for key in ("totalCount", "totalElements", "total_count", "total"):
+        value = _to_int(data.get(key))
+        if value is not None and value >= 0:
+            return value
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        return _candidate_total_available(inner)
+    return 0
+
+
 EXCLUDED_REGION_TOKENS = [
     "종로", "용산", "천호", "광진", "성북", "동작", "서초", "강남구",
     "은평", "연수", "송도", "강화", "미추홀", "남동", "영종", "검단",
@@ -1033,57 +1143,130 @@ def candidate_region_kind(c):
     return "지역밖", region
 
 
+def _candidate_status(kind, applicants, ratio):
+    """수집 단계 상태. 보고 기준보다 좁게 걸러 후보를 잃지 않는다."""
+    if kind == "포함":
+        if ratio >= 5 or applicants >= 300:
+            return "후보"
+        if ratio >= 3:
+            return "추천(포함지역 3:1~5:1)"
+        return ""
+    if kind == "추천":
+        if applicants >= 400:
+            return "추천(신청 400명 이상)"
+        if ratio >= 20:
+            return "추천(지역 밖 고경쟁률)"
+        return ""
+    return ""
+
+
 def fetch_candidates(session, applied_ids):
     """목록 API 최대 2페이지에서 후보를 뽑는다. 상세 접속 없음.
 
     이미 신청·선정한 캠페인(applied_ids)은 제외한다. 실패하면
     fetch_json이 중단 표시를 세우고 빈 목록을 돌려준다(재시도 없음).
+    수집 범위와 탈락 사유는 CANDIDATE_COVERAGE에 남긴다.
     """
+    global CANDIDATE_COVERAGE_REASON
+    stats = _reset_candidate_coverage()
+    CANDIDATE_COVERAGE_REASON = ""
     candidates = []
+    fallback = None
+    fallback_key = None
     seen = set()
-    scanned = 0
+    page_sizes = []
+
     for page in range(CANDIDATE_MAX_PAGES):
         if STOP_REQUESTS:
             break
         if page:
             time.sleep(CANDIDATE_PAGE_DELAY)
-        # limit 누락 시 페이지당 16건만 온다(2페이지 32건 스캔 원인).
-        # channel/sort로 블로그 방문형만 받아 스캔 범위를 넓힌다.
-        data = fetch_json(
-            session,
-            f"{CANDIDATE_LIST_API}?page={page}"
-            f"&channel=BLOG&sort=VISIT&limit={CANDIDATE_PAGE_SIZE}")
+        try:
+            url = build_candidate_list_url(page)
+        except ValueError as exc:
+            stats["candidateCoverageWarning"] = 1
+            CANDIDATE_COVERAGE_REASON = f"후보 수집 범위 경고: {exc}"
+            mark_stop("error", CANDIDATE_COVERAGE_REASON)
+            print(CANDIDATE_COVERAGE_REASON + " -> 후보 요청 중단", flush=True)
+            break
+
+        stats["candidatePagesRequested"] += 1
+        data = fetch_json(session, url)
+        if STOP_REQUESTS:
+            break
         batch = extract_campaigns(data)
+        page_sizes.append(len(batch))
+        stats[f"candidatePage{page}Size"] = len(batch)
+        stats["candidateScanned"] += len(batch)
+        total_available = _candidate_total_available(data)
+        if total_available:
+            stats["candidateTotalAvailable"] = total_available
         if not batch:
             break
-        scanned += len(batch)
+
         for raw in batch:
             c = normalize_campaign_record(raw)
             cid = c.get("id")
-            if not cid or str(cid) in seen or str(cid) in applied_ids:
+            if not cid:
                 continue
-            seen.add(str(cid))
+            cid = str(cid)
+            if cid in seen:
+                stats["candidateDuplicateScanned"] += 1
+                if page == 1:
+                    stats["candidatePage1DuplicateScanned"] += 1
+                continue
+            seen.add(cid)
+            stats["candidateUniqueScanned"] += 1
+            if cid in applied_ids:
+                stats["candidateAppliedExcluded"] += 1
+                continue
             # 블로그 방문형만. 배송형·기자단·클립/릴스/인스타 제외.
-            if str(c.get("channel") or "").upper() != "BLOG":
+            if str(c.get("channel") or "").upper() != CANDIDATE_CHANNEL:
+                stats["candidateChannelExcluded"] += 1
                 continue
-            if str(c.get("sort") or "").upper() != "VISIT":
+            if str(c.get("sort") or "").upper() != CANDIDATE_SORT:
+                stats["candidateSortExcluded"] += 1
                 continue
-            applicants = _to_int(c.get("applicantCount"))
-            recruit = _to_int(c.get("infNum"))
-            if applicants is None or (not recruit and applicants < 300):
-                continue
-            ratio = applicants / recruit if recruit else 999.0
+
             kind, region = candidate_region_kind(c)
             if kind == "포함":
-                if ratio < 5 and applicants < 300:
-                    continue
-                status = "후보"
+                stats["candidateIncludedRegionScanned"] += 1
             elif kind == "추천":
-                if ratio < 20:
-                    continue
-                status = "추천(지역 밖 고경쟁률)"
-            else:
+                stats["candidateCapitalRegionScanned"] += 1
+            elif kind == "제외":
+                stats["candidateExcludedRegionScanned"] += 1
                 continue
+            else:
+                stats["candidateOutsideRegionScanned"] += 1
+                continue
+
+            applicants = _to_int(c.get("applicantCount"))
+            recruit = _to_int(c.get("infNum"))
+            if applicants is None:
+                stats["candidateApplicantMissing"] += 1
+                # 플랫폼별 최소 1건 후보로만 보관한다. 본/추천 기준을
+                # 충족한 후보가 있으면 이 fallback은 버린다.
+                key = (-1, -1, len(_s(c.get("offer") or c.get("benefit"))))
+                if fallback is None or key > fallback_key:
+                    fallback = (c, cid, region, 0, recruit)
+                    fallback_key = key
+                continue
+
+            ratio = applicants / recruit if recruit else (
+                999.0 if applicants >= 300 else 0.0)
+            status = _candidate_status(kind, applicants, ratio)
+            if not status:
+                if kind == "포함":
+                    stats["candidateIncludedBelowThreshold"] += 1
+                else:
+                    stats["candidateCapitalBelowThreshold"] += 1
+                key = (applicants, ratio,
+                       len(_s(c.get("offer") or c.get("benefit"))))
+                if fallback is None or key > fallback_key:
+                    fallback = (c, cid, region, applicants, recruit)
+                    fallback_key = key
+                continue
+
             # 목록 응답에 이미 있는 리뷰 마감·시간·가이드·키워드·연락처를
             # 버리지 않는다(추가 요청 없음). 없으면 확인 불가로 둔다.
             guide_text = extract_business_guide(c)
@@ -1113,13 +1296,119 @@ def fetch_candidates(session, applied_ids):
                 impossible_days=str(c.get("impossibleDays") or "").strip(),
                 applied_checked=True,
             ))
+
+    # 기준 충족 후보가 하나도 없을 때만 플랫폼별 최소 1건을 남긴다.
+    # 금액·경쟁률이 애매한 건을 본 리스트로 올리지는 않는다.
+    if not candidates and fallback is not None and not STOP_REQUESTS:
+        c, cid, region, applicants, recruit = fallback
+        guide_text = extract_business_guide(c)
+        candidates.append(candidate_item(
+            {
+                "campaignId": cid,
+                "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
+                "region": region,
+                "name": _s(c.get("title")),
+                "offer": _s(c.get("offer") or c.get("benefit")
+                            or c.get("provide")),
+                "applicants": applicants,
+                "recruit": recruit,
+                "contact": extract_contact(c),
+                "businessGuide": guide_text,
+                "keywords": extract_keywords(c, guide_text=guide_text),
+                "possibleDays": str(c.get("possibleDays") or "").strip(),
+            },
+            status="추천(플랫폼별 최소 1건)",
+            possible_time=extract_available_time(c) or "확인 불가",
+            apply_end=format_date(
+                c.get("applyEndAt") or c.get("applyEndDate")
+                or c.get("applicationEndAt")),
+            review_end=format_date(
+                c.get("reviewEndAt") or c.get("extendedReviewEndAt")
+                or c.get("reviewEndDate")),
+            impossible_days=str(c.get("impossibleDays") or "").strip(),
+            applied_checked=True,
+        ))
+
     candidates.sort(
         key=lambda it: (it["status"] != "후보",
+                        -(_to_int(it.get("applicants")) or 0),
                         -(it["competitionRatio"] or 0)))
-    print(f"후보 수집: 목록 {scanned}건 스캔, 후보 {len(candidates)}건 "
-          f"(추천 포함, 체험시간 확인 불가)", flush=True)
-    return candidates
+    stats["candidateMain"] = sum(
+        1 for it in candidates if it.get("status") == "후보")
+    stats["candidateRecommendation"] = len(candidates) - stats["candidateMain"]
+    stats["candidateApplicants400"] = sum(
+        1 for it in candidates
+        if (_to_int(it.get("applicants")) or 0) >= 400)
 
+    warnings = []
+    if not STOP_REQUESTS:
+        if stats["candidatePagesRequested"] == 0:
+            warnings.append("후보 목록 요청 0회")
+        elif page_sizes and page_sizes[0] == 0:
+            warnings.append("후보 목록 첫 페이지 0건")
+        elif page_sizes and page_sizes[0] <= CANDIDATE_DEFAULT_PAGE_SIZE:
+            warnings.append(
+                f"후보 목록 페이지당 {page_sizes[0]}건만 반환"
+                f"(limit 미적용 기본값 {CANDIDATE_DEFAULT_PAGE_SIZE}건 의심)")
+        elif (len(page_sizes) > 1 and page_sizes[0] < CANDIDATE_PAGE_SIZE
+              and page_sizes[1] > 0):
+            warnings.append(
+                "후보 목록 첫 페이지가 limit보다 적은데 다음 페이지가 있음"
+                "(페이지네이션/limit 적용 확인 필요)")
+        if (stats["candidateScanned"] <=
+                CANDIDATE_DEFAULT_PAGE_SIZE * CANDIDATE_MAX_PAGES
+                and stats["candidatePagesRequested"] >= CANDIDATE_MAX_PAGES):
+            warnings.append(
+                f"후보 스캔 {stats['candidateScanned']}건으로 수집 범위 축소 의심")
+        if (stats["candidateTotalAvailable"] >
+                CANDIDATE_PAGE_SIZE * CANDIDATE_MAX_PAGES
+                and stats["candidateScanned"] >=
+                CANDIDATE_PAGE_SIZE * CANDIDATE_MAX_PAGES):
+            # 요청 상한 때문에 전체를 못 본 사실 자체를 숨기지 않는다.
+            warnings.append(
+                f"전체 {stats['candidateTotalAvailable']}건 중 "
+                f"{stats['candidateScanned']}건만 스캔(요청 상한)")
+        if (stats["candidateScanned"] >= CANDIDATE_PAGE_SIZE
+                and stats["candidateUniqueScanned"] <=
+                CANDIDATE_DEFAULT_PAGE_SIZE * CANDIDATE_MAX_PAGES):
+            warnings.append(
+                f"고유 스캔 {stats['candidateUniqueScanned']}건으로 "
+                "페이지 중복 의심")
+        if (len(page_sizes) > 1 and page_sizes[1] > 0
+                and stats["candidatePage1DuplicateScanned"] >= page_sizes[1]):
+            warnings.append("후보 목록 두 번째 페이지가 전부 중복")
+        wrong_kind = (stats["candidateChannelExcluded"]
+                      + stats["candidateSortExcluded"])
+        if stats["candidateScanned"] and wrong_kind * 2 > stats["candidateScanned"]:
+            warnings.append(
+                f"블로그 방문형 아닌 카드 {wrong_kind}건으로 "
+                "channel/sort 필터 미적용 의심")
+        if (stats["candidateScanned"] >= CANDIDATE_PAGE_SIZE
+                and stats["candidateIncludedRegionScanned"] == 0):
+            warnings.append("포함 지역 카드 0건으로 지역 필드/수집 범위 확인 필요")
+        region_scanned = (stats["candidateIncludedRegionScanned"]
+                          + stats["candidateCapitalRegionScanned"])
+        if region_scanned and stats["candidateApplicantMissing"] >= region_scanned:
+            warnings.append("포함·수도권 카드 신청자수 전부 미표시")
+    if warnings:
+        stats["candidateCoverageWarning"] = 1
+        CANDIDATE_COVERAGE_REASON = (
+            "후보 수집 범위 경고: " + "; ".join(dict.fromkeys(warnings)))
+    stats["candidateCoverageComplete"] = (
+        1 if not STOP_REQUESTS and not stats["candidateCoverageWarning"]
+        else 0)
+
+    print(
+        f"후보 수집: 목록 {stats['candidateScanned']}건 스캔"
+        f"(페이지 {page_sizes}), 포함지역 "
+        f"{stats['candidateIncludedRegionScanned']}건, 본 후보 "
+        f"{stats['candidateMain']}건, 추천 "
+        f"{stats['candidateRecommendation']}건, 신청400+ "
+        f"{stats['candidateApplicants400']}건"
+        + (f", {CANDIDATE_COVERAGE_REASON}"
+           if CANDIDATE_COVERAGE_REASON else ""),
+        flush=True)
+    return candidates
 
 def main():
     if REVIEWNOTE_PAUSED:
@@ -1328,14 +1617,22 @@ def main():
         flush=True,
     )
     # 추출 0건·중단 회차도 parseStatus를 보내 조회 기록에 남긴다.
-    send_webhook(session, applied_items, candidate_items, items=items,
-                 metric_items=metric_items,
-                 removed_applied_ids=removed_applied_ids,
-                 applied_checked=applied_checked,
-                 counts={"detailCalls": detail_calls,
-                         "selected": len(items),
-                         "removed": len(removed_applied_ids),
-                         "appliedChecked": 1 if applied_checked else 0})
+    # 후보 수집 범위가 줄었으면 신청 대조가 됐더라도 ok로 기록하지 않는다.
+    coverage_warning = bool(
+        CANDIDATE_COVERAGE.get("candidateCoverageWarning"))
+    send_webhook(
+        session, applied_items, candidate_items, items=items,
+        metric_items=metric_items,
+        status=("coverage_warning"
+                if coverage_warning and not STOP_REQUESTS else None),
+        reason=CANDIDATE_COVERAGE_REASON if coverage_warning else "",
+        removed_applied_ids=removed_applied_ids,
+        applied_checked=applied_checked,
+        counts={"detailCalls": detail_calls,
+                "selected": len(items),
+                "removed": len(removed_applied_ids),
+                "appliedChecked": 1 if applied_checked else 0,
+                **CANDIDATE_COVERAGE})
 
 
 if __name__ == "__main__":
