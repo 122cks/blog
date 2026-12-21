@@ -110,8 +110,8 @@ def clean(raw):
     txt = re.sub(r"<script.*?</script>", " ", raw or "", flags=re.I | re.S)
     txt = re.sub(r"<style.*?</style>", " ", txt, flags=re.I | re.S)
     txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
-    txt = re.sub(r"</p>|</div>|</li>|</tr>|</a>|</span>|</h\d>", "\n",
-                 txt, flags=re.I)
+    txt = re.sub(r"</p>|</div>|</li>|</tr>|</a>|</span>|</h\d>|</button>"
+                 r"|</td>|</th>|</dt>|</dd>", "\n", txt, flags=re.I)
     txt = re.sub(r"<[^>]+>", " ", txt)
     lines = [re.sub(r"[ \t]+", " ", l).strip()
              for l in html.unescape(txt).splitlines()]
@@ -241,8 +241,71 @@ def context_grade(text):
     return ""
 
 
+def membership_sentence_grade(text):
+    """'멤버십은 SILVER 입니다' / '멤버십\\nSILVER' 형태를 찾는다.
+
+    레뷰 멤버십 모달 문장과 미디어 연결 화면의 세로 쌍(2026-12-21
+    PC 크롬 확인)이 이 형태다. 등급 안내 표의 등급명 나열을 현재
+    등급으로 오인하지 않도록 알려진 등급 단어만 인정한다.
+    """
+    words = "|".join(re.escape(w) for w in GRADE_WORDS)
+    for m in re.finditer(r"멤버십(?:은|는|이|가)?\s*[:：]?\s*(" + words +
+                         r")\s*(?:입니다|이에요|예요|등급)?(?![A-Za-z])",
+                         text, flags=re.I):
+        window = text[m.start():m.end() + 60]
+        if sum(1 for w in GRADE_WORDS
+               if re.search(re.escape(w), window, flags=re.I)) >= 3:
+            continue  # 등급 안내 표의 나열로 본다
+        g = m.group(1)
+        return g.upper() if g.isascii() else g
+    return ""
+
+
+def standalone_grade(text):
+    """라벨 없이 단독 줄로 표시된 등급 배지를 찾는다.
+
+    레뷰 대시보드 프로필 카드는 'SILVER' 버튼만 있고 옆에 '등급'
+    라벨이 없다(2026-12-21 PC 크롬 확인). 등급 안내 표처럼 등급명이
+    여러 개 나열된 화면과 구분하려고, 단독 등급 줄이 한 종류뿐이고
+    대시보드 통계 문구(포인트/등록 콘텐츠/프리미어 등)가 함께 있을
+    때만 인정한다.
+    """
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    found = []
+    for line in lines:
+        for word in GRADE_WORDS:
+            if line.upper() == word.upper():
+                found.append(word.upper() if word.isascii() else word)
+    if len(set(found)) != 1:
+        return ""
+    if not any(k in text for k in ("포인트", "등록 콘텐츠", "프리미어",
+                                   "참여점수", "멤버십", "마이페이지")):
+        return ""
+    return found[0]
+
+
+def value_before_label(text, labels):
+    """'값\\n라벨' 역순 표기에서 값을 찾는다.
+
+    레뷰 멤버십 모달 통계는 값 위/라벨 아래('2'/'나의 참여점수')라,
+    라벨 뒤 숫자를 읽으면 다음 통계 값(신청횟수 등)을 잘못 가져온다.
+    """
+    for label in labels:
+        pat = re.compile(r"(?<![\d/])([\d,]+(?:\.\d+)?)\s*(?:점)?\s*\n\s*" +
+                         re.escape(label) + r"(?![가-힣])")
+        m = pat.search(text)
+        if m:
+            v = _num(m.group(1))
+            if v is not None:
+                return v
+    return None
+
+
 def labelled_grade(text):
     """'등급: X' / '내 등급 X' 형태의 등급 표기를 찾는다."""
+    g = membership_sentence_grade(text)
+    if g:
+        return g
     m = re.search(r"(?:내|현재|회원|블로그|멤버십)?\s*등급(?![표별])(?:은|는|이|가)?"
                   r"\s*[:：]?\s*"
                   r"([A-Za-z][A-Za-z+]{1,14}|\d+\s*단계|[가-힣]{1,8})", text)
@@ -411,7 +474,8 @@ def extract_revu(cfg, text, raw, now, url):
     JSON 키 변형(gradeName/memberGrade 등)까지 본다.
     """
     all_text = text + "\n" + script_text(raw)
-    grade = labelled_grade(all_text) or context_grade(all_text)
+    grade = labelled_grade(all_text) or context_grade(all_text) \
+        or standalone_grade(text)
     if not grade:
         grade = json_grade(raw, ["gradeName", "grade_name", "memberGrade",
                                  "membershipGrade", "userGrade", "myGrade",
@@ -419,8 +483,12 @@ def extract_revu(cfg, text, raw, now, url):
     exposure = label_number(all_text, ["노출 점수", "노출점수"])
     visitors = label_number(all_text, ["방문자 수", "방문자수", "방문자"])
     neighbors = label_number(all_text, ["이웃 수", "이웃수"])
-    participate = label_number(all_text, ["참여 점수", "참여점수",
-                                          "등급 점수", "등급점수"])
+    # 모달 통계는 값 위/라벨 아래 역순이라 역순을 먼저 본다.
+    participate = value_before_label(
+        text, ["나의 참여점수", "내 참여점수", "참여점수", "참여 점수"])
+    if participate is None:
+        participate = label_number(all_text, ["참여 점수", "참여점수",
+                                              "등급 점수", "등급점수"])
     if participate is None:
         participate = json_number(raw, ["participateScore",
                                         "participationScore",
