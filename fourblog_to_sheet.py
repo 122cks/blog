@@ -72,6 +72,7 @@ RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안�
 
 STOP = False
 LAST_REQUEST_AT = 0.0
+LAST_FINAL_URL = ""
 
 PLATFORM_NAME = "포블로그"
 PARSE_STARTED_AT = ""
@@ -481,7 +482,7 @@ def stop_fail(label, exc):
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음.
     allow_404면 404에서 STOP 없이 None 반환(경로 후보 탐색용)."""
-    global STOP, LAST_REQUEST_AT
+    global STOP, LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 포블로그 요청을 중단합니다.", flush=True)
         return ""
@@ -516,6 +517,7 @@ def fetch(session, url, label, allow_404=False):
     if res is None:
         return ""
     _fix_encoding(res)
+    LAST_FINAL_URL = res.url or ""
     if res.status_code in (404, 410) and allow_404:
         print(f"{label} HTTP 404 -> 다음 경로 후보로", flush=True)
         return None
@@ -936,13 +938,13 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
                 "guide": it.get("businessGuide", ""),
                 "keywords": it.get("keywords", "")}
         enrich_card_from_detail(card, text)
-        it["benefit"] = card["offer"] or it.get("benefit", "")
-        it["possibleTime"] = card["experience_time"] or it.get("possibleTime", "")
-        it["applyEndAt"] = card["apply_end"] or it.get("applyEndAt", "")
-        it["reviewEndAt"] = card["review_end"] or it.get("reviewEndAt", "")
-        it["contact"] = card["contact"] or it.get("contact", "")
-        it["businessGuide"] = card["guide"] or it.get("businessGuide", "")
-        it["keywords"] = card["keywords"] or it.get("keywords", "")
+        it["benefit"] = card.get("offer", "") or it.get("benefit", "")
+        it["possibleTime"] = card.get("experience_time", "") or it.get("possibleTime", "")
+        it["applyEndAt"] = card.get("apply_end", "") or it.get("applyEndAt", "")
+        it["reviewEndAt"] = card.get("review_end", "") or it.get("reviewEndAt", "")
+        it["contact"] = card.get("contact", "") or it.get("contact", "")
+        it["businessGuide"] = card.get("guide", "") or it.get("businessGuide", "")
+        it["keywords"] = card.get("keywords", "") or it.get("keywords", "")
         print(f"신청 상세 보완 id={it.get('campaignId')} "
               f"{str(it.get('storeName',''))[:30]} "
               f"제공={'있음' if it['benefit'] else '빈칸'} "
@@ -998,29 +1000,54 @@ APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 
-def applied_page_evidence(page, cards):
+def applied_page_evidence(page, cards, requested_path=""):
     """신청 목록 페이지라는 근거가 있으면 True.
 
-    '신청내역' 같은 메뉴 문구는 메인 내비게이션에도 있어 단독
-    근거로 쓰지 않는다. 카드 근거도 명시 상태 배지만 인정한다
-    (공개 카드 설명 속 '선정' 단어 오인 방지).
+    2026-12-21 수정: 근거 검사를 너무 좁혀 어제 통과하던
+    리뷰플레이스·츄블·어디야·아싸뷰·모두모여 등이 전부
+    not_found로 떨어졌다. 실제 신청 목록은 제목 문구가
+    플랫폼마다 달라(신청현황·참여내역 등) 고정 문구만으로는
+    못 잡는다. 대신 (1) 신청 카드 표식, (2) 신청 목록 제목,
+    (3) 요청한 마이페이지 경로에 그대로 머물렀고(메인으로
+    리다이렉트되지 않음) 로그인 내비가 있는 경우를 근거로
+    인정한다. 메인으로 떨어진 공개 카드 페이지는 최종 경로가
+    '/'라 (3)에 걸리지 않아 디너의여왕 가짜 신청 사고를 막는다.
     """
     text = clean(page or "")
+    from urllib.parse import urlsplit as _us
+    final_path = _us(globals().get("LAST_FINAL_URL") or "").path.lower()
+    req_path = _us(requested_path or "").path.lower()
+    main_redirect = final_path in ("", "/", "/index.php", "/index.html",
+                                  "/main.php", "/main")
     specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
                 "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
                 "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
-                "마이 캠페인")
-    if any(m in text for m in specific):
+                "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
+                "참여내역", "참여 내역", "신청한 내역", "체험내역",
+                "진행중인 체험", "진행 중인 체험")
+    if not main_redirect and any(m in text for m in specific):
         return True
-    if cards and any(_explicit_status(c.get("text") or "") for c in cards):
+    if cards and any(_explicit_status(c.get("text") or "")
+                     or any(m in (c.get("text") or "") for m in
+                            ("신청취소", "리뷰작성", "발표일", "선정발표"))
+                     for c in cards):
         return True
-    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보"))
-    if nav and any(m in text for m in ("신청내역", "신청 내역",
+    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
+                                  "마이 페이지"))
+    if not main_redirect and nav and any(m in text for m in ("신청내역", "신청 내역",
                                        "신청 목록", "내 신청")):
         return True
-    if nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
+    if not main_redirect and nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
+        return True
+    # 요청한 마이페이지 경로에 머물렀고 로그인 상태면 신청 목록으로 본다.
+    stayed = bool(req_path) and not main_redirect and (
+        final_path == req_path or final_path.startswith(req_path.rstrip("/")))
+    my_like = any(k in (req_path or final_path) for k in
+                  ("mypage", "/my", "happy_member", "my_campaign"))
+    if stayed and my_like and nav:
         return True
     return False
+
 
 
 def applied_has_blanks(items):
@@ -1069,7 +1096,7 @@ def fetch_applied(session):
         if page is None:
             continue
         cards = parse_cards(page)
-        if applied_page_evidence(page, cards):
+        if applied_page_evidence(page, cards, path):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건)", flush=True)
             return cards
         title = re.search(r"<title>(.*?)</title>", page, re.S)
@@ -1240,39 +1267,39 @@ def main():
                      reason="" if STOP else "신청 목록 경로를 찾지 못함",
                      counts={"detailCalls": 0})
         return
-    applied_ids = {c["campaignId"] for c in applied_cards}
+    applied_ids = {c.get("campaignId") for c in applied_cards if c.get("campaignId")}
     print(f"신청 목록 카드 {len(applied_cards)}건 추출", flush=True)
 
     applied_items = []
     removed_applied_ids = []
     skipped_history = 0
     for c in applied_cards:
-        if not c["name"]:
+        if not c.get("name"):
             continue
         # 신청캠페인 목록에는 과거 이력(수십 건)이 섞여 있어 종료·완료·미선정은
         # 신청내역에 다시 넣지 않는다(후보 제외용 applied_ids에는 전부 포함).
-        if status_of(c["text"]) in ("종료", "완료", "미선정"):
+        if status_of(c.get("text") or "") in ("종료", "완료", "미선정"):
             skipped_history += 1
-            if c["campaignId"]:
+            if c.get("campaignId"):
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
-        a, r = c["applicants"], c["recruit"]
+        a, r = c.get("applicants"), c.get("recruit")
         applied_items.append({
             "platform": "포블로그",
-            "status": status_of(c["text"]),
-            "region": c["region"],
-            "storeName": c["name"],
-            "benefit": clean_offer_value(c["offer"]),
+            "status": status_of(c.get("text") or ""),
+            "region": c.get("region", ""),
+            "storeName": c.get("name", ""),
+            "benefit": clean_offer_value(c.get("offer", "")),
             "possibleDays": "",
-            "possibleTime": extract_experience_time(c["text"]),
+            "possibleTime": extract_experience_time(c.get("text") or ""),
             "impossibleDays": "",
-            "applyEndAt": c["applyEndAt"],
-            "reviewEndAt": c["reviewEndAt"],
-            "contact": extract_contact_detail(c["text"]),
-            "link": c["link"],
-            "campaignId": c["campaignId"],
-            "businessGuide": extract_guide_detail(c["text"]),
-            "keywords": extract_keywords_detail(c["text"]),
+            "applyEndAt": c.get("applyEndAt", ""),
+            "reviewEndAt": c.get("reviewEndAt", ""),
+            "contact": extract_contact_detail(c.get("text") or ""),
+            "link": c.get("link", ""),
+            "campaignId": c.get("campaignId", ""),
+            "businessGuide": extract_guide_detail(c.get("text") or ""),
+            "keywords": extract_keywords_detail(c.get("text") or ""),
             "applicants": a,
             "recruit": r,
             "competitionRatio": round(a / r, 1) if a is not None and r else "",
@@ -1289,17 +1316,17 @@ def main():
         cards = parse_cards(page)
         kept = 0
         for c in cards:
-            if c["campaignId"] in applied_ids or c["campaignId"] in pool:
+            if c.get("campaignId") in applied_ids or c.get("campaignId") in pool:
                 continue
-            if not type_ok(c["text"]):
+            if not type_ok(c.get("text") or ""):
                 continue
-            if not region_ok(f"{c['region']} {c['name']}"):
+            if not region_ok(f"{c.get('region','')} {c.get('name','')}"):
                 continue
             # 카드에 신청자수가 있으면 여기서 먼저 거른다
-            a, r = c["applicants"], c["recruit"]
+            a, r = c.get("applicants"), c.get("recruit")
             if a and r and a / r < 5 and a < 300:
                 continue
-            pool[c["campaignId"]] = c
+            pool[c.get("campaignId")] = c
             kept += 1
         print(f"지역 목록 {label}: 카드 {len(cards)}건, 지역·유형 통과 신규 {kept}건",
               flush=True)
@@ -1307,7 +1334,7 @@ def main():
     # 3단계: 신규 후보 상세 최대 8건 (신청자수·체험 시간 확인)
     # 신청자수 미상 카드는 모집 인원이 적을수록 경쟁률이 높을 가능성이 커 먼저 본다.
     ordered = sorted(pool.values(),
-                     key=lambda c: (c["recruit"] is None, c["recruit"] or 9999))
+                     key=lambda c: (c.get("recruit") is None, c.get("recruit") or 9999))
     candidates, detail_calls = [], 0
     candidate_detail_cap = MAX_DETAIL_CALLS - min(
         2, _applied_blank_count(applied_items))
@@ -1315,17 +1342,17 @@ def main():
         if detail_calls >= candidate_detail_cap or STOP:
             break
         detail_calls += 1
-        detail = fetch(session, c["link"], "상세")
+        detail = fetch(session, c.get("link", ""), "상세")
         if STOP:
             break
         info = parse_detail(detail)
         if info.get("businessGuide"):
             c["businessGuide"] = info.pop("businessGuide")
         c.update({k: v for k, v in info.items() if v not in (None, "")})
-        a, r = c["applicants"], c["recruit"]
+        a, r = c.get("applicants"), c.get("recruit")
         ratio = a / r if a and r else None
         passed = bool((ratio and ratio >= 5) or (a and a >= 300))
-        print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
+        print(f"상세 확인 id={c.get('campaignId')} {str(c.get('name',''))[:30]} "
               f"신청 {a}명·모집 {r}명 "
               f"{f'{ratio:.1f}대1' if ratio else '경쟁률 미확인'} "
               f"체험시간={c.get('possibleTime') or '미확인'} "
@@ -1337,9 +1364,9 @@ def main():
           f"지역·유형 통과 {len(ordered)}건 중), "
           f"신청내역 반영 {len(applied_items)}건", flush=True)
     for c in candidates:
-        print(f"후보: {c['region']} {c['name']} 신청 {c['applicants']}명·"
-              f"모집 {c['recruit']}명 {((c['applicants'] or 0) / (c['recruit'] or 1)):.1f}대1 "
-              f"체험시간={c.get('possibleTime') or '미확인'} {c['link']}",
+        print(f"후보: {c.get('region','')} {c.get('name','')} 신청 {c.get('applicants')}명·"
+              f"모집 {c.get('recruit')}명 {((c.get('applicants') or 0) / (c.get('recruit') or 1)):.1f}대1 "
+              f"체험시간={c.get('possibleTime') or '미확인'} {c.get('link','')}",
               flush=True)
 
     # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.
@@ -1371,7 +1398,8 @@ if __name__ == "__main__":
         main()
     except Exception as _exc:
         # 예상 못 한 크래시도 조회 기록에 남긴다(비밀값·예외문구 제외).
-        print(f"예상 못 한 오류({type(_exc).__name__}) -> "
+        _exc_line = _exc.__traceback__.tb_lineno if _exc.__traceback__ else 0
+        print(f"예상 못 한 오류({type(_exc).__name__} line={_exc_line} key={_exc.args[0] if isinstance(_exc, KeyError) and _exc.args else ''}) -> "
               "parseStatus error 전송 시도", flush=True)
         if WEBHOOK_URL and not _WEBHOOK_ATTEMPTED:
             try:

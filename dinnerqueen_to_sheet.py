@@ -76,6 +76,7 @@ LOGIN_MARKERS = ["/login/form", "/login?"]
 
 STOP = False
 LAST_REQUEST_AT = 0.0
+LAST_FINAL_URL = ""
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
@@ -457,7 +458,7 @@ def clean(raw):
 
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP. 타임아웃만 30초 대기 후 1회 재시도."""
-    global LAST_REQUEST_AT
+    global LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
         return ""
@@ -492,6 +493,7 @@ def fetch(session, url, label, allow_404=False):
         return ""
     _fix_encoding(res)
     final = res.url or ""
+    LAST_FINAL_URL = final
     if res.status_code in (404, 410) and allow_404:
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
@@ -1043,7 +1045,8 @@ EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 # 실제 신청 카드에만 있는 표식. 공개 캠페인 카드는 신청하기·
 # 신청 n/모집 표기가 있고 이 표식이 없다.
 APPLIED_CARD_MARKERS = ("신청완료", "신청취소", "발표일", "선정완료",
-                        "미선정", "리뷰등록완료", "등록완료")
+                        "미선정", "리뷰등록완료", "등록완료", "리뷰작성",
+                        "선정발표", "체험하기", "신청중")
 
 
 def applied_summary_counts(page):
@@ -1055,10 +1058,10 @@ def applied_summary_counts(page):
     """
     text = clean(page or "")
     out = {}
-    for key, label in (("applied", "신청한 캠페인"),
-                       ("selected", "선정된 캠페인"),
-                       ("reviewed", "리뷰한 캠페인")):
-        m = re.search(re.escape(label) + r"\s*[:：]?\s*(\d{1,4})", text)
+    for key, label in (("applied", r"신청한?\s*캠페인"),
+                       ("selected", r"선정된?\s*캠페인"),
+                       ("reviewed", r"리뷰한?\s*캠페인")):
+        m = re.search(label + r"\s*[:：]?\s*(\d{1,4})", text)
         out[key] = int(m.group(1)) if m else None
     return out
 
@@ -1137,7 +1140,7 @@ def discover_applied_path(session, page):
     for href in re.findall(r"href\s*=\s*[\'\"]([^\'\"]+)[\'\"]", page or ""):
         href = html.unescape(href).strip()
         low = href.lower()
-        if any(k in low for k in ("login", "logout", "sess_destroy",
+        if any(k in low for k in ("login", "logout", "sess_destroy", "partners", "partner", "advertiser", "business",
                                   "register", "javascript:")):
             continue
         if not any(k in low for k in ("mypage", "/my/", "/my?", "my_campaign",
@@ -1422,7 +1425,8 @@ if __name__ == "__main__":
         main()
     except Exception as _exc:
         # 예상 못 한 크래시도 조회 기록에 남긴다(비밀값·예외문구 제외).
-        print(f"예상 못 한 오류({type(_exc).__name__}) -> "
+        _exc_line = _exc.__traceback__.tb_lineno if _exc.__traceback__ else 0
+        print(f"예상 못 한 오류({type(_exc).__name__} line={_exc_line} key={_exc.args[0] if isinstance(_exc, KeyError) and _exc.args else ''}) -> "
               "parseStatus error 전송 시도", flush=True)
         if WEBHOOK_URL and not _WEBHOOK_ATTEMPTED:
             try:

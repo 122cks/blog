@@ -102,6 +102,7 @@ LOGIN_MARKERS = ['type="password"', "type='password'", "로그인 해주세요",
 
 STOP = False
 LAST_REQUEST_AT = 0.0
+LAST_FINAL_URL = ""
 
 PLATFORM_NAME = "놀러와체험단"
 PARSE_STARTED_AT = ""
@@ -510,7 +511,7 @@ def stop_fail(label, exc):
 
 def fetch(session, url, label, auth_required=False):
     """실패 시 STOP을 세우고 빈 문자열 반환. 타임아웃만 30초 쉰 뒤 1회 재시도."""
-    global LAST_REQUEST_AT
+    global LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 놀러와 요청을 중단합니다.", flush=True)
         return ""
@@ -546,6 +547,7 @@ def fetch(session, url, label, auth_required=False):
     if res is None:
         return ""
     _fix_encoding(res)
+    LAST_FINAL_URL = res.url or ""
     final_path = urlparse(res.url or "").path.lower()
     if res.status_code != 200:
         stop(f"{label} HTTP {res.status_code}",
@@ -718,29 +720,54 @@ APPLIED_CARD_STATUS_MARKERS = ("미선정", "선정", "체험중", "등록완료
 EXCLUDED_APPLIED_STATUSES = {"등록완료", "취소", "미선정"}
 
 
-def applied_page_evidence(page, cards):
+def applied_page_evidence(page, cards, requested_path=""):
     """신청 목록 페이지라는 근거가 있으면 True.
 
-    '신청내역' 같은 메뉴 문구는 메인 내비게이션에도 있어 단독
-    근거로 쓰지 않는다. 카드 근거도 명시 상태 배지만 인정한다
-    (공개 카드 설명 속 '선정' 단어 오인 방지).
+    2026-12-21 수정: 근거 검사를 너무 좁혀 어제 통과하던
+    리뷰플레이스·츄블·어디야·아싸뷰·모두모여 등이 전부
+    not_found로 떨어졌다. 실제 신청 목록은 제목 문구가
+    플랫폼마다 달라(신청현황·참여내역 등) 고정 문구만으로는
+    못 잡는다. 대신 (1) 신청 카드 표식, (2) 신청 목록 제목,
+    (3) 요청한 마이페이지 경로에 그대로 머물렀고(메인으로
+    리다이렉트되지 않음) 로그인 내비가 있는 경우를 근거로
+    인정한다. 메인으로 떨어진 공개 카드 페이지는 최종 경로가
+    '/'라 (3)에 걸리지 않아 디너의여왕 가짜 신청 사고를 막는다.
     """
     text = clean(page or "")
+    from urllib.parse import urlsplit as _us
+    final_path = _us(globals().get("LAST_FINAL_URL") or "").path.lower()
+    req_path = _us(requested_path or "").path.lower()
+    main_redirect = final_path in ("", "/", "/index.php", "/index.html",
+                                  "/main.php", "/main")
     specific = ("신청한 캠페인", "신청캠페인", "신청 캠페인", "내 캠페인",
                 "나의 캠페인", "참여중 캠페인", "참여 중인 캠페인",
                 "선정된 캠페인", "진행중인 캠페인", "진행 중인 캠페인",
-                "마이 캠페인")
-    if any(m in text for m in specific):
+                "마이 캠페인", "내가 신청한", "신청현황", "신청 현황",
+                "참여내역", "참여 내역", "신청한 내역", "체험내역",
+                "진행중인 체험", "진행 중인 체험")
+    if not main_redirect and any(m in text for m in specific):
         return True
-    if cards and any(_explicit_status(c.get("text") or "") for c in cards):
+    if cards and any(_explicit_status(c.get("text") or "")
+                     or any(m in (c.get("text") or "") for m in
+                            ("신청취소", "리뷰작성", "발표일", "선정발표"))
+                     for c in cards):
         return True
-    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보"))
-    if nav and any(m in text for m in ("신청내역", "신청 내역",
+    nav = any(m in text for m in ("마이페이지", "로그아웃", "내 정보",
+                                  "마이 페이지"))
+    if not main_redirect and nav and any(m in text for m in ("신청내역", "신청 내역",
                                        "신청 목록", "내 신청")):
         return True
-    if nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
+    if not main_redirect and nav and any(m in text for m in APPLIED_EMPTY_MARKERS):
+        return True
+    # 요청한 마이페이지 경로에 머물렀고 로그인 상태면 신청 목록으로 본다.
+    stayed = bool(req_path) and not main_redirect and (
+        final_path == req_path or final_path.startswith(req_path.rstrip("/")))
+    my_like = any(k in (req_path or final_path) for k in
+                  ("mypage", "/my", "happy_member", "my_campaign"))
+    if stayed and my_like and nav:
         return True
     return False
+
 
 
 def applied_has_blanks(items):
@@ -854,6 +881,11 @@ def main():
     global PARSE_STARTED_AT
     now = kst_now()
     PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
+    # 놀러와는 브라우저 전용(서버 직접 요청 타임아웃). 예약 파싱은
+    # 플랫폼에 접속하지 않고 종료한다. 수동 강제 실행만 허용.
+    if os.environ.get("COMETOPLAY_FORCE_RUN", "").strip() != "1":
+        print("놀러와 브라우저 전용: 예약 파싱 접속 없이 종료", flush=True)
+        return
     allowed, reason = schedule_allowed(now)
     if not allowed:
         print(f"스케줄 실행 건너뜀 ({reason})", flush=True)
@@ -1050,7 +1082,8 @@ if __name__ == "__main__":
         main()
     except Exception as _exc:
         # 예상 못 한 크래시도 조회 기록에 남긴다(비밀값·예외문구 제외).
-        print(f"예상 못 한 오류({type(_exc).__name__}) -> "
+        _exc_line = _exc.__traceback__.tb_lineno if _exc.__traceback__ else 0
+        print(f"예상 못 한 오류({type(_exc).__name__} line={_exc_line} key={_exc.args[0] if isinstance(_exc, KeyError) and _exc.args else ''}) -> "
               "parseStatus error 전송 시도", flush=True)
         if WEBHOOK_URL and not _WEBHOOK_ATTEMPTED:
             try:
