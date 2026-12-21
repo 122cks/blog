@@ -22,6 +22,13 @@ REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 
 MY_CAMPAIGN_REFERER = "https://www.reviewnote.co.kr/users/my_campaign?menuLayout=true"
+MY_CAMPAIGN_URL = MY_CAMPAIGN_REFERER
+# 신청/선정 목록은 my_campaign 페이지 카드에서 읽는다(2026-12-21 사용자 확인).
+# 기존 applies/myCampaigns?tab=all API는 과거 등록완료·미선정 건이 앞쪽을
+# 채워 수집 상한에 걸리고, 새로 선정된 인라이크(#1590689)가 상태 확인불가/
+# 범위 밖으로 밀려 시트에 들어가지 않았다. my_campaign 카드는 #ID와
+# D-day·리뷰 등록·신청 N/M·취소·수정하기·등록 완료 표식이 한 카드에 있어
+# 1회 요청으로 현재 신청/선정 상태를 그대로 판정할 수 있다.
 # 선정/신청 목록은 요청 횟수를 늘리지 않고(각각 최대 2페이지) 페이지당
 # limit=100을 명시해 스캔 범위를 넓힌다. 기존에는 size 파라미터가 URL에
 # 있을 때만 target을 넣고 수집 상한도 50건이라, tab=all의 과거 미선정·
@@ -887,6 +894,149 @@ def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT,
     return result
 
 
+
+_MY_CAMPAIGN_MARKERS = {
+    "campaign", "리뷰 등록", "등록 완료", "수정하기", "취소",
+    "블로그", "인스타그램", "유튜브", "클립", "방문형", "포장", "배송형",
+    "오늘 선정 마감",
+}
+
+
+def _my_campaign_status(lines):
+    """my_campaign 카드 표식으로 상태를 판정한다.
+
+    - 리뷰 등록(+D-day): 선정되어 리뷰 등록 대기 = 선정(체험중)
+    - 신청 N/M: 신청중. 이때의 '취소'는 취소 버튼이라 상태가 아니다.
+    - 수정하기/등록 완료: 리뷰 등록 완료 계열
+    - 취소만 있음: 취소
+    표식이 없으면 빈 값(상태 확인불가)으로 둔다.
+    """
+    text = "\n".join(lines)
+    if "리뷰 등록" in lines:
+        return "APPROVED"
+    if re.search(r"신청\s*\n?\s*[\d,]+\s*\n?\s*/\s*[\d,]+", text):
+        return "APPLIED"
+    if "등록 완료" in lines or "수정하기" in lines:
+        return "COMPLETE"
+    if "취소" in lines:
+        return "CANCELED"
+    return ""
+
+
+def parse_my_campaign_cards(raw, today=None):
+    """my_campaign HTML/텍스트에서 신청/선정 카드 레코드를 추출한다.
+
+    카드 순서(사용자 확인 화면): #ID, campaign, D-n/신청 N/M/취소 등,
+    업체명, 제공, 블로그, 방문형/포장, 0 P. 이미 파싱한 건은 ID 기준
+    중복 제거하고, 웹훅 upsert가 기존 행을 갱신만 하게 한다.
+    """
+    if today is None:
+        today = get_kst_now().date()
+    text = clean_text(raw or "")
+    if "#" not in text:
+        # 서버 렌더링이 없고 RSC 스크립트에만 데이터가 있는 경우 대비
+        text = clean_text(html.unescape(raw or "").replace("\\u0023", "#"))
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    starts = [i for i, l in enumerate(lines)
+              if re.fullmatch(r"#\d{5,}", l)]
+    records = []
+    seen = set()
+    for pos, start in enumerate(starts):
+        end = starts[pos + 1] if pos + 1 < len(starts) else len(lines)
+        card = lines[start:end]
+        cid = card[0][1:]
+        if cid in seen:
+            continue
+        seen.add(cid)
+        status = _my_campaign_status(card)
+        # 업체명·제공: 표식/숫자 줄을 뺀 첫 두 줄
+        content = []
+        skip_next_numbers = False
+        for line in card[1:]:
+            if line in _MY_CAMPAIGN_MARKERS:
+                continue
+            if re.fullmatch(r"D-\d+|D-DAY|\d+\s*일 남음|오늘 선정 마감", line):
+                continue
+            if line == "신청":
+                skip_next_numbers = True
+                continue
+            if skip_next_numbers and re.fullmatch(r"[\d,]+|/\s*[\d,]+", line):
+                continue
+            skip_next_numbers = False
+            if re.fullmatch(r"[\d,]+\s*P", line):
+                continue
+            content.append(line)
+        title = content[0] if content else ""
+        if not title:
+            continue
+        offer = content[1] if len(content) > 1 else ""
+        record = {
+            "id": int(cid),
+            "title": title,
+            "offer": offer,
+            "channel": "BLOG" if "블로그" in card else "",
+            "_applyStatus": status,
+            "_source": "my_campaign",
+        }
+        dday = next((re.fullmatch(r"D-(\d+)", l) for l in card
+                     if re.fullmatch(r"D-\d+", l)), None)
+        if dday and status == "APPROVED":
+            record["reviewEndAt"] = (
+                today + timedelta(days=int(dday.group(1)))).isoformat()
+        apply_m = re.search(
+            r"신청\s*\n\s*([\d,]+)\s*\n\s*/\s*([\d,]+)",
+            "\n".join(card))
+        if apply_m:
+            record["applicantCount"] = int(apply_m.group(1).replace(",", ""))
+            record["recruitCount"] = int(apply_m.group(2).replace(",", ""))
+        records.append(record)
+    return records
+
+
+def fetch_my_campaign(session, stats=None):
+    """my_campaign 페이지를 1회만 읽어 신청/선정 카드를 반환한다.
+
+    기존 신청 API 최대 2페이지보다 요청이 적고, 페이지 중복으로 인한
+    coverage_warning도 생기지 않는다. 카드가 0건이면 로그인/구조 문제로
+    보고 중단 신호를 남긴다(신청 0건으로 단정하지 않음).
+    """
+    if STOP_REQUESTS:
+        return []
+    res = None
+    for attempt in (1, 2):
+        try:
+            res = session.get(MY_CAMPAIGN_URL, timeout=(15, 90),
+                              allow_redirects=False)
+            break
+        except requests.Timeout as exc:
+            if attempt == 1:
+                time.sleep(30)
+                continue
+            mark_stop("timeout", f"my_campaign 타임아웃({type(exc).__name__})")
+            return []
+        except Exception as exc:
+            mark_stop("error", f"my_campaign 요청 실패({type(exc).__name__})")
+            return []
+    if res.status_code in (301, 302, 303, 307, 308, 401):
+        mark_stop("auth_expired",
+                  f"my_campaign 인증 만료 추정 (HTTP {res.status_code})")
+        return []
+    if res.status_code in (403, 429):
+        mark_stop("restricted", f"my_campaign HTTP {res.status_code} 제한 감지")
+        return []
+    if res.status_code != 200:
+        mark_stop("error", f"my_campaign HTTP {res.status_code}")
+        return []
+    _fix_encoding(res)
+    records = parse_my_campaign_cards(res.text)
+    if stats is not None:
+        stats.update({"scanned": len(records), "unique": len(records),
+                      "pageSizes": [len(records)], "duplicateScanned": 0,
+                      "truncated": 0, "target": TARGET_COUNT})
+    if not records:
+        mark_stop("error", "my_campaign 카드 0건(로그인/페이지 구조 확인 필요)")
+    return records
+
 def fetch_campaign_detail_once(session, cid):
     if not cid:
         return {}, "no-id"
@@ -1728,9 +1878,7 @@ def main():
     if not STOP_REQUESTS:
         time.sleep(LIST_PAGE_DELAY)  # 직전 요청과 간격 유지
     applied_stats = {}
-    applied_raw = fetch_campaigns_paginated(
-        session, REVIEWNOTE_APPLIED_API_URL, TARGET_COUNT,
-        stats=applied_stats)
+    applied_raw = fetch_my_campaign(session, stats=applied_stats)
     # 신청 목록 API가 중단 없이 끝났을 때만 대조완료로 보고
     # removedAppliedIds를 보낸다(실패 회차 오삭제 방지).
     applied_checked = not STOP_REQUESTS
@@ -1739,6 +1887,39 @@ def main():
     # APPROVED 상태를 잃었다. 두 레코드를 합쳐 진행된 상태를 보존한다.
     merged_campaigns = merge_applied_and_selected(
         applied_raw, selected_campaigns)
+
+    # my_campaign에서 선정으로 확인됐지만 선정 API 목록에 없던 건
+    # (인라이크 등)도 블로그 체험단 행으로 보낸다. 이미 보낸 ID는
+    # 제외해 중복 행을 만들지 않고 기존 행 갱신만 하게 한다.
+    _sent_item_ids = {
+        str(it.get("link", "")).rstrip("/").rsplit("/", 1)[-1]
+        for it in items}
+    for c in merged_campaigns:
+        cid = c.get("id")
+        if not cid or str(cid) in _sent_item_ids:
+            continue
+        if map_status_label(c, profile_active_ids) != "선정(체험중)":
+            continue
+        store_name = _s(c.get("title"))
+        if not store_name:
+            continue
+        channel = str(c.get("channel") or "").upper()
+        items.append({
+            "targetSheet": ("릴스 체험단" if channel in
+                            ("INSTAGRAM", "REELS", "CLIP", "SHORTS")
+                            else "블로그 체험단"),
+            "platform": "리뷰노트",
+            "region": parse_region(c),
+            "storeName": store_name,
+            "deadline": format_date(
+                c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
+            "availableTime": extract_available_time(c),
+            "benefit": _s(c.get("offer")),
+            "note": "체험중",
+            "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
+            "contact": extract_contact(c),
+        })
+        selected_ids.add(str(cid))
 
     applied_items = []
     removed_applied_ids = []
