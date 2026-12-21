@@ -19,6 +19,10 @@ parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으�
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
   신청 300명 이상 = 후보, 지역 밖 서울·경기·인천 20:1 이상 =
   추천, 기준 통과 없으면 플랫폼별 최소 1건 추천.
+- 후보 스캔 진단: 목록에서 실제로 스캔한 카드 수와 지역·경쟁률·
+  채널 등 탈락 사유별 건수를 parseStatus 사유와 counts에 남긴다
+  (리뷰노트와 동일). 후보 0건이 실제 없음인지 카드 추출 실패인지
+  스캔 0건 여부로 구분하기 위함이며, 추가 접속은 하지 않는다.
 - 실행 창: 평일 03:00·12:00 / 주말 06:00·13:00 KST부터 45분. 수동 검증은 POPOMON_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
   응답 90초, 30초 대기 후 1회 재시도. 429·403·제한·캡차는
@@ -337,7 +341,12 @@ def parse_status_payload(status=None, reason="", counts=None):
     if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
             and status in (None, "not_found"):
         status = STOP_KIND
-        reason = STOP_REASON or reason
+        # 호출부가 남긴 진단(후보 스캔·탈락 사유 등)을 중단 사유로
+        # 덮지 않고 함께 남긴다. 300자 절단에서도 진단이 먼저 보인다.
+        if reason and STOP_REASON and STOP_REASON not in reason:
+            reason = f"{reason}·중단:{STOP_REASON}"
+        else:
+            reason = reason or STOP_REASON
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
     return {
@@ -1240,39 +1249,151 @@ def applied_has_blanks(items):
         for it in items)
 
 
-def candidate_status(c, applied_ids, seen_ids):
-    """후보/추천 상태 반환, 탈락이면 빈 문자열.
+def candidate_evaluation(c, applied_ids, seen_ids):
+    """(후보/추천 상태, 탈락 사유 키) 반환. 통과면 사유 키는 빈 문자열.
 
     포함 지역 경쟁률 5:1 이상 또는 신청 300명 이상 = 후보.
     지역 밖 서울·경기·인천 경쟁률 20:1 이상 = 추천(지역 밖 고경쟁률).
+    판정 순서·기준은 기존 candidate_status와 동일하고, 탈락 사유만
+    함께 돌려줘 후보 스캔 진단(parseStatus)에 남긴다.
     """
-    if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
-        return ""
+    if c["campaignId"] in applied_ids:
+        return "", "applied"
+    if c["campaignId"] in seen_ids:
+        return "", "duplicate_candidate"
     if not c["link"] or not c["name"]:
-        return ""
+        return "", "missing_link_name"
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
-        return ""
+        return "", "channel"
     if _is_closed_text(head):
-        return ""
+        return "", "closed"
     a, r = c["applicants"], c["recruit"]
     kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                        exclude_text=f"{c['region']} {head[:80]}")
-    if not a or (not r and a < 300):
-        return ""
+    if not a:
+        return "", "applicant_missing"
+    if not r and a < 300:
+        return "", "recruit_missing"
     if not r:
         if kind == "포함":
-            return "후보"
-        return "추천(신청 400명 이상)" if kind == "추천" and a >= 400 else ""
+            return "후보", ""
+        if kind == "추천" and a >= 400:
+            return "추천(신청 400명 이상)", ""
+        if kind == "제외":
+            return "", "excluded_region"
+        if kind == "지역밖":
+            return "", "outside_region"
+        return "", "capital_below_threshold"
     if kind == "포함" and (a / r >= 5 or a >= 300):
-        return "후보"
+        return "후보", ""
     if kind == "포함" and a / r >= 3:
-        return "추천(조건은 안 맞지만 추천)"
+        return "추천(조건은 안 맞지만 추천)", ""
     if kind == "추천" and a >= 400:
-        return "추천(신청 400명 이상)"
+        return "추천(신청 400명 이상)", ""
     if kind == "추천" and a / r >= 20:
-        return "추천(지역 밖 고경쟁률)"
-    return ""
+        return "추천(지역 밖 고경쟁률)", ""
+    if kind == "제외":
+        return "", "excluded_region"
+    if kind == "지역밖":
+        return "", "outside_region"
+    if kind == "포함":
+        return "", "included_below_threshold"
+    return "", "capital_below_threshold"
+
+
+def candidate_status(c, applied_ids, seen_ids):
+    """후보/추천 상태 반환, 탈락이면 빈 문자열(기존 호출 호환)."""
+    return candidate_evaluation(c, applied_ids, seen_ids)[0]
+
+
+# 후보 스캔 진단 키 -> parseStatus counts 키. 리뷰노트와 같은 이름을
+# 써서 조회 기록에서 플랫폼끼리 같은 의미로 읽히게 한다.
+_CANDIDATE_SCAN_COUNT_KEYS = {
+    "applied": "candidateAppliedExcluded",
+    "duplicate_candidate": "candidateDuplicateCandidate",
+    "missing_link_name": "candidateMissingLinkName",
+    "channel": "candidateChannelExcluded",
+    "closed": "candidateClosedExcluded",
+    "applicant_missing": "candidateApplicantMissing",
+    "recruit_missing": "candidateRecruitMissing",
+    "excluded_region": "candidateExcludedRegion",
+    "outside_region": "candidateOutsideRegion",
+    "included_below_threshold": "candidateIncludedBelowThreshold",
+    "capital_below_threshold": "candidateCapitalBelowThreshold",
+}
+
+_REGION_SCAN_COUNT_KEYS = {
+    "포함": "candidateIncludedRegionScanned",
+    "추천": "candidateCapitalRegionScanned",
+    "제외": "candidateExcludedRegionScanned",
+    "지역밖": "candidateOutsideRegionScanned",
+}
+
+
+def _new_candidate_scan_stats():
+    stats = {"candidateScanned": 0, "candidateUniqueScanned": 0,
+             "candidateDuplicateScanned": 0, "candidatePassed": 0,
+             "candidateFallback": 0, "candidateFinal": 0}
+    for key in _CANDIDATE_SCAN_COUNT_KEYS.values():
+        stats[key] = 0
+    for key in _REGION_SCAN_COUNT_KEYS.values():
+        stats[key] = 0
+    return stats
+
+
+def _record_candidate_scan(stats, scanned_ids, c, status, reason_key):
+    """스캔 카드 1건을 진단에 기록한다. 고유 카드면 True.
+
+    같은 캠페인이 목록에 중복으로 떠도 탈락 사유는 고유 카드
+    기준으로 한 번만 세고, 중복 스캔 건수는 따로 센다. 그래서
+    고유 스캔 = 기준 통과 + 탈락 사유 합계가 항상 성립한다.
+    """
+    stats["candidateScanned"] += 1
+    cid = str(c.get("campaignId") or "")
+    if cid and cid in scanned_ids:
+        stats["candidateDuplicateScanned"] += 1
+        return False
+    if cid:
+        scanned_ids.add(cid)
+    stats["candidateUniqueScanned"] += 1
+    head = (c.get("text") or "")[:600]
+    kind = region_kind(
+        f"{c.get('region', '')} {c.get('name', '')} {head[:200]}",
+        exclude_text=f"{c.get('region', '')} {head[:80]}")
+    stats[_REGION_SCAN_COUNT_KEYS[kind]] += 1
+    if status:
+        stats["candidatePassed"] += 1
+    elif reason_key in _CANDIDATE_SCAN_COUNT_KEYS:
+        stats[_CANDIDATE_SCAN_COUNT_KEYS[reason_key]] += 1
+    return True
+
+
+def _candidate_scan_reason(stats):
+    """parseStatus 사유에 넣을 후보 스캔·탈락 요약(짧게).
+
+    스캔 0건이면 카드 추출 자체가 안 된 것으로 읽히게 명시하고,
+    스캔이 있는데 후보 0건이면 탈락 사유 합계로 실제 없음임을
+    확인할 수 있게 한다.
+    """
+    if not stats["candidateScanned"]:
+        return "후보 스캔 0건(카드 추출 0건·실제 없음/추출 실패 구분 필요)"
+    return (
+        f"후보 스캔 {stats['candidateScanned']}건"
+        f"(고유 {stats['candidateUniqueScanned']}·"
+        f"중복 {stats['candidateDuplicateScanned']})·"
+        f"기준통과 {stats['candidatePassed']}건·"
+        f"최소1건추천 {stats['candidateFallback']}건·"
+        f"탈락 채널 {stats['candidateChannelExcluded']}·"
+        f"마감 {stats['candidateClosedExcluded']}·"
+        f"신청자수미추출 {stats['candidateApplicantMissing']}·"
+        f"경쟁률확인불가 {stats['candidateRecruitMissing']}·"
+        f"지역제외 {stats['candidateExcludedRegion']}·"
+        f"지역밖 {stats['candidateOutsideRegion']}·"
+        f"경쟁률미달 포함 {stats['candidateIncludedBelowThreshold']}/"
+        f"지역밖 {stats['candidateCapitalBelowThreshold']}·"
+        f"신청중복 {stats['candidateAppliedExcluded']}·"
+        f"링크업체명없음 {stats['candidateMissingLinkName']}")
 
 
 def fallback_candidate(cards, applied_ids, seen_ids):
@@ -1532,7 +1653,11 @@ def main():
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
-        send_webhook(session, [], [], counts={"detailCalls": 0})
+        # 후보 스캔 전에 중단된 회차는 스캔 0건으로 남겨, 스캔했는데
+        # 후보가 없는 회차와 구분한다(사유는 중단 사유가 우선).
+        send_webhook(session, [], [],
+                     counts={"detailCalls": 0, "candidateScanned": 0,
+                             "candidateUniqueScanned": 0})
         return
     if not applied_checked:
         print("신청 목록 근거를 확인하지 못해 신청목록 확인불가로 "
@@ -1587,6 +1712,8 @@ def main():
     candidates = {}
     all_cards = []
     search_calls = 0
+    scan_stats = _new_candidate_scan_stats()
+    scanned_ids = set()
     for label, path in SEARCH_URLS:
         if STOP or search_calls >= MAX_SEARCH_CALLS:
             break
@@ -1606,7 +1733,10 @@ def main():
         all_cards.extend(cards)
         kept = 0
         for c in cards:
-            st = candidate_status(c, applied_ids, candidates)
+            st, reject_key = candidate_evaluation(
+                c, applied_ids, candidates)
+            _record_candidate_scan(scan_stats, scanned_ids, c, st,
+                                   reject_key)
             if st:
                 c["cand_status"] = st
                 candidates[c["campaignId"]] = c
@@ -1620,6 +1750,7 @@ def main():
         if fb:
             fb["cand_status"] = "추천(플랫폼별 최소 1건)"
             candidates[fb["campaignId"]] = fb
+            scan_stats["candidateFallback"] = 1
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
     ordered = sorted(
@@ -1672,18 +1803,30 @@ def main():
                        applied_checked=applied_checked,
                        status=c.get("cand_status", "후보"))
         for c in ordered]
+    scan_stats["candidateFinal"] = len(candidate_items)
+    scan_reason = _candidate_scan_reason(scan_stats)
+    print(f"{PLATFORM_NAME} {scan_reason}", flush=True)
+    # 스캔 진단을 사유 맨 앞에 둔다. 신청 상태 요약·발견 라벨이
+    # 길어도 300자 절단에서 스캔 건수·탈락 사유가 먼저 남는다.
+    if applied_checked:
+        final_reason = (scan_reason + "·"
+                        + _applied_status_reason(status_counts,
+                                                 applied_items))
+    else:
+        final_reason = (scan_reason
+                        + "·신청 목록 내용 근거 확인 불가(고정 경로 "
+                        "/next/mycampaign, 발견 라벨: "
+                        + ",".join(diag_labels[:12]) + ")")
     send_webhook(session, applied_items, candidate_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  status=None if applied_checked else "not_found",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_checked else (
-                     "신청 목록 내용 근거 확인 불가(고정 경로 "
-                     "/next/mycampaign, 발견 라벨: "
-                     + ",".join(diag_labels[:12]) + ")"),
+                 reason=final_reason,
                  counts={"detailCalls": detail_calls,
                          "appliedChecked": 1 if applied_checked else 0,
                          "removed": len(removed_applied_ids),
                          **_applied_status_count_fields(status_counts),
+                         **scan_stats,
                          "searchCalls": search_calls,
                          "searchCards": len(all_cards)})
 
