@@ -96,7 +96,14 @@ def diagnose_not_found(page, final_path=""):
         kind = "로그인 페이지 문구 발견 -> 쿠키 만료·비로그인 추정"
     else:
         kind = "로그인 문구 없음 -> 페이지 구조·추출 규칙 확인 필요"
-    return f"{kind} (최종 경로 {final_path or '미확인'})"
+    # 값은 남기지 않고 구조 서명만: 등급 단어 종류 수·참여점수 문구
+    # 유무로 JS 셸인지 등급표인지 다음 회차에 구분할 수 있게 한다.
+    grade_kinds = len({w for w in GRADE_WORDS
+                       if re.search(re.escape(w), page or "", re.I)})
+    sig = (f"등급단어 {grade_kinds}종·"
+           f"참여점수문구 {'있음' if '참여점수' in (page or '') else '없음'}·"
+           f"본문 {len(page or '')}자")
+    return f"{kind} (최종 경로 {final_path or '미확인'}, {sig})"
 GRADE_WORDS = ["NEW", "BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND",
                "VIP", "VVIP", "BASIC", "PREMIUM", "브론즈", "실버",
                "골드", "플래티넘", "다이아몬드"]
@@ -275,7 +282,8 @@ def _script_grade_values(txt, keys):
                 if g:
                     values.add(g)
         # 중첩 객체: "membership":{"name":"SILVER"} / {"grade":"SILVER"}
-        for m in re.finditer(head + r'\{([^{}]{0,300})\}', txt, flags=re.I):
+        for m in re.finditer(head + r'[\[\{]([^{}]{0,300})\}', txt,
+                             flags=re.I):
             inner = m.group(1)
             for sub in ("name", "label", "title", "text", "value",
                         "grade", "tier", "level", "membership", "등급"):
@@ -436,6 +444,23 @@ def value_before_label(text, labels):
     return None
 
 
+def fraction_before_label(text, labels):
+    """'14/10\n12월 신청횟수' 역순 분수 표기에서 (분자, 분모)를 찾는다.
+
+    레뷰 멤버십 모달 통계(신청횟수 14/10·출석 16/5, 2026-12-21
+    화면 확인)가 값 위/라벨 아래 형태라 라벨 뒤 숫자만 읽으면
+    다음 통계 값을 잘못 가져온다.
+    """
+    for label in labels:
+        pat = re.compile(r"(?<![\d/])([\d,]+)\s*/\s*([\d,]+)\s*\n\s*"
+                         r"(?:\d{1,2}월\s*)?" + re.escape(label) +
+                         r"(?![가-힣])")
+        m = pat.search(text)
+        if m:
+            return _num(m.group(1)), _num(m.group(2))
+    return None, None
+
+
 def labelled_grade(text):
     """'등급: X' / '내 등급 X' 형태의 등급 표기를 찾는다."""
     g = membership_sentence_grade(text)
@@ -468,7 +493,7 @@ def labelled_grade(text):
 def metric_item(cfg, now, source_url, grade="", blog_index=None,
                 total_score=None, exposure_score=None, visitors=None,
                 neighbors=None, daily_visitors=None, note="",
-                index_score=None):
+                index_score=None, membership_score=None):
     return {
         "platform": cfg["platform"],
         "date": now.strftime("%Y-%m-%d"),
@@ -482,6 +507,8 @@ def metric_item(cfg, now, source_url, grade="", blog_index=None,
         "blogIndex": blog_index if blog_index is not None else "",
         "dailyVisitors": daily_visitors if daily_visitors is not None else "",
         "indexScore": index_score if index_score is not None else "",
+        "membershipScore": (membership_score
+                            if membership_score is not None else ""),
         "note": note,
         "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "sourceUrl": source_url,
@@ -631,19 +658,34 @@ def extract_revu(cfg, text, raw, now, url):
     if participate is None:
         participate = json_number(raw, ["participateScore",
                                         "participationScore",
+                                        "participatePoint",
+                                        "participationPoint",
                                         "gradeScore", "gradePoint"])
+    # 모달 통계 역순 분수: 신청횟수 14/10·커뮤니티 출석 16/5
+    # (2026-12-21 화면 확인값과 같은 항목만, 없으면 지어내지 않음).
+    apply_used, apply_limit = fraction_before_label(
+        text, ["신청횟수", "신청 횟수"])
+    attend_used, attend_limit = fraction_before_label(
+        text, ["커뮤니티 출석", "출석"])
     if not grade and exposure is None and visitors is None \
             and participate is None:
         return None, []
+    # 참여점수는 지표 시트 '멤버십점수' 열에도 매핑한다(수동 기록
+    # 2026-12-21 SILVER·멤버십점수 2와 같은 열). detail에도 남긴다.
     item = metric_item(cfg, now, url, grade=grade,
                        exposure_score=exposure, visitors=visitors,
                        neighbors=neighbors,
-                       note="마이페이지 대시보드 등급(직접 요청 차단 이력 있어 "
-                            "406 시 즉시 중단)")
+                       membership_score=participate,
+                       note="마이페이지 대시보드 등급·참여점수(직접 요청 "
+                            "차단 이력 있어 406 시 즉시 중단)")
     return item, detail_items(cfg, now, url,
                               [("노출점수", exposure), ("방문자", visitors),
                                ("이웃수", neighbors),
-                               ("참여점수", participate)])
+                               ("참여점수", participate),
+                               ("신청횟수", apply_used),
+                               ("신청횟수한도", apply_limit),
+                               ("커뮤니티출석", attend_used),
+                               ("커뮤니티출석한도", attend_limit)])
 
 
 EXTRACTORS = {

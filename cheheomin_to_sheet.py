@@ -502,7 +502,11 @@ def extract_posting_guide_detail(text):
         if len(rest) >= 5:
             parts.append(rest)
         for nxt in lines[i + 1:i + 7]:
-            if _SECTION_BREAK_RE.search(nxt) and len(nxt) <= 30:
+            # 구간 라벨로 시작하는 짧은 줄에서만 끊는다. 가이드 본문에
+            # '키워드' 같은 단어가 들어간 내용 줄에서 끊지 않는다.
+            if len(nxt) <= 30 and re.match(
+                    r"^[\[\(【]?\s*(?:" + _SECTION_BREAK_RE.pattern + r")",
+                    nxt):
                 break
             parts.append(nxt)
             if sum(len(p) for p in parts) > 400:
@@ -1063,6 +1067,13 @@ def extract_deadline(text, keywords):
             cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
         elif "신청" in kw or "모집" in kw:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
+        elif "발표" in kw:
+            # 발표일은 단일 날짜다. 뒤 체험/리뷰 기간의 마지막 날짜를
+            # 발표일로 오인하지 않게 그 구간 앞에서 끊는다
+            # (예: '발표 12.23 체험 12.24~01.05' -> 12/23).
+            cut_re = (r"체험\s*(기간|가능)|방문\s*(기간|가능)|"
+                      r"리뷰\s*(마감|등록|기간)|후기\s*마감|"
+                      r"신청\s*(마감|기간)|모집\s*(마감|기간)")
         else:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감"
         for km in re.finditer(re.escape(kw), text):
@@ -1081,7 +1092,7 @@ def extract_deadline(text, keywords):
             if not dates or dates[0].start() > 30:
                 continue
             pick = dates[0]
-            if len(dates) >= 2 and re.search(
+            if "발표" not in kw and len(dates) >= 2 and re.search(
                     r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
                 pick = dates[-1]
             y = pick.group(1)

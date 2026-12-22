@@ -513,7 +513,11 @@ def extract_posting_guide_detail(text):
         if len(rest) >= 5:
             parts.append(rest)
         for nxt in lines[i + 1:i + 7]:
-            if _SECTION_BREAK_RE.search(nxt) and len(nxt) <= 30:
+            # 구간 라벨로 시작하는 짧은 줄에서만 끊는다. 가이드 본문에
+            # '키워드' 같은 단어가 들어간 내용 줄에서 끊지 않는다.
+            if len(nxt) <= 30 and re.match(
+                    r"^[\[\(【]?\s*(?:" + _SECTION_BREAK_RE.pattern + r")",
+                    nxt):
                 break
             parts.append(nxt)
             if sum(len(p) for p in parts) > 400:
@@ -640,6 +644,25 @@ def sheet_fill_fields_from_obj(obj, store_name=""):
         "nearestStation": (station or fields["nearestStation"])[:60],
         "tmapUrl": fields["tmapUrl"] or extract_tmap_url_detail(
             coord_text, store_name),
+    }
+
+
+def _competition_fields(c, detail=None):
+    """신청자수/모집인원/경쟁률 (목록·상세 응답에 있을 때만).
+
+    선정 건도 applicantCount/infNum이 응답에 있으면 블로그 체험단
+    T열(경쟁률)을 채울 수 있다. 없으면 빈 값으로 두고 지어내지 않는다.
+    """
+    a = _to_int((c or {}).get("applicantCount"))
+    r = _to_int((c or {}).get("infNum"))
+    if a is None and detail:
+        a = _to_int(detail.get("applicantCount"))
+    if r is None and detail:
+        r = _to_int(detail.get("infNum"))
+    return {
+        "applicants": a if a is not None else "",
+        "recruit": r if r is not None else "",
+        "competitionRatio": round(a / r, 1) if a is not None and r else "",
     }
 
 
@@ -2133,7 +2156,8 @@ def main():
         contact = extract_contact(c)
         fill_fields = sheet_fill_fields_from_obj(c, store_name)
         detail = {}
-        if cid and not rate_limited and (not has_clock_time(avail_time) or not contact or not fill_fields["address"]):
+        if cid and not rate_limited and (not has_clock_time(avail_time) or not contact or not fill_fields["address"]
+                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]):
             detail = get_detail(cid)
             detail_time = extract_available_time(detail)
             if has_clock_time(detail_time) or not avail_time:
@@ -2157,6 +2181,7 @@ def main():
             "businessGuide": extract_business_guide(c, detail),
             "keywords": extract_keywords(c, detail),
             **fill_fields,
+            **_competition_fields(c, detail),
         })
 
     print("2. 신청내역 목록 조회 중...", flush=True)
@@ -2193,6 +2218,17 @@ def main():
         if not store_name:
             continue
         channel = str(c.get("channel") or "").upper()
+        # 선정 API에 없던 건(인라이크 등)도 N~U 빈칸 보완 대상이다.
+        # 상세 상한(DEFAULT_MAX_DETAIL_CALLS)은 그대로 지킨다.
+        fill_fields = sheet_fill_fields_from_obj(c, store_name)
+        detail = {}
+        if not rate_limited and (not fill_fields["address"]
+                or not fill_fields["postingGuide"]
+                or not fill_fields["tmapUrl"]):
+            detail = get_detail(cid)
+            for _k, _v in sheet_fill_fields_from_obj(
+                    detail, store_name).items():
+                fill_fields[_k] = fill_fields.get(_k) or _v
         items.append({
             "targetSheet": ("릴스 체험단" if channel in
                             ("INSTAGRAM", "REELS", "CLIP", "SHORTS")
@@ -2203,10 +2239,14 @@ def main():
             "deadline": format_date(
                 c.get("reviewEndAt") or c.get("extendedReviewEndAt")),
             "availableTime": extract_available_time(c),
-            "benefit": _s(c.get("offer")),
+            "benefit": _s(c.get("offer") or detail.get("offer")),
             "note": "체험중",
             "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
-            "contact": extract_contact(c),
+            "contact": extract_contact(c) or extract_contact(detail),
+            "businessGuide": extract_business_guide(c, detail),
+            "keywords": extract_keywords(c, detail),
+            **fill_fields,
+            **_competition_fields(c, detail),
         })
         selected_ids.add(str(cid))
 
@@ -2252,7 +2292,8 @@ def main():
         fill_fields = sheet_fill_fields_from_obj(c, store_name)
 
         detail = {}
-        if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide or not fill_fields["address"]):
+        if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide or not fill_fields["address"]
+                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]):
             detail = get_detail(cid)
             possible_days = possible_days or _s(detail.get("possibleDays"))
             detail_time = extract_available_time(detail)
@@ -2287,6 +2328,7 @@ def main():
             "businessGuide": business_guide,
             "keywords": keywords,
             **fill_fields,
+            **_competition_fields(c, detail),
         })
 
     # 선정으로 확인된 ID는 옛 미선정 레코드 때문에 삭제 목록에 넣지 않는다.

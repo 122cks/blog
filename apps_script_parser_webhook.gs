@@ -500,6 +500,12 @@ function parserMergeCandidateRow_(row, col, item) {
     finalStatus = status;
   } else if (incomingClosed) {
     finalStatus = incomingClosed;
+  } else if (checked === false) {
+    // 이번 회차 신청 목록 대조를 못 했으면 과거 '미신청' 기록을
+    // 현재 상태로 유지하지 않는다(그 사이 신청했을 수 있음).
+    // 후보 수집 정상과 대조 확인불가를 분리해 표시한다
+    // (2026-12-22 강남맛집 구조문제추정 사례).
+    finalStatus = '신청목록 확인불가';
   } else if (checked === true || parserHint === '미신청') {
     finalStatus = '미신청';
   } else if (prevStatus === '미신청' || prevStatus === '종료' ||
@@ -508,17 +514,22 @@ function parserMergeCandidateRow_(row, col, item) {
   } else {
     finalStatus = '신청목록 확인불가';
   }
-  set('신청 상태', finalStatus);
+  // 상태·대조는 자리표시 보호(set)를 거치지 않고 강제 반영한다.
+  // '확인 불가(...)'가 자리표시로 분류돼 과거 '대조 완료'를 못 덮는
+  // 일을 막는다.
+  parserForceSet_(row, col, changed, '신청 상태', finalStatus);
 
   var finalCheck;
   if (parserIsAppliedStatus_(finalStatus) || checked === true) {
     finalCheck = '대조 완료';
+  } else if (checked === false) {
+    finalCheck = '확인 불가(이번 회차 신청목록 대조 불가)';
   } else if (prevCheck.indexOf('대조 완료') === 0) {
     finalCheck = prevCheck; // 과거 대조 완료 기록을 확인 불가로 되돌리지 않는다.
   } else {
     finalCheck = '확인 불가';
   }
-  set('신청목록 대조', finalCheck);
+  parserForceSet_(row, col, changed, '신청목록 대조', finalCheck);
 
   if (!incomingCheckedAt || !isNaN(incomingCheckedMs)) {
     set('마지막 확인 회차', parserRoundLabel_(item.checkedAt));
@@ -542,9 +553,14 @@ function parserIsAppliedStatus_(status) {
 // 자리표시(미확인) 값인지. 실제 값을 덮거나 '채워진 값'으로 세지 않는다.
 function parserIsPlaceholder_(v) {
   var s = parserText_(v).replace(/\s+/g, '');
-  return !s || s === '-' || s === '#' || s === '확인불가' || s === '미확인' ||
-    s === '링크확인불가' || s === '시간확인불가' || s === '없음(미확인)' ||
-    s === 'null' || s === 'undefined' || s === 'NaN';
+  if (!s || s === '-' || s === '#' || s === '확인불가' || s === '미확인' ||
+      s === '링크확인불가' || s === '시간확인불가' || s === '없음(미확인)' ||
+      s === 'null' || s === 'undefined' || s === 'NaN') return true;
+  // '포스팅 가이드 미확인(캠페인 원본 확인 필요)'·'경쟁률 미확인(...)'
+  // ·'티맵 링크 미생성(좌표 확인 불가)' 같은 사유 문장도 자리표시다.
+  // 실제 값이 오면 덮어야 하는데, 자리표시로 안 보면 영원히 남는다
+  // (2026-12-22 블로그 체험단 S/T 0/8·U 5/8 사례).
+  return s.length <= 60 && /(미확인|미생성|확인불가)\(/.test(s);
 }
 
 function parserIsHttpLink_(v) {
@@ -1424,8 +1440,12 @@ function fillParserAppliedBlanks_(ss, data) {
         ? parserCleanOffer_(item[pair[1]])
         : (pair[0] === '티맵 링크' ? parserTmapUrl_(item)
           : parserText_(item[pair[1]]));
-      if ((pair[0] === '마감일' || pair[0] === '발표일') && val) {
+      if (pair[0] === '마감일' && val) {
         val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
+      } else if (pair[0] === '발표일' && val) {
+        // 발표일은 과거일 수 있다(선정 후). 마감일처럼 30일 넘게
+        // 과거면 내년으로 미는 보정을 적용하지 않는다.
+        val = parserNormalizeOneDate_(val, parserTodayKst_(), true) || val;
       }
       // 빈칸뿐 아니라 '확인 불가' 자리표시도 실제 값으로 채운다.
       if (parserIsPlaceholder_(cur) && val && !parserIsPlaceholder_(val)) {
@@ -1434,6 +1454,23 @@ function fillParserAppliedBlanks_(ss, data) {
         filled++;
       }
     });
+    // 신청자수/모집인원·경쟁률: 파서가 보낸 수치로 빈칸만 채운다
+    // (선정 후 신청자수 미표시 자리표시도 실제 수치가 오면 교체).
+    var compText = parserCompetitionText_(item.applicants, item.recruit,
+      item.competitionRatio);
+    if (compText) {
+      var pairText = compText.split(' ')[0];
+      [['신청자수/모집인원', pairText.indexOf('/') >= 0 ? pairText : ''],
+       ['경쟁률', compText]].forEach(function (pair) {
+        if (!(pair[0] in col) || !pair[1]) return;
+        var curC = parserText_(rows[rowIdx][col[pair[0]]]);
+        if (parserIsPlaceholder_(curC)) {
+          sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(pair[1]);
+          rows[rowIdx][col[pair[0]]] = pair[1];
+          filled++;
+        }
+      });
+    }
     // 업체명/링크: 빈칸·자리표시 채움 + 쓰레기 접두사 정리
     [['업체명', parserCleanName_(item.storeName)],
      ['링크', parserCleanLink_(item.link)]].forEach(function (pair) {
@@ -1959,9 +1996,27 @@ function appendParserStatus_(ss, st, candidateResult) {
   }
   var anomaly = anomalyLabels[status] || status;
   if (status !== 'ok' && reason) anomaly += ': ' + reason;
+  // 후보 수집 정상(status=ok)과 신청 목록 대조를 분리한다.
+  // appliedChecked=0/authState 실패인데 '신청 0건 대조·이상 없음'으로
+  // 기록하면 대조 완료로 오인한다(2026-12-22 강남맛집 사례).
+  var appliedUnchecked = (counts.appliedChecked != null &&
+      Number(counts.appliedChecked) === 0) ||
+    ['not_found', 'auth_failed', 'error', 'no_auth'].indexOf(
+      parserText_(counts.authState)) >= 0;
+  if ((status === 'ok' || status === 'coverage_warning') &&
+      appliedUnchecked) {
+    anomaly = '신청목록 대조 확인불가' +
+      (counts.authState ? '(' + counts.authState + ')' : '') +
+      (reason ? ': ' + reason : '');
+  }
 
   var loginResult;
-  if (status === 'ok' || status === 'coverage_warning') {
+  if ((status === 'ok' || status === 'coverage_warning') &&
+      appliedUnchecked) {
+    loginResult = '후보 수집 정상·신청목록 대조 확인불가' +
+      (counts.authState ? '(' + counts.authState + ')' : '');
+    if (status === 'coverage_warning') loginResult += ' / 수집 범위 경고';
+  } else if (status === 'ok' || status === 'coverage_warning') {
     loginResult = '신청 ' + (counts.applied != null ? counts.applied : '?') + '건 대조';
     if (counts.authState) loginResult += ' (인증 ' + counts.authState + ')';
     if (status === 'coverage_warning') loginResult += ' / 수집 범위 경고';
@@ -2200,7 +2255,9 @@ function parserNormalizeOneDate_(v, today, preserveExpired) {
     var yy = today.getFullYear();
     var mm = Number(md[1]), dd = Number(md[2]);
     var cand = new Date(yy, mm - 1, dd);
-    if (Math.round((today - cand) / 86400000) > 30) yy += 1;
+    // preserveExpired(발표일·기존 행)에서는 과거 M/D를 내년으로 밀지 않는다.
+    if (!preserveExpired &&
+        Math.round((today - cand) / 86400000) > 30) yy += 1;
     return parserIsoDate_(yy, mm, dd);
   }
   return s;
