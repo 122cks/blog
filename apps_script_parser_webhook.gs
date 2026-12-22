@@ -503,16 +503,20 @@ function parserMergeCandidateRow_(row, col, item) {
   } else if (checked === false) {
     // 이번 회차 신청 목록 대조를 못 했으면 과거 '미신청' 기록을
     // 현재 상태로 유지하지 않는다(그 사이 신청했을 수 있음).
-    // 후보 수집 정상과 대조 확인불가를 분리해 표시한다
-    // (2026-12-22 강남맛집 구조문제추정 사례).
-    finalStatus = '신청목록 확인불가';
+    // 후보 수집 정상과 대조 확인불가를 분리하고 사유를 구분해
+    // 표시한다(2026-12-22 강남맛집 구조문제추정 사례).
+    finalStatus = parserAppliedUncheckedLabel_(
+      item.platform, item.appliedCheckReason, prevCheck);
   } else if (checked === true || parserHint === '미신청') {
     finalStatus = '미신청';
   } else if (prevStatus === '미신청' || prevStatus === '종료' ||
              prevStatus === '미선정' || prevStatus === '만료') {
     finalStatus = prevStatus;
+  } else if (prevStatus.indexOf('신청목록 대조 불가') === 0) {
+    finalStatus = prevStatus; // 기존 사유 표기를 뭉개지 않는다.
   } else {
-    finalStatus = '신청목록 확인불가';
+    finalStatus = parserAppliedUncheckedLabel_(
+      item.platform, item.appliedCheckReason, prevCheck);
   }
   // 상태·대조는 자리표시 보호(set)를 거치지 않고 강제 반영한다.
   // '확인 불가(...)'가 자리표시로 분류돼 과거 '대조 완료'를 못 덮는
@@ -523,11 +527,15 @@ function parserMergeCandidateRow_(row, col, item) {
   if (parserIsAppliedStatus_(finalStatus) || checked === true) {
     finalCheck = '대조 완료';
   } else if (checked === false) {
-    finalCheck = '확인 불가(이번 회차 신청목록 대조 불가)';
+    finalCheck = parserAppliedUncheckedLabel_(
+      item.platform, item.appliedCheckReason, prevCheck);
   } else if (prevCheck.indexOf('대조 완료') === 0) {
     finalCheck = prevCheck; // 과거 대조 완료 기록을 확인 불가로 되돌리지 않는다.
+  } else if (prevCheck.indexOf('신청목록 대조 불가') === 0) {
+    finalCheck = prevCheck;
   } else {
-    finalCheck = '확인 불가';
+    finalCheck = parserAppliedUncheckedLabel_(
+      item.platform, item.appliedCheckReason, prevCheck);
   }
   parserForceSet_(row, col, changed, '신청목록 대조', finalCheck);
 
@@ -565,6 +573,46 @@ function parserIsPlaceholder_(v) {
 
 function parserIsHttpLink_(v) {
   return /^https?:\/\/[^\s]+$/i.test(parserText_(v));
+}
+
+// 신청목록 대조 불가 사유 구분(2026-12-22 사용자 지시): '확인 불가'로
+// 뭉개지 않고 인증 만료/경로 확인 불가/JS 렌더링/추출 실패/계정 없음
+// 등으로 구분한다. 파서가 appliedCheckReason을 보내면 그 값을 쓰고,
+// 없으면 플랫폼별 알려진 사유(2026-12-22 조회 기록 근거)로 채운다.
+function parserAppliedCheckReason_(platform, itemReason, prevCheck) {
+  var r = parserText_(itemReason);
+  if (r) return r;
+  var prev = parserText_(prevCheck);
+  var m = prev.match(/대조 불가\(([^)]+)\)/) ||
+          prev.match(/확인 불가\(([^)]+)\)/);
+  if (m && m[1] && m[1].indexOf('이번 회차') < 0 &&
+      m[1].indexOf('시트 대조') < 0) return m[1];
+  var known = {
+    '강남맛집': '구조 문제 추정(신청 목록 추출 실패)',
+    '리뷰플레이스': '경로 확인 불가',
+    '디너의여왕': '경로 확인 불가',
+    '체험인': '상태 표식 확인 불가(applied_unverified)',
+    '츄블': '경로 확인 불가',
+    '어디야체험단': '경로 확인 불가',
+    '스토리앤미디어': '경로 확인 불가',
+    '리뷰어스': '경로 확인 불가',
+    '아싸뷰': '인증 미인식 추정',
+    '모두모여체험단': '인증 미인식 추정',
+    '오마이블로그': '경로 확인 불가',
+    '헬로우리뷰': '계정 없음',
+    '리얼리뷰': '로그인벽(신청 목록 접근 불가)',
+    '포포몬': '추출 실패 의심(후보 스캔 0건)',
+    '뷰티의여왕': '인증 만료 추정',
+    '놀러와체험단': '접속 실패(타임아웃)',
+    '미블': '네이버 로그인 전용(대조 수단 없음)'
+  };
+  var plat = parserText_(platform);
+  if (known[plat]) return known[plat];
+  return '계정 미확인(신청 목록 대조 수단 없음)';
+}
+function parserAppliedUncheckedLabel_(platform, itemReason, prevCheck) {
+  return '신청목록 대조 불가(' +
+    parserAppliedCheckReason_(platform, itemReason, prevCheck) + ')';
 }
 
 // appliedChecked 3상태: true/false/알 수 없음(null)
@@ -608,12 +656,16 @@ function parserRegionKind_(region, storeName) {
   var excludeTokens = ['연수', '송도', '강화', '미추홀', '남동', '영종', '검단',
     '원미', '종로', '용산', '천호', '광진', '성북', '동작', '서초', '강남', '은평',
     '재택'];
-  var includeTokens = ['인천', '부천', '김포', '고양', '일산', '강서', '마곡',
+  // 김포는 본 리스트 포함이 아니라 '조건은 안 맞지만 추천' 2순위다
+  // (2026-12-22 사용자 지시). 김포·장기·구래·운양·풍무는 포함 토큰에서
+  // 빼고 별도 '김포' 종류로 분류해 경쟁률만으로 본리스트에 넣지 않는다.
+  var gimpoTokens = ['김포', '장기', '구래', '운양', '풍무'];
+  var includeTokens = ['인천', '부천', '고양', '일산', '강서', '마곡',
     '화곡', '발산', '영등포', '여의도', '문래',
     // 구·동 이름만 적힌 지역 표기 보완(포함 지역 안의 지명만)
     '부평', '계양', '청라', '소사', '오정', '역곡', '송내', '등촌', '염창',
-    '방화', '우장산', '까치산', '당산', '선유도', '장기', '구래', '운양',
-    '풍무', '대화', '주엽', '정발산', '화정', '행신'];
+    '방화', '우장산', '까치산', '당산', '선유도',
+    '대화', '주엽', '정발산', '화정', '행신'];
   var capitalTokens = ['서울', '경기', '인천', '수원', '성남', '용인', '화성',
     '안양', '안산', '평택', '의정부', '파주', '시흥', '광명', '군포', '하남',
     '오산', '양주', '구리', '안성', '포천', '의왕', '양평', '여주', '동두천',
@@ -628,6 +680,8 @@ function parserRegionKind_(region, storeName) {
   }
   var r = parserText_(region).replace(/\s+/g, '');
   if (!r) {
+    var nameGimpo = findToken(parserText_(storeName), gimpoTokens);
+    if (nameGimpo) return { kind: '김포', token: nameGimpo + '(업체명)' };
     var nameToken = findToken(parserText_(storeName), includeTokens);
     return nameToken
       ? { kind: '포함', token: nameToken + '(업체명)' }
@@ -635,14 +689,50 @@ function parserRegionKind_(region, storeName) {
   }
   var ex = findToken(r, excludeTokens);
   if (ex) return { kind: '제외', token: ex };
+  var gim = findToken(r, gimpoTokens);
+  if (gim) return { kind: '김포', token: gim };
   var inc = findToken(r, includeTokens);
   if (inc) return { kind: '포함', token: inc };
   // 지역이 '서울'처럼 넓게만 적힌 경우 업체명 지점으로 포함 여부를 보완한다.
+  var nameGim2 = findToken(parserText_(storeName), gimpoTokens);
+  if (nameGim2) return { kind: '김포', token: nameGim2 + '(업체명)' };
   var nameInc = findToken(parserText_(storeName), includeTokens);
   if (nameInc) return { kind: '포함', token: nameInc + '(업체명)' };
   var cap = findToken(r, capitalTokens);
   if (cap) return { kind: '수도권', token: cap };
   return { kind: '지역밖', token: r };
+}
+
+// 제공 내역 금액(원). '3만원 체험권'·'69000원상당'·'15~20만원'에서
+// 가장 큰 금액을 읽는다. 금액 표기가 없으면 ''.
+function parserOfferAmount_(offer) {
+  var t = parserText_(offer).replace(/,/g, '');
+  var best = '';
+  var re = /(\d+(?:\.\d+)?)\s*만\s*원/g, m;
+  while ((m = re.exec(t)) !== null) {
+    var v = Number(m[1]) * 10000;
+    if (best === '' || v > best) best = v;
+  }
+  re = /(\d{4,})\s*원/g;
+  while ((m = re.exec(t)) !== null) {
+    var v2 = Number(m[1]);
+    if (best === '' || v2 > best) best = v2;
+  }
+  return best;
+}
+// 김포 2순위 추천 기준: 제공이 괜찮은 것만(금액 3만원 이상 또는
+// 2인 식사·코스·세트 표기). 제공 미확인·금액 미표시는 추천하지 않는다.
+function parserGimpoOfferOk_(offer) {
+  var t = parserText_(offer);
+  if (!t || parserIsPlaceholder_(t)) return false;
+  var amount = parserOfferAmount_(t);
+  if (amount !== '' && amount >= 30000) return true;
+  if (/2인|코스|세트|뷔페|무한리필/.test(t)) return true;
+  // 금액 표기 없는 구체적 메뉴 제공(보쌈+쟁반막국수 등)은 괜찮은
+  // 제공으로 본다. 단 1인·음료/디저트 단품은 제외한다.
+  if (amount !== '') return false; // 3만원 미만 금액 표기
+  if (/1인|음료\s*1|디저트만|커피\s*1/.test(t)) return false;
+  return t.replace(/\s+/g, '').length >= 4;
 }
 
 // 행의 경쟁률·신청자수를 숫자로 읽는다. 경쟁률 열이 비면 신청/모집으로 계산.
@@ -819,8 +909,11 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
       parserHint = status;
     }
   }
-  if (status.indexOf('추천') === 0 || !status) {
-    status = check.indexOf('대조 완료') === 0 ? '미신청' : '신청목록 확인불가';
+  if (status.indexOf('추천') === 0 || !status ||
+      status === '신청목록 확인불가') {
+    status = check.indexOf('대조 완료') === 0 ? '미신청'
+      : parserAppliedUncheckedLabel_(
+          parserRowText_(row, col, '플랫폼'), '', check);
     parserForceSet_(row, col, changed, '신청 상태', status);
   }
   if (parserIsAppliedStatus_(status)) {
@@ -828,8 +921,11 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
       check = '대조 완료';
       parserForceSet_(row, col, changed, '신청목록 대조', check);
     }
-  } else if (!check) {
-    check = '확인 불가';
+  } else if (!check || check === '확인 불가' ||
+             check.indexOf('확인 불가(시트 대조') === 0 ||
+             check.indexOf('확인 불가(이번 회차') === 0) {
+    check = parserAppliedUncheckedLabel_(
+      parserRowText_(row, col, '플랫폼'), '', check);
     parserForceSet_(row, col, changed, '신청목록 대조', check);
   }
 
@@ -908,7 +1004,9 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     : '신청 ' + cr.applicants + '명';
   var caveats = [];
   if (timeClass.kind === '미확인') caveats.push('시간 확인불가');
-  if (check.indexOf('대조 완료') !== 0) caveats.push('신청목록 확인불가');
+  if (check.indexOf('대조 완료') !== 0) caveats.push(
+    check.indexOf('신청목록 대조 불가') === 0 ? check
+      : '신청목록 대조 불가');
   if (!hasLink) caveats.push('링크 미확보');
   if (expiry === '확인 불가') caveats.push('만료 여부 확인 불가');
 
@@ -931,6 +1029,15 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   } else if (region.kind === '미확인') {
     recommend = '판단불가(지역 미확인)';
     reason = '지역 미확인, ' + ratioText;
+  } else if (region.kind === '김포' &&
+             parserGimpoOfferOk_(parserRowText_(row, col, '제공'))) {
+    recommend = '조건밖 추천';
+    reason = '김포 2순위(본리스트 제외, 제공 괜찮음), ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '') + ', ' +
+      timeClass.reason;
+  } else if (region.kind === '김포') {
+    recommend = '비추천(김포·제공 미달)';
+    reason = '김포 2순위이나 제공 미확인/미달이라 추천 제외, ' + ratioText;
   } else if (region.kind === '포함' &&
              ((cr.ratio !== '' && cr.ratio >= 5) ||
               (cr.applicants !== '' && cr.applicants >= 300))) {

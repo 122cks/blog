@@ -490,7 +490,8 @@ def _applied_blank_count(items):
 def _merge_cards(old, new):
     """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
     def score(c):
-        return (1 if _explicit_status(c.get("text") or "") else 0,
+        return (1 if _explicit_status(c.get("statusPrefixText") or "")
+                or _explicit_status(c.get("text") or "") else 0,
                 1 if c.get("applicants") is not None else 0,
                 len(c.get("name") or ""), len(c.get("offer") or ""))
     keep, other = (new, old) if score(new) > score(old) else (old, new)
@@ -594,6 +595,10 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "competitionRatio": round(a / r, 1) if a is not None and r else "",
         "timeConfirmed": bool(possible_time),
         "appliedChecked": applied_checked,
+        # 대조 불가 사유를 뭉개지 않는다(2026-12-22): 이 플랫폼들은
+        # 신청 목록 경로를 확정하지 못한 경우에만 대조 불가다.
+        "appliedCheckReason": ("" if applied_checked
+                               else "경로 확인 불가"),
         "source": "parser",
         "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
     }
@@ -716,6 +721,29 @@ def fetch(session, url, label, allow_404=False, data=None):
     return res.text
 
 
+
+def _card_status_prefix(page, start):
+    """카드 링크 앞 상태 배지 구간(2026-12-22 가보자7·링블5·포블로그13).
+
+    신청 목록 배지는 상세 링크 앞 형제 요소에 있는 경우가 많은데
+    기존 parse_cards는 링크 위치부터만 잘라 배지를 버렸다(문서에는
+    '링크 앞 600자 포함'이라고 적혀 있었음). 이전 카드의 배지를
+    가져오지 않도록 직전 카드 경계(</li>·</tr>·</article>) 뒤부터,
+    경계가 없으면 링크 앞 300자만 본다. 이 구간은 상태 판정과
+    진단 토큰에만 쓰고 업체명·제공 추출에는 섞지 않는다.
+    """
+    window = page[max(0, start - 800):start]
+    cut = 0
+    for m in re.finditer(r"</(?:li|tr|article)>", window, re.I):
+        cut = m.end()
+    if not cut:
+        window = window[-300:]
+    else:
+        window = window[cut:]
+    # 링크 매칭은 <a ... href= 중간에서 시작하므로 끝에 남는 미완성
+    # 태그 조각(<a 등)이 배지 줄 끝에 붙어 판정을 막지 않게 자른다.
+    return re.sub(r"<[^>]*$", "", window)
+
 def parse_cards(page):
     """캠페인 상세 링크 주변 텍스트로 카드 구성(링크 앞 600자 포함)."""
     matches = list(CARD_LINK_RE.finditer(page))
@@ -729,13 +757,14 @@ def parse_cards(page):
         cid = m.group(2)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         inner = page[m.start():min(end, m.start() + 12000)]
-        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner)
+        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner,
+                         _card_status_prefix(page, m.start()))
         # 같은 캠페인이 채널별로 중복되면 병합한다(상태 배지 보존).
         by_id[cid] = _merge_cards(by_id[cid], card) if cid in by_id else card
     return list(by_id.values())
 
 
-def card_dict(link, cid, inner):
+def card_dict(link, cid, inner, prefix=""):
     text = clean(inner)
     # title 속성(디너의여왕·링블 h3)이 있으면 제목으로 우선 쓴다.
     attr = re.search(r"title\s*=\s*[\'\"]([^\'\"]{2,120})[\'\"]", inner)
@@ -789,7 +818,10 @@ def card_dict(link, cid, inner):
     return {"campaignId": cid, "link": link, "region": region,
             "name": name, "offer": offer, "applicants": applicants,
             "recruit": recruit, "text": text,
-            "statusAttrTokens": _raw_status_attr_tokens(inner)}
+            "statusPrefixText": clean(prefix),
+            "statusAttrTokens": list(dict.fromkeys(
+                _raw_status_attr_tokens(prefix)
+                + _raw_status_attr_tokens(inner)))}
 
 
 def region_ok(text):
@@ -931,14 +963,15 @@ def extract_experience_time(text):
     return ""
 
 
-def status_of(text):
+def status_of(text, prefix=""):
     """명시 상태 배지를 우선하고, 없으면 앞부분에서만 추정한다.
 
     가이드 문장의 '선정 시 개별 연락', '취소 시 패널티'를
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
-    label = _explicit_status(t)
+    # 링크 앞 배지 구간을 먼저 본다(명시 표식만 인정).
+    label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
         # '선정 발표일'은 선정이 아니고, '선정대기'는 대기 표식으로
@@ -1101,7 +1134,8 @@ def _unknown_status_diagnostic(card, today=None):
     보지 않는다. 행은 만들지 않는 규칙은 그대로다.
     """
     today = today or kst_now().date()
-    text = card.get("text") or ""
+    text = ((card.get("statusPrefixText") or "") + "\n"
+            + (card.get("text") or ""))
     apply_end = (card.get("applyEndAt") or extract_deadline(
         text, ["신청 마감", "모집 마감", "마감"]))
     review_end = (card.get("reviewEndAt") or extract_deadline(
@@ -1159,9 +1193,13 @@ def _applied_status_reason(counts, applied_items, unknown_diags=None):
     expire_targets = (counts["종료"] + counts["미선정"]
                       + counts["취소"] + counts["등록완료"]
                       + counts.get("확인불가만료", 0))
+    # 마감일 미확보는 신청내역 행뿐 아니라 상태 확인불가 카드도 센다
+    # (2026-12-22 포블로그13: 행이 없어 0건으로 뭉개졌다).
     deadline_missing = sum(
         1 for it in applied_items
-        if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+        if not it.get("applyEndAt") and not it.get("reviewEndAt")) + sum(
+        1 for d in (unknown_diags or [])
+        if not d.get("applyEndAt") and not d.get("reviewEndAt"))
     reason = (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
               f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
               f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
@@ -1206,7 +1244,8 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "진행중인 체험", "진행 중인 체험")
     if not main_redirect and any(m in text for m in specific):
         return True
-    if cards and any(_explicit_status(c.get("text") or "")
+    if cards and any(_explicit_status(c.get("statusPrefixText") or "")
+                     or _explicit_status(c.get("text") or "")
                      or any(m in (c.get("text") or "") for m in
                             ("신청취소", "리뷰작성", "발표일", "선정발표"))
                      for c in cards):
@@ -1460,7 +1499,7 @@ def main():
     status_counts = _new_applied_status_counts()
     unknown_diags = []
     for c in applied_cards:
-        _st = status_of(c["text"])
+        _st = status_of(c["text"], c.get("statusPrefixText", ""))
         _count_applied_status(status_counts, _st)
         if _st in EXCLUDED_APPLIED_STATUSES:
             if c["campaignId"]:

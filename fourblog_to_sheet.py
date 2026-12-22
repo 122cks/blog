@@ -457,7 +457,8 @@ def _applied_blank_count(items):
 def _merge_cards(old, new):
     """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
     def score(c):
-        return (1 if _explicit_status(c.get("text") or "") else 0,
+        return (1 if _explicit_status(c.get("statusPrefixText") or "")
+                or _explicit_status(c.get("text") or "") else 0,
                 1 if c.get("applicants") is not None else 0,
                 len(c.get("name") or ""), len(c.get("offer") or ""))
     keep, other = (new, old) if score(new) > score(old) else (old, new)
@@ -770,6 +771,8 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "competitionRatio": round(a / r, 1) if a is not None and r else "",
         "timeConfirmed": bool(possible_time),
         "appliedChecked": applied_checked,
+        "appliedCheckReason": ("" if applied_checked
+                               else "경로 확인 불가"),
         "source": "parser",
         "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
     }
@@ -912,6 +915,29 @@ def fetch(session, url, label, allow_404=False):
     return res.text
 
 
+
+def _card_status_prefix(page, start):
+    """카드 링크 앞 상태 배지 구간(2026-12-22 가보자7·링블5·포블로그13).
+
+    신청 목록 배지는 상세 링크 앞 형제 요소에 있는 경우가 많은데
+    기존 parse_cards는 링크 위치부터만 잘라 배지를 버렸다(문서에는
+    '링크 앞 600자 포함'이라고 적혀 있었음). 이전 카드의 배지를
+    가져오지 않도록 직전 카드 경계(</li>·</tr>·</article>) 뒤부터,
+    경계가 없으면 링크 앞 300자만 본다. 이 구간은 상태 판정과
+    진단 토큰에만 쓰고 업체명·제공 추출에는 섞지 않는다.
+    """
+    window = page[max(0, start - 800):start]
+    cut = 0
+    for m in re.finditer(r"</(?:li|tr|article)>", window, re.I):
+        cut = m.end()
+    if not cut:
+        window = window[-300:]
+    else:
+        window = window[cut:]
+    # 링크 매칭은 <a ... href= 중간에서 시작하므로 끝에 남는 미완성
+    # 태그 조각(<a 등)이 배지 줄 끝에 붙어 판정을 막지 않게 자른다.
+    return re.sub(r"<[^>]*$", "", window)
+
 def parse_cards(page):
     """캠페인 상세 링크(/campaign/<id>/) 기준 카드 추출. 같은 id는 첫 카드만.
 
@@ -936,11 +962,12 @@ def parse_cards(page):
                 break
         inner = page[m.start():min(end, m.start() + 6000)]
         out.append(card_dict(
-            cid, urljoin(BASE_URL, html.unescape(m.group(1))), inner))
+            cid, urljoin(BASE_URL, html.unescape(m.group(1))), inner,
+            _card_status_prefix(page, m.start())))
     return out
 
 
-def card_dict(cid, link, inner):
+def card_dict(cid, link, inner, prefix=""):
     inner = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>", "", inner)
     text = clean(inner)
     name_m = re.search(r"(\[[^\]]+\]\s*[^\n]{1,60})", text)
@@ -970,7 +997,10 @@ def card_dict(cid, link, inner):
         "reviewEndAt": (f"{int(dates.group(7))}/{int(dates.group(8))}"
                         if dates and dates.group(7) else ""),
         "text": text,
-        "statusAttrTokens": _raw_status_attr_tokens(inner),
+        "statusPrefixText": clean(prefix),
+        "statusAttrTokens": list(dict.fromkeys(
+            _raw_status_attr_tokens(prefix)
+            + _raw_status_attr_tokens(inner))),
     }
 
 
@@ -1351,14 +1381,14 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     return detail_calls
 
 
-def status_of(text):
+def status_of(text, prefix=""):
     """명시 상태 배지를 우선하고, 없으면 앞부분에서만 추정한다.
 
     가이드 문장의 '선정 시 개별 연락', '취소 시 패널티'를
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
-    label = _explicit_status(t)
+    label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
         # '선정 발표일'은 선정이 아니고, '선정대기'는 대기 표식으로
@@ -1521,7 +1551,8 @@ def _unknown_status_diagnostic(card, today=None):
     보지 않는다. 행은 만들지 않는 규칙은 그대로다.
     """
     today = today or kst_now().date()
-    text = card.get("text") or ""
+    text = ((card.get("statusPrefixText") or "") + "\n"
+            + (card.get("text") or ""))
     apply_end = (card.get("applyEndAt") or extract_deadline(
         text, ["신청 마감", "모집 마감", "마감"]))
     review_end = (card.get("reviewEndAt") or extract_deadline(
@@ -1557,9 +1588,17 @@ def _unknown_status_diagnostic(card, today=None):
     announce_date = _deadline_date(announce, today)
     expired = bool(basis_date and basis_date < today
                    and not (announce_date and announce_date >= today))
+    _tokens = _unknown_status_tokens(text, card.get("statusAttrTokens"))
+    # 리뷰 등록 폼(review-extra-hint·리뷰 링크·이미지 등록)은 선정 후
+    # 단계에서만 열리는 구조 표식이지만, 과거 선정 이력에도 폼이
+    # 남아 있어(신청캠페인 51건·진행중 1건, 2026-12-19 확인) 이것만으로
+    # 선정 행을 만들지 않는다. 진단에서 폼 유무를 구분해 남긴다.
+    if any("review-extra" in t for t in _tokens) or \
+            ("리뷰 링크" in text and "이미지 등록" in text):
+        _tokens = ["리뷰등록폼(선정단정아님)"] + [
+            t for t in _tokens if "review-extra" not in t]
     return {"campaignId": str(card.get("campaignId") or ""),
-            "tokens": _unknown_status_tokens(
-                text, card.get("statusAttrTokens")),
+            "tokens": _tokens,
             "applyEndAt": apply_end, "reviewEndAt": review_end,
             "announceAt": announce, "expired": expired}
 
@@ -1579,9 +1618,13 @@ def _applied_status_reason(counts, applied_items, unknown_diags=None):
     expire_targets = (counts["종료"] + counts["미선정"]
                       + counts["취소"] + counts["등록완료"]
                       + counts.get("확인불가만료", 0))
+    # 마감일 미확보는 신청내역 행뿐 아니라 상태 확인불가 카드도 센다
+    # (2026-12-22 포블로그13: 행이 없어 0건으로 뭉개졌다).
     deadline_missing = sum(
         1 for it in applied_items
-        if not it.get("applyEndAt") and not it.get("reviewEndAt"))
+        if not it.get("applyEndAt") and not it.get("reviewEndAt")) + sum(
+        1 for d in (unknown_diags or [])
+        if not d.get("applyEndAt") and not d.get("reviewEndAt"))
     reason = (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
               f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
               f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
@@ -1626,7 +1669,8 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "진행중인 체험", "진행 중인 체험")
     if not main_redirect and any(m in text for m in specific):
         return True
-    if cards and any(_explicit_status(c.get("text") or "")
+    if cards and any(_explicit_status(c.get("statusPrefixText") or "")
+                     or _explicit_status(c.get("text") or "")
                      or any(m in (c.get("text") or "") for m in
                             ("신청취소", "리뷰작성", "발표일", "선정발표"))
                      for c in cards):
@@ -1879,7 +1923,8 @@ def main():
     status_counts = _new_applied_status_counts()
     unknown_diags = []
     for c in applied_cards:
-        _st = status_of(c.get("text") or "")
+        _st = status_of(c.get("text") or "",
+                        c.get("statusPrefixText", ""))
         _count_applied_status(status_counts, _st)
         # 신청캠페인 목록에는 과거 이력(수십 건)이 섞여 있어 종료·미선정·
         # 취소·등록완료는 신청내역에 다시 넣지 않는다(만료 처리 대상).

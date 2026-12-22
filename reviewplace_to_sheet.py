@@ -307,7 +307,8 @@ def _applied_blank_count(items):
 def _merge_cards(old, new):
     """중복 카드 병합: 신청자수·명시 상태·긴 업체명/제공을 우선한다."""
     def score(c):
-        return (1 if _explicit_status(c.get("text") or "") else 0,
+        return (1 if _explicit_status(c.get("statusPrefixText") or "")
+                or _explicit_status(c.get("text") or "") else 0,
                 1 if c.get("applicants") is not None else 0,
                 len(c.get("name") or ""), len(c.get("offer") or ""))
     keep, other = (new, old) if score(new) > score(old) else (old, new)
@@ -401,6 +402,10 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "competitionRatio": round(a / r, 1) if a is not None and r else "",
         "timeConfirmed": bool(possible_time),
         "appliedChecked": applied_checked,
+        # 대조 불가 사유를 뭉개지 않는다(2026-12-22): 이 플랫폼들은
+        # 신청 목록 경로를 확정하지 못한 경우에만 대조 불가다.
+        "appliedCheckReason": ("" if applied_checked
+                               else "경로 확인 불가"),
         "source": "parser",
         "checkedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
     }
@@ -570,6 +575,59 @@ def parse_json_cards(page):
         cards.append(card)
     return cards
 
+
+def _raw_status_attr_tokens(inner, limit=6):
+    """카드 원본 HTML의 상태 관련 속성 토큰(data-*/class/aria-label)."""
+    out = []
+
+    def add(tok):
+        tok = re.sub(r"\s+", " ", str(tok or "")).strip(" \"'<>")[:40]
+        if tok and tok not in out and len(out) < limit:
+            out.append(tok)
+
+    for m in re.finditer(
+            r"(data-[\w-]*(?:status|state|apply|select)[\w-]*)"
+            r"\s*=\s*[\"']([^\"']{1,40})[\"']", inner or "", re.I):
+        add(f"{m.group(1).lower()}={m.group(2)}")
+    for m in re.finditer(r"class\s*=\s*[\"']([^\"']{1,200})[\"']",
+                         inner or "", re.I):
+        for tok in m.group(1).split():
+            if re.search(r"status|state|badge|apply|applied|select|"
+                         r"pending|waiting|wait|review|complete|done|"
+                         r"finish|cancel|reject", tok, re.I):
+                add("class:" + tok)
+    for m in re.finditer(
+            r"(?:aria-label|alt)\s*=\s*[\"']([^\"']{1,40})[\"']",
+            inner or "", re.I):
+        if re.search(r"신청|선정|대기|심사|검토|발표|진행|참여|체험|"
+                     r"등록|완료|종료|취소|당첨|접수|결과|승인|반려|"
+                     r"탈락|리뷰", m.group(1)):
+            add("attr:" + m.group(1))
+    return out
+
+
+def _card_status_prefix(page, start):
+    """카드 링크 앞 상태 배지 구간(2026-12-22 가보자7·링블5·포블로그13).
+
+    신청 목록 배지는 상세 링크 앞 형제 요소에 있는 경우가 많은데
+    기존 parse_cards는 링크 위치부터만 잘라 배지를 버렸다(문서에는
+    '링크 앞 600자 포함'이라고 적혀 있었음). 이전 카드의 배지를
+    가져오지 않도록 직전 카드 경계(</li>·</tr>·</article>) 뒤부터,
+    경계가 없으면 링크 앞 300자만 본다. 이 구간은 상태 판정과
+    진단 토큰에만 쓰고 업체명·제공 추출에는 섞지 않는다.
+    """
+    window = page[max(0, start - 800):start]
+    cut = 0
+    for m in re.finditer(r"</(?:li|tr|article)>", window, re.I):
+        cut = m.end()
+    if not cut:
+        window = window[-300:]
+    else:
+        window = window[cut:]
+    # 링크 매칭은 <a ... href= 중간에서 시작하므로 끝에 남는 미완성
+    # 태그 조각(<a 등)이 배지 줄 끝에 붙어 판정을 막지 않게 자른다.
+    return re.sub(r"<[^>]*$", "", window)
+
 def parse_cards(page):
     """캠페인 상세 링크 주변 텍스트로 카드 구성(링크 앞 600자 포함)."""
     matches = list(CARD_LINK_RE.finditer(page))
@@ -583,13 +641,14 @@ def parse_cards(page):
         cid = m.group(2)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         inner = page[m.start():min(end, m.start() + 12000)]
-        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner)
+        card = card_dict(urljoin(BASE_URL, html.unescape(m.group(1))), cid, inner,
+                         _card_status_prefix(page, m.start()))
         # 같은 캠페인이 캐러셀·목록에 중복되면 병합한다(상태 배지 보존).
         by_id[cid] = _merge_cards(by_id[cid], card) if cid in by_id else card
     return list(by_id.values())
 
 
-def card_dict(link, cid, inner):
+def card_dict(link, cid, inner, prefix=""):
     inner = re.sub(r"^href\s*=\s*['\"][^'\"]*['\"]>", "", inner)
     text = clean(inner)
     # title 속성(디너의여왕·링블 h3)이 있으면 제목으로 우선 쓴다.
@@ -660,7 +719,11 @@ def card_dict(link, cid, inner):
             break
     return {"campaignId": cid, "link": link, "region": region,
             "name": name, "offer": offer, "applicants": applicants,
-            "recruit": recruit, "text": text}
+            "recruit": recruit, "text": text,
+            "statusPrefixText": clean(prefix),
+            "statusAttrTokens": list(dict.fromkeys(
+                _raw_status_attr_tokens(prefix)
+                + _raw_status_attr_tokens(inner)))}
 
 
 CAPITAL_TOKENS = ["서울", "경기", "인천", "수원", "성남", "용인", "화성",
@@ -1087,14 +1150,15 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     return detail_calls
 
 
-def status_of(text):
+def status_of(text, prefix=""):
     """명시 상태 배지를 우선하고, 없으면 앞부분에서만 추정한다.
 
     가이드 문장의 '선정 시 개별 연락', '취소 시 패널티'를
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
-    label = _explicit_status(t)
+    # 링크 앞 배지 구간을 먼저 본다(명시 표식만 인정).
+    label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
         head = re.sub(r"선정\s*(예정|대기|후보|시|되면|후|자)", " ", head)
@@ -1209,7 +1273,8 @@ def applied_page_evidence(page, cards, requested_path=""):
                 "진행중인 체험", "진행 중인 체험")
     if not main_redirect and any(m in text for m in specific):
         return True
-    if cards and any(_explicit_status(c.get("text") or "")
+    if cards and any(_explicit_status(c.get("statusPrefixText") or "")
+                     or _explicit_status(c.get("text") or "")
                      or any(m in (c.get("text") or "") for m in
                             ("신청취소", "리뷰작성", "발표일", "선정발표"))
                      for c in cards):
@@ -1378,6 +1443,13 @@ def discover_applied_path(session, page):
         entries.append((href, text))
     # <a> 밖 href(예: canonical)도 기존처럼 보되 정적 파일은 제외한다.
     for href in re.findall(r"href\s*=\s*['\"]([^'\"]+)['\"]", page):
+        entries.append((html.unescape(href).strip(), ""))
+    # form action·data-href/data-url 이동도 같은 후보 규칙으로 본다
+    # (2026-12-22: 메인 발견후보가 my_channel·widget뿐이라 실주소가
+    # <a>가 아닌 이동 속성일 가능성을 진단에서 배제하지 않는다).
+    for href in re.findall(
+            r"(?:action|data-href|data-url|data-link)\s*=\s*"
+            r"['\"]([^'\"]+)['\"]", page, re.I):
         entries.append((html.unescape(href).strip(), ""))
 
     found = {}       # path -> (점수, 순서, 링크 텍스트)
@@ -1599,7 +1671,16 @@ def main():
     applied_cards = []
     applied_checked = False
     applied_diag = []
-    for path in paths[:6]:
+    # 2단계 발견(2026-12-22 리뷰플레이스 실주소): 메인에서는
+    # /my/my_channel.php·/my/widget.php만 발견되고 둘 다 신청 목록이
+    # 아니었다. 신청 목록 링크는 마이페이지 안쪽 내비게이션에 있을
+    # 수 있으므로, 근거를 못 찾은 /my/ 페이지에서 발견한 링크를
+    # 추측 후보보다 먼저 큐에 넣는다. 총 시도 상한 6회는 그대로다.
+    _attempt = 0
+    _queue = list(paths)
+    while _queue and _attempt < 6:
+        path = _queue.pop(0)
+        _attempt += 1
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
@@ -1637,6 +1718,17 @@ def main():
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
               flush=True)
+        # 이 페이지 안쪽 링크에서 신청 목록 후보를 2단계로 발견한다.
+        _found2 = [q for q in discover_applied_path(session, page)
+                   if q not in _queue and q != path]
+        if _found2:
+            print(f"신청 목록 2단계 발견({path}): "
+                  f"{[_redact_path(q) for q in _found2]} "
+                  f"{APPLIED_DISCOVERY_DIAG}", flush=True)
+            applied_diag.append(
+                f"2단계발견[{_redact_path(path)}]="
+                + ",".join(_redact_path(q) for q in _found2))
+            _queue = _found2 + _queue
         page = None
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
@@ -1656,7 +1748,7 @@ def main():
     removed_applied_ids = []
     status_counts = _new_applied_status_counts()
     for c in applied_cards:
-        _st = status_of(c["text"])
+        _st = status_of(c["text"], c.get("statusPrefixText", ""))
         _count_applied_status(status_counts, _st)
         if _st in EXCLUDED_APPLIED_STATUSES:
             if c["campaignId"]:
