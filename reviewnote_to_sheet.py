@@ -2199,7 +2199,7 @@ def _main_detail_priority(c):
     a = c.get("applicants") or 0
     r = c.get("recruit") or 0
     ratio = a / r if a and r else 0
-    main = c.get("cand_status") in (None, "", "후보") and (
+    main = c.get("cand_status", c.get("status")) in (None, "", "후보") and (
         ratio >= 5 or a >= 300 or not a)
     t = c.get("experience_time") or c.get("possibleTime") or ""
     if not t or t == "확인 불가":
@@ -2215,10 +2215,13 @@ def _main_detail_priority(c):
     # 빈칸 점수: 체험시간만이 아니라 제공·신청마감·리뷰마감 빈칸도
     # 상세 1회로 함께 채워지므로 빈칸 많은 후보를 먼저 연다.
     # 마감 임박(dday<=2) 본 후보는 경쟁률보다 먼저 확인한다.
+    # 리뷰노트 후보 리뷰마감은 12/12 전부 빈칸이라(2026-12-23 아침
+    # 검증) 리뷰마감 빈칸 가중치를 1->4로 올려 남은 상세 슬롯을
+    # 리뷰마감 빈칸 본 후보부터 배정한다(상한·요청 수 그대로).
     blank = ((3 if not t else 0)
              + (2 if not (c.get("offer") or c.get("benefit")) else 0)
              + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
-             + (1 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
+             + (4 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
              + (1 if not a or not r else 0))
     urgent = 0 if dday <= 2 else 1
     return (0 if main else 1, urgent, -blank, -ratio, -a,
@@ -2501,10 +2504,57 @@ def main():
     # 후보 수집: 신청·선정 동기화가 끝난 뒤 목록 API 최대 2페이지.
     # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
     candidate_items = []
+    candidate_detail_calls = 0
     if not STOP_REQUESTS and not rate_limited:
         time.sleep(CANDIDATE_PAGE_DELAY)
         applied_id_set = {str(c.get("id")) for c in merged_campaigns if c.get("id")}
         candidate_items = fetch_candidates(session, applied_id_set)
+
+    # 남은 상세 슬롯(상한 DEFAULT_MAX_DETAIL_CALLS 그대로, 추가 상한
+    # 없음)으로 후보 빈칸을 보완한다. 리뷰마감 빈칸 가중치를 올린
+    # _main_detail_priority 순이라 리뷰마감 빈칸 본 후보부터 연다.
+    # 선정·신청 보완이 슬롯을 다 쓴 회차는 후보 상세를 열지 않고
+    # 빈칸 건수만 조회 기록에 남긴다(재시도 없음).
+    if candidate_items and not STOP_REQUESTS and not rate_limited:
+        for it in sorted(candidate_items, key=_main_detail_priority):
+            if detail_calls >= DEFAULT_MAX_DETAIL_CALLS or rate_limited:
+                break
+            if (it.get("reviewEndAt") and it.get("applyEndAt")
+                    and it.get("benefit")
+                    and it.get("possibleTime")
+                    and it.get("possibleTime") != "확인 불가"):
+                continue
+            _before = detail_calls
+            detail = get_detail(it.get("campaignId"))
+            if detail_calls > _before:
+                candidate_detail_calls += 1
+            if not detail:
+                break
+            it["reviewEndAt"] = it.get("reviewEndAt") or _end_date_from_obj(
+                detail, ("reviewend", "extendedreviewend"),
+                exclude=("apply",))
+            it["applyEndAt"] = it.get("applyEndAt") or _end_date_from_obj(
+                detail, ("applyend", "applicationend", "recruitend"),
+                exclude=("review",))
+            _dt = extract_available_time(detail)
+            if _dt and (not it.get("possibleTime")
+                        or it.get("possibleTime") == "확인 불가"):
+                it["possibleTime"] = _dt
+                it["timeConfirmed"] = True
+            it["benefit"] = it.get("benefit") or _s(detail.get("offer"))
+            it["announceAt"] = (it.get("announceAt")
+                                or _announce_at_from_obj(detail))
+            it["contact"] = it.get("contact") or extract_contact(detail)
+            if not it.get("businessGuide"):
+                it["businessGuide"] = extract_business_guide(detail)
+            if not it.get("keywords"):
+                it["keywords"] = extract_keywords(
+                    detail, None, it.get("businessGuide", ""))
+            for _k, _v in sheet_fill_fields_from_obj(
+                    detail, it.get("storeName", "")).items():
+                it[_k] = it.get(_k) or _v
+    candidate_review_missing = sum(
+        1 for it in candidate_items if not it.get("reviewEndAt"))
 
     metric_items = []
     if PROFILE_METRIC and metric_due(kst_now):
@@ -2553,10 +2603,16 @@ def main():
         metric_items=metric_items,
         status=("coverage_warning"
                 if coverage_warning and not STOP_REQUESTS else None),
-        reason="; ".join(warning_reasons + [_applied_status_reason(status_counts, applied_items)]),
+        reason="; ".join(warning_reasons + [
+            f"후보 리뷰마감 빈칸 {candidate_review_missing}/"
+            f"{len(candidate_items)}건"
+            f"(후보 상세 보완 {candidate_detail_calls}건)",
+            _applied_status_reason(status_counts, applied_items)]),
         removed_applied_ids=removed_applied_ids,
         applied_checked=applied_checked,
         counts={"detailCalls": detail_calls,
+                "candidateDetailCalls": candidate_detail_calls,
+                "candidateReviewEndMissing": candidate_review_missing,
                 "selected": len(items),
                 "removed": len(removed_applied_ids),
                 **_applied_status_count_fields(status_counts),

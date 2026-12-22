@@ -774,6 +774,8 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "impossibleDays": "",
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
+        "reviewEndMissingReason": ("" if review_end else
+                                   c.get("review_end_missing_reason", "")),
         "announceAt": c.get("announce_at") or c.get("announceAt", ""),
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
@@ -1410,6 +1412,21 @@ def _relative_review_deadline(text):
     return ""
 
 
+def _review_end_missing_reason(text):
+    """상세를 열었는데도 리뷰마감이 빈칸인 이유를 구분한다.
+
+    상세에 리뷰 기간/마감 문구 자체가 없으면 '미표시(상세에 없음)',
+    문구는 있는데 날짜·상대 표기를 뽑지 못했으면 '추출 실패'로
+    나눠 기록한다(2026-12-23 아침 검증: 디너 리뷰마감 빈칸 87%가
+    원래 없는지 추출 실패인지 구분이 없었음). 확인불가로 뭉개지
+    않는다.
+    """
+    if re.search(r"리뷰\s*(기간|등록|마감)|후기\s*마감|콘텐츠\s*등록"
+                 r"|포스팅\s*(기간|마감|등록)", text or ""):
+        return "리뷰마감 추출 실패(상세에 리뷰 문구 있음)"
+    return "리뷰마감 미표시(상세에 없음)"
+
+
 def enrich_card_from_detail(c, text):
     """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
     c["offer"] = extract_offer_v2(text, c.get("offer", ""))
@@ -1432,6 +1449,9 @@ def enrich_card_from_detail(c, text):
         c["review_end"] = (extract_deadline(
             text, ["리뷰기간", "리뷰 등록기간", "리뷰 마감", "후기 마감",
                    "리뷰 등록"]) or _relative_review_deadline(text))
+    c["review_end_missing_reason"] = (
+        "" if c.get("review_end")
+        else _review_end_missing_reason(text))
     if not c.get("announce_at"):
         c["announce_at"] = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
     c["contact"] = c.get("contact") or extract_contact_detail(text)
@@ -2077,6 +2097,7 @@ def main():
         if STOP:
             break
         text = clean(detail)
+        c["_detail_checked"] = True
         enrich_card_from_detail(c, text)
         if not c.get("apply_end"):
             c["apply_end"] = extract_dday_deadline(text)
@@ -2097,6 +2118,13 @@ def main():
         if not c.get("review_end"):
             c["review_end"] = extract_deadline(
                 c["text"], ["리뷰 마감", "후기 마감"])
+        if c.get("review_end"):
+            c["review_end_missing_reason"] = ""
+        elif not c.get("review_end_missing_reason"):
+            # 상세를 연 후보는 enrich가 미표시/추출 실패를 이미
+            # 구분했다. 남은 건 상세 상한으로 못 연 후보뿐이다.
+            c["review_end_missing_reason"] = (
+                "리뷰마감 미확인(상세 미조회·상한)")
         if not c.get("experience_time"):
             c["experience_time"] = extract_experience_time(c["text"])
     # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.
@@ -2110,17 +2138,28 @@ def main():
                        review_end=c.get("review_end", ""),
                        applied_checked=applied_checked)
         for c in ordered]
+    _rev_reasons = [c.get("review_end_missing_reason", "")
+                    for c in ordered if not c.get("review_end")]
+    _rev_absent = sum(1 for r in _rev_reasons if "미표시" in r)
+    _rev_extract_fail = sum(1 for r in _rev_reasons if "추출 실패" in r)
+    _rev_no_detail = sum(1 for r in _rev_reasons if "상세 미조회" in r)
+    _rev_summary = (
+        f"후보 리뷰마감 빈칸 {len(_rev_reasons)}/{len(ordered)}건"
+        f"(미표시 {_rev_absent}·추출실패 {_rev_extract_fail}"
+        f"·상세미조회 {_rev_no_detail})")
     send_webhook(session, applied_items, candidate_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
                  metric_items=metric_items,
                  status=None if applied_checked else "not_found",
-                 reason=(_applied_status_reason(status_counts, applied_items)
+                 reason=((_applied_status_reason(status_counts, applied_items)
+                          + " / " + _rev_summary)
                          if applied_checked else
                          ("인증 미인식 추정(메인 이동·로그아웃 없음) / "
                           if auth_suspected else "")
                          + f"후보 제공 빈칸 "
                            f"{sum(1 for c in ordered if not clean_offer_value(c.get('offer', '')))}/{len(ordered)}건"
+                         + " / " + _rev_summary
                          + " / 신청 목록 확인 불가: "
                          + "; ".join(applied_diag)),
                  counts={"detailCalls": detail_calls,
@@ -2132,6 +2171,10 @@ def main():
                          "offerMissing": sum(
                              1 for c in ordered
                              if not clean_offer_value(c.get("offer", ""))),
+                         "reviewEndMissing": len(_rev_reasons),
+                         "reviewEndMissingAbsent": _rev_absent,
+                         "reviewEndMissingExtractFail": _rev_extract_fail,
+                         "reviewEndMissingNoDetail": _rev_no_detail,
                          "searchCalls": search_calls,
                          "searchCards": search_cards_total})
 
