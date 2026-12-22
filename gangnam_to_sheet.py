@@ -1470,14 +1470,28 @@ def _period_end(period_text):
     return _fmt_deadline_date(y, m2, d2)
 
 def extract_possible_time(detail_text):
-    """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열)."""
+    """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열).
+
+    '오후 5시~9시', '17시부터 21시까지', 영업시간 줄까지 본다
+    (2026-12-22 강남 후보 시간 빈칸 8/11). 브레이크타임·라스트오더
+    줄은 체험시간으로 오인하지 않는다.
+    """
+    _clock = r"(?:오전|오후)?\s*\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}분|\s*반)?)"
     for line in (detail_text or "").splitlines():
+        if any(t in line for t in ("브레이크", "라스트오더", "휴무")):
+            continue
         if any(t in line for t in ("체험 가능", "방문 가능", "이용 시간",
-                                   "체험 시간", "예약 가능")) and \
-                re.search(r"\d{1,2}:\d{2}|평일|주말|매일", line):
+                                   "체험 시간", "예약 가능", "영업시간",
+                                   "운영시간", "방문 시간")) and \
+                re.search(_clock + r"|평일|주말|매일", line):
             return line.strip()[:80]
     m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?"
-                  r"\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})",
+                  + _clock + r"\s*(?:[~\-–—]|부터)\s*" + _clock + r")",
+                  detail_text or "")
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"(" + _clock + r"\s*(?:[~\-–—]|부터)\s*" + _clock
+                  + r"[^\n]{0,20}?(?:체험|방문|이용|예약))",
                   detail_text or "")
     return m.group(1).strip() if m else ""
 
@@ -1525,8 +1539,9 @@ def extract_detail_fields(detail_html, card=None):
     keywords = _section_text(detail_html, "키워드").splitlines()
     keywords = keywords[0] if keywords else ""
 
-    possible_time = extract_possible_time(guide) or \
-        extract_possible_time(detail_text)
+    possible_time = (extract_possible_time(visit)
+                     or extract_possible_time(guide)
+                     or extract_possible_time(detail_text))
     possible_days = ""
     impossible_days = ""
     m = _DAY_RANGE_RE.search(guide)
@@ -1833,6 +1848,20 @@ def fetch_applied(session, urls):
             continue
         diag = _record_auth_diag(url, page, len(items), 200)
         if urlsplit(url).path == "/mypage/index.php":
+            # 마이페이지는 목록을 ajax로 불러오는 구조라 index 본문에
+            # 카드가 없을 수 있다. 페이지 스크립트에 실제로 있는
+            # mylist/ajax 경로를 상한 안에서 1회만 따라간다.
+            _ajax = re.search(
+                r"['\"]([^'\"]*(?:_ajax\.mylist|mylist|my_list)"
+                r"[^'\"]*)['\"]", page or "")
+            _target = (urljoin(url, html.unescape(_ajax.group(1)))
+                       if _ajax else urljoin(
+                           url, "/mypage/_ajax.mylist.php"))
+            if _target not in seen_urls and calls < MAX_APPLIED_CALLS:
+                print(f"신청 목록 ajax 경로 발견/폴백: {_target} "
+                      "(상한 안에서 1회 확인)", flush=True)
+                queue.insert(0, (_target, tab_status))
+                continue
             # 전날까지 인증·대조가 확인된 실주소가 표식 없는 200을 주면
             # 세션/구조 문제이지 경로 문제가 아니다. 추측 경로를 더
             # 찌르지 않고 신청 목록 대조만 확인불가로 분리해 후보
@@ -1846,6 +1875,35 @@ def fetch_applied(session, urls):
     if auth_ok:
         return "ok", list(collected.values())
     return "not_found", list(collected.values())
+
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
 
 def main():
     global PARSE_STARTED_AT
@@ -1978,9 +2036,7 @@ def main():
     # 2단계: 상세 최대 5건만 열어 주소에서 지역을 확인한 것만 전송한다.
     items = []
     detail_calls = 0
-    candidate_detail_cap = (MAX_DETAIL_CALLS - 1
-                            if applied_has_blanks(applied_items)
-                            else MAX_DETAIL_CALLS)
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for ratio, applicants, recruit, item in shortlist:
         if detail_calls >= candidate_detail_cap or STOP_REQUESTS:
             break

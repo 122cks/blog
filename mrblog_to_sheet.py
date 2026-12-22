@@ -369,7 +369,9 @@ def _candidate_detail_sort_key(c):
     blanks = _candidate_blank_count(c)
     dday = _card_dday_days(f"{c.get('dday', '')} {c.get('text', '')}")
     ratio = (c.get("applicants") or 0) / (c.get("recruit") or 1)
-    return (-blanks, dday, -ratio)
+    main = ratio >= 5 or (c.get("applicants") or 0) >= 300
+    time_missing = 0 if _candidate_card_values(c)[0] else 1
+    return (0 if main else 1, -time_missing, -blanks, dday, -ratio)
 
 
 def _applied_blank_count(items):
@@ -1147,6 +1149,35 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     return detail_calls
 
 
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1300,13 +1331,9 @@ def main():
         print(f"지역 검색 {kw}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     # 후보 목록 순서(ordered)는 그대로 두고, 상세 배분만 빈칸 우선으로
     # 재배열한다. 상한·간격은 바꾸지 않는다.
     detail_order = sorted(ordered, key=_candidate_detail_sort_key)

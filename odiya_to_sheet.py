@@ -1241,6 +1241,8 @@ def applied_evidence_diag(page, cards, requested_path=""):
         "empty": [m for m in APPLIED_EMPTY_MARKERS if m in text][:4],
         "login_url": _is_login_url(final),
         "login_page": _looks_like_login_page(page),
+        "js_signal": _login_required_signal(page),
+        "html_len": len(page or ""),
     }
 
 
@@ -1270,7 +1272,8 @@ def applied_diag_reason(diags):
         if not marks:
             marks.append("신청·내비·빈목록 표식 없음")
         login = "·로그인화면" if (d.get("login_url")
-                                  or d.get("login_page")) else ""
+                                  or d.get("login_page")
+                                  or d.get("js_signal")) else ""
         parts.append(
             f"최종 {d.get('final_path') or '?'}"
             f"?mode={d.get('final_mode') or '-'}"
@@ -1465,6 +1468,67 @@ def discover_applied_path(session, page):
     return found[:6]
 
 
+
+def _login_required_signal(page):
+    """JS/메타 이동·로그인 요구 문구 신호. 없으면 빈 문자열.
+
+    한국 PHP 체험단은 미인증 마이페이지에 HTTP 리다이렉트 대신
+    alert('로그인 후...')+location.href 스텁을 주는 경우가 많다.
+    clean()이 script를 지우므로 원본 HTML에서 봐야 한다. 이 신호는
+    신청 확정 근거가 아니라 인증 상태 진단·기록용이다.
+    """
+    raw = page or ""
+    targets = re.findall(
+        r"location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*['\"]([^'\"]+)['\"]", raw)
+    targets += re.findall(
+        r"<meta[^>]+http-equiv\s*=\s*['\"]?refresh['\"]?[^>]+"
+        r"url\s*=\s*([^'\">\s]+)", raw, flags=re.I)
+    for t in targets:
+        if _is_login_url(t) or "login" in t.lower():
+            return "js_login"
+    if re.search(r"(alert|confirm)\s*\(\s*['\"][^'\"]*"
+                 r"(로그인\s*(후|해|이\s*필요|하세요)|회원만|"
+                 r"접근\s*권한|권한이\s*없)", raw):
+        return "alert_login"
+    if 'type="password"' in raw or "type='password'" in raw:
+        return "login_form"
+    for t in targets:
+        from urllib.parse import urlsplit as _us
+        if _us(t).path in ("", "/", "/index.php", "/index.html",
+                           "/main.php", "/main"):
+            return "js_main"
+    return ""
+
+
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1530,7 +1594,8 @@ def main():
             applied_diags.append({"http": 404, "req_path": path})
             continue
         cards = parse_cards(page) if page else []
-        if _looks_like_login_page(page):
+        if _looks_like_login_page(page) or _login_required_signal(page) in (
+                "js_login", "alert_login", "login_form"):
             # 200 로그인 폼: 구조 문제가 아니라 인증 문제로 분류해
             # 중단한다. 쿠키 재복사를 자동 요청하지 않고 기록만 남긴다.
             mark_stop("auth_expired",
@@ -1648,14 +1713,9 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (c.get("cand_status") != "후보",
-                       0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

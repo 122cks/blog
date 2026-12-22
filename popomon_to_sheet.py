@@ -1801,7 +1801,8 @@ def _anchor_labels(page, limit=20):
 # 않고 이미 받은 메인 응답의 실제 링크 중 라벨이 정확히 캠페인
 # 목록을 가리키는 것만 1개 고른다(검색 상한 안에서 1회만 추가).
 _LIST_LINK_LABELS = ("캠페인", "체험단", "전체캠페인", "캠페인목록",
-                     "체험단목록", "방문형캠페인", "블로그캠페인")
+                     "체험단목록", "방문형캠페인", "블로그캠페인",
+                     "체험단신청", "캠페인신청", "방문형", "블로그")
 _LIST_LINK_GENERIC_LABELS = ("전체보기", "더보기", "목록보기")
 
 
@@ -1814,13 +1815,45 @@ def _discover_campaign_list_path(page):
                 or any(k in low for k in ("login", "logout", "mypage",
                                           "apply", "notice", "event"))):
             continue
-        if norm in _LIST_LINK_LABELS:
+        if norm in _LIST_LINK_LABELS or (
+                any(k in norm for k in ("캠페인", "체험단"))
+                and not any(k in norm for k in ("마이", "신청현황",
+                                                "신청내역", "선정"))):
             return href
         if norm in _LIST_LINK_GENERIC_LABELS and any(
                 k in low for k in ("campaign", "list", "category",
                                    "experience")):
             return href
     return ""
+
+
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
 
 
 def main():
@@ -2025,14 +2058,9 @@ def main():
             scan_stats["candidateFallback"] = 1
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (c.get("cand_status") != "후보",
-                       0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

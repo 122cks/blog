@@ -1492,6 +1492,35 @@ def discover_applied_path(session, page):
     return found[:4]
 
 
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1564,6 +1593,10 @@ def main():
         if _login_required_signal(page) in (
                 "js_login", "alert_login", "login_form"):
             auth_suspected = True
+            applied_diag.append(_applied_diag(path, page, cards))
+            print(f"신청 목록 {path}: 로그인 요구 신호 -> 인증 만료로 보고 "
+                  "다른 경로를 더 시도하지 않습니다", flush=True)
+            break
         applied_diag.append(_applied_diag(path, page, cards))
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
               f"({applied_diag[-1]}) -> 다음 후보, 대조완료로 기록하지 않음",
@@ -1665,14 +1698,9 @@ def main():
         if not clean_offer_value(c.get("offer", "")):
             c["offer"] = extract_offer_v2(c.get("text", ""),
                                           c.get("offer", ""))
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (c.get("cand_status") != "후보",
-                       0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

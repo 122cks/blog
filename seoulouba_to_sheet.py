@@ -1317,6 +1317,35 @@ def discover_applied_path(session, page):
     return found[:4]
 
 
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1354,16 +1383,11 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
-    home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
-    if STOP:
-        send_webhook(session, [], [], counts={"detailCalls": 0})
-        return
-    # 알려진 후보 경로를 먼저 시도한다(발견 링크가 상한 밖으로 밀지 않게).
+    # 1단계: 알려진 신청 목록 경로를 먼저 연다. 메인은 후보 수집용으로
+    # 1회만 열고 재사용한다(2026-12-22 메인 타임아웃으로 전체 중단,
+    # 메인 중복 요청 제거로 총 접속량 감소).
+    home = ""
     paths = list(APPLIED_PATH_CANDIDATES)
-    for p in discover_applied_path(session, home):
-        if p not in paths:
-            paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
     page = None
     applied_cards = []
@@ -1450,6 +1474,8 @@ def main():
         search_calls += 1
         page = fetch(session, urljoin(BASE_URL, path),
                      f"지역 검색({label})", allow_404=True)
+        if path == "/":
+            home = page or "" 
         if STOP:
             break
         if not page:
@@ -1475,14 +1501,9 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (c.get("cand_status") != "후보",
-                       0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

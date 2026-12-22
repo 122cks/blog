@@ -1637,10 +1637,14 @@ def _detail_order(candidates, cap):
         return (c["applicants"] / c["recruit"]
                 if c.get("applicants") and c.get("recruit") else 0)
     def _score(c):
+        # 본 리스트(5:1 이상·신청 300명 이상) 체험시간 빈칸을
+        # 제공 빈칸보다 먼저 채운다(시간 확보율 개선, 상한 유지).
+        main = _ratio(c) >= 5 or (c.get("applicants") or 0) >= 300
+        time_missing = 0 if c.get("experience_time") else 1
         offer_missing = 0 if clean_offer_value(c.get("offer", "")) else 1
-        other_missing = ((0 if c.get("experience_time") else 1)
-                         + (0 if c.get("apply_end") else 1))
-        return (-offer_missing, -other_missing, -_ratio(c))
+        other_missing = 0 if c.get("apply_end") else 1
+        return (0 if main else 1, -time_missing, -offer_missing,
+                -other_missing, -_ratio(c))
     return sorted(candidates, key=_score)[:cap]
 
 
@@ -1745,6 +1749,35 @@ def fetch_pass_metric(session, now):
     print(f"디너패스 지표: {item['grade']} 로컬 상위 {item['localPercentile']}% "
           f"전체 상위 {item['overallPercentile']}%", flush=True)
     return [item]
+
+
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
 
 
 def main():
@@ -1952,9 +1985,7 @@ def main():
         if not clean_offer_value(c.get("offer", "")):
             c["offer"] = extract_offer_v2(c.get("text", ""),
                                           c.get("offer", ""))
-    detail_order = _detail_order(
-        ordered, MAX_DETAIL_CALLS - min(
-            2, _applied_blank_count(applied_items)))
+    detail_order = _detail_order(ordered, MAX_DETAIL_CALLS)
     detail_calls = 0
     candidate_detail_calls = 0
     for c in detail_order:

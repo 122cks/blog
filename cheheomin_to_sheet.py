@@ -1602,6 +1602,35 @@ def _applied_unverified_hint(infos):
     return (" / 판정힌트: " + "; ".join(parts)) if parts else ""
 
 
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1641,7 +1670,8 @@ def main():
     applied_checked = False
     applied_diag = []
     applied_diag_info = []
-    for path in APPLIED_PATH_CANDIDATES:
+    _applied_queue = list(APPLIED_PATH_CANDIDATES[:1])
+    for path in _applied_queue:
         page = fetch(session, BASE_URL + path, f"신청 목록({path})", allow_404=True)
         if STOP:
             break
@@ -1663,8 +1693,17 @@ def main():
             applied_checked = True
             break
         print(f"신청 목록 후보 {path}: 200이나 신청 목록 근거 없음"
-              f"(카드 {len(cards)}건) -> 다음 후보, 대조완료로 기록하지 않음",
+              f"(카드 {len(cards)}건), 대조완료로 기록하지 않음",
               flush=True)
+        # ?tab=pending과 쿼리 없는 경로는 같은 셸이라 두 번째 요청은
+        # 낭비다. 응답에 실제 신청 API 경로 힌트가 있을 때만 그
+        # 경로를 1회 따라간다(총 신청 목록 요청 최대 2회 유지).
+        _api = [p for p in _diag_info.get("api", [])
+                if any(k in p for k in ("my", "apply", "application",
+                                        "campaign"))]
+        if _api and len(_applied_queue) < 2:
+            _applied_queue.append(_api[0])
+            print(f"신청 API 힌트 경로 추종: {_api[0]}", flush=True)
         page = None
     if STOP:
         print("체험인 인증/접속 실패로 이번 회차 중단합니다. 재시도하지 않습니다.", flush=True)
@@ -1780,13 +1819,9 @@ def main():
               f"기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
-    ordered = sorted(
-        candidates.values(),
-        key=lambda c: (0 if _card_dday_days(c["text"]) <= 3 else 1,
-                       -((c["applicants"] or 0) / (c["recruit"] or 1))))
+    ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

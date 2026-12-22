@@ -1868,6 +1868,35 @@ def fetch_popomon_metric(now):
     return [item]
 
 
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -1904,7 +1933,15 @@ def main():
         "Cookie": cookie,
     })
 
-    # 1단계: 내 신청 목록
+    # 1단계: 지역 목록 1개를 먼저 열어 세션을 데운 뒤 신청 목록을
+    # 연다(2026-12-22 신청 목록 첫 요청 HTTP 403 중단). 목록 응답은
+    # 아래 후보 수집에서 재사용해 총 요청 수를 늘리지 않는다.
+    _warm_label, _warm_path = REGION_LISTS[0]
+    _warm_page = fetch(session, BASE_URL + _warm_path,
+                       f"지역 목록({_warm_label})")
+    if STOP:
+        send_webhook(session, [], [], counts={"detailCalls": 0})
+        return
     applied_cards = fetch_applied(session)
     if applied_cards is None:
         print("포블로그 인증/신청 목록 확인 실패로 이번 회차 중단합니다. "
@@ -1991,7 +2028,8 @@ def main():
     # 2단계: 지역 목록 최대 4회, 후보 수집 (신청자수는 상세에서 확인)
     pool = {}
     for label, path in REGION_LISTS:
-        page = fetch(session, BASE_URL + path, f"지역 목록({label})")
+        page = (_warm_page if path == _warm_path
+                else fetch(session, BASE_URL + path, f"지역 목록({label})"))
         if STOP:
             break
         cards = parse_cards(page)
@@ -2014,11 +2052,9 @@ def main():
 
     # 3단계: 신규 후보 상세 최대 8건 (신청자수·체험 시간 확인)
     # 신청자수 미상 카드는 모집 인원이 적을수록 경쟁률이 높을 가능성이 커 먼저 본다.
-    ordered = sorted(pool.values(),
-                     key=lambda c: (c.get("recruit") is None, c.get("recruit") or 9999))
+    ordered = sorted(pool.values(), key=_main_detail_priority)
     candidates, detail_calls = [], 0
-    candidate_detail_cap = MAX_DETAIL_CALLS - min(
-        2, _applied_blank_count(applied_items))
+    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break

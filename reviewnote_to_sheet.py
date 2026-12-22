@@ -1363,6 +1363,15 @@ def extract_available_time(obj):
     if not isinstance(obj, dict):
         return ""
 
+    # 목록 응답이 schedule 등 중첩 객체에 시간을 담는 경우까지 본다
+    # (추가 접속 없이 이미 받은 응답만 탐색, 시간 확보율 개선).
+    _nested = [v for v in obj.values() if isinstance(v, dict)]
+    if _nested:
+        _merged = dict(obj)
+        for _sub in _nested:
+            for _k, _v in _sub.items():
+                _merged.setdefault(_k, _v)
+        obj = _merged
     days = str(obj.get("possibleDays") or "").strip()
     impossible = str(obj.get("impossibleDays") or "").strip()
 
@@ -1655,6 +1664,11 @@ def parse_region(c):
 
 CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
 CANDIDATE_MAX_PAGES = 2
+# 서버 페이지 단위는 16건이라 limit=96인 첫 요청이 0~95건을 받고,
+# page=1은 16~31건(전부 중복)을 돌려준다(2026-12-22 실측 96+16
+# 전부 중복). 두 번째 요청은 page=6(96건째부터)으로 보내야 새
+# 구간을 본다. 요청 횟수는 최대 2회 그대로다.
+CANDIDATE_PAGE_STEP = 6
 CANDIDATE_PAGE_SIZE = 96
 CANDIDATE_MIN_PAGE_SIZE = 96
 CANDIDATE_DEFAULT_PAGE_SIZE = 16
@@ -1727,7 +1741,8 @@ def validate_candidate_list_url(url):
         return False, "후보 목록 sort=VISIT 아님"
     page = _to_int(params["page"])
     limit = _to_int(params["limit"])
-    if page is None or page < 0 or page >= CANDIDATE_MAX_PAGES:
+    if page is None or page not in (
+            0, CANDIDATE_PAGE_STEP * (CANDIDATE_MAX_PAGES - 1)):
         return False, "후보 목록 page 범위 오류"
     if limit is None or limit < CANDIDATE_MIN_PAGE_SIZE:
         return False, f"후보 목록 limit {limit} < {CANDIDATE_MIN_PAGE_SIZE}"
@@ -1737,7 +1752,7 @@ def validate_candidate_list_url(url):
 def build_candidate_list_url(page):
     """검증된 후보 목록 URL만 만든다. 상수가 바뀌어도 여기서 걸린다."""
     url = CANDIDATE_LIST_API + "?" + urlencode([
-        ("page", page),
+        ("page", page * CANDIDATE_PAGE_STEP),
         ("channel", CANDIDATE_CHANNEL),
         ("sort", CANDIDATE_SORT),
         ("limit", CANDIDATE_PAGE_SIZE),
@@ -1987,8 +2002,10 @@ def fetch_candidates(session, applied_ids):
 
     candidates.sort(
         key=lambda it: (it["status"] != "후보",
-                        -(_to_int(it.get("applicants")) or 0),
-                        -(it["competitionRatio"] or 0)))
+                        bool(it.get("possibleTime"))
+                        and it.get("possibleTime") != "확인 불가",
+                        -(it["competitionRatio"] or 0),
+                        -(_to_int(it.get("applicants")) or 0)))
     stats["candidateMain"] = sum(
         1 for it in candidates if it.get("status") == "후보")
     stats["candidateRecommendation"] = len(candidates) - stats["candidateMain"]
@@ -2065,6 +2082,35 @@ def fetch_candidates(session, applied_ids):
            if CANDIDATE_COVERAGE_REASON else ""),
         flush=True)
     return candidates
+
+
+def _main_detail_priority(c):
+    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+
+    총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
+    빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
+    시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
+    본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    """
+    a = c.get("applicants") or 0
+    r = c.get("recruit") or 0
+    ratio = a / r if a and r else 0
+    main = c.get("cand_status") in (None, "", "후보") and (
+        ratio >= 5 or a >= 300 or not a)
+    t = c.get("experience_time") or c.get("possibleTime") or ""
+    if not t or t == "확인 불가":
+        try:
+            t = extract_experience_time(c.get("text") or "")
+        except Exception:
+            t = ""
+    try:
+        dday = _card_dday_days(
+            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+    except Exception:
+        dday = 999
+    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+            r or 9999, dday)
+
 
 def main():
     if REVIEWNOTE_PAUSED:
