@@ -1187,6 +1187,23 @@ def extract_contact_detail(text):
     return ""
 
 
+def _relative_review_deadline(text):
+    """상대 표기 리뷰 마감 원문 추출(날짜로 바꾸지 않음).
+
+    '선정 후 7일 이내'·'체험 후 7일 이내'·'상시등록'은 리뷰/후기/
+    등록 라벨 근처(120자 안)에 있을 때만 인정한다(보고 규칙:
+    상대 표기는 원문 그대로, 확인불가로 뭉개지 않음).
+    """
+    rel_re = re.compile(
+        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:후|로부터|이후)\s*\d{1,3}\s*일\s*이내"
+        r"|상시\s*등록)")
+    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅", text or ""):
+        m = rel_re.search((text or "")[km.start():km.start() + 120])
+        if m:
+            return re.sub(r"\s+", " ", m.group(1)).strip()
+    return ""
+
+
 def enrich_card_from_detail(c, text):
     """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
     c["offer"] = extract_offer_v2(text, c.get("offer", ""))
@@ -1198,9 +1215,9 @@ def enrich_card_from_detail(c, text):
             text, ["신청기간", "신청 마감", "모집 마감", "마감"])
             or extract_dday_deadline(text))
     if not c.get("review_end"):
-        c["review_end"] = extract_deadline(
+        c["review_end"] = (extract_deadline(
             text, ["리뷰기간", "리뷰 등록기간", "리뷰 마감", "후기 마감",
-                   "리뷰 등록"])
+                   "리뷰 등록"]) or _relative_review_deadline(text))
     if not c.get("announce_at"):
         # 이미 연 상세에서만 발표일 추출(추가 요청 없음, 상한 내).
         c["announce_at"] = extract_deadline(
@@ -1579,7 +1596,16 @@ def _main_detail_priority(c):
             str(c.get("dday", "")) + " " + str(c.get("text") or ""))
     except Exception:
         dday = 999
-    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+    # 빈칸 점수: 체험시간만이 아니라 제공·신청마감·리뷰마감 빈칸도
+    # 상세 1회로 함께 채워지므로 빈칸 많은 후보를 먼저 연다.
+    # 마감 임박(dday<=2) 본 후보는 경쟁률보다 먼저 확인한다.
+    blank = ((3 if not t else 0)
+             + (2 if not (c.get("offer") or c.get("benefit")) else 0)
+             + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
+             + (1 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
+             + (1 if not a or not r else 0))
+    urgent = 0 if dday <= 2 else 1
+    return (0 if main else 1, urgent, -blank, -ratio, -a,
             r or 9999, dday)
 
 

@@ -742,6 +742,32 @@ def _announce_at_from_obj(obj):
     walk(obj or {})
     return found[0] if found else ""
 
+def _end_date_from_obj(obj, hints, exclude=()):
+    """이미 받은 응답의 중첩 객체에서 마감 날짜를 뽑는다(추가 요청 없음).
+
+    최상위 키만 보던 기존 방식은 schedule/period 같은 중첩 객체에
+    마감일이 있으면 빈칸으로 남았다(리뷰마감 빈칸 10/10). 키 이름에
+    hints가 있고 exclude가 없는 날짜 값만 인정한다.
+    """
+    found = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                lk = str(k).lower().replace("_", "").replace("-", "")
+                if any(h in lk for h in hints) and not any(
+                        h in lk for h in exclude):
+                    d = format_date(v)
+                    if d:
+                        found.append(d)
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj or {})
+    return found[0] if found else ""
+
 def candidate_item(c, status="후보", possible_time="", apply_end="",
                    review_end="", impossible_days="", applied_checked=True):
     a, r = _to_int(c.get("applicants")), _to_int(c.get("recruit"))
@@ -2034,12 +2060,12 @@ def fetch_candidates(session, applied_ids):
                 },
                 status=status,
                 possible_time=extract_available_time(c) or "확인 불가",
-                apply_end=format_date(
-                    c.get("applyEndAt") or c.get("applyEndDate")
-                    or c.get("applicationEndAt")),
-                review_end=format_date(
-                    c.get("reviewEndAt") or c.get("extendedReviewEndAt")
-                    or c.get("reviewEndDate")),
+                apply_end=_end_date_from_obj(
+                    c, ("applyend", "applicationend", "recruitend"),
+                    exclude=("review",)),
+                review_end=_end_date_from_obj(
+                    c, ("reviewend", "extendedreviewend"),
+                    exclude=("apply",)),
                 impossible_days=str(c.get("impossibleDays") or "").strip(),
                 applied_checked=True,
             ))
@@ -2068,12 +2094,12 @@ def fetch_candidates(session, applied_ids):
             },
             status="추천(플랫폼별 최소 1건)",
             possible_time=extract_available_time(c) or "확인 불가",
-            apply_end=format_date(
-                c.get("applyEndAt") or c.get("applyEndDate")
-                or c.get("applicationEndAt")),
-            review_end=format_date(
-                c.get("reviewEndAt") or c.get("extendedReviewEndAt")
-                or c.get("reviewEndDate")),
+            apply_end=_end_date_from_obj(
+                c, ("applyend", "applicationend", "recruitend"),
+                exclude=("review",)),
+            review_end=_end_date_from_obj(
+                c, ("reviewend", "extendedreviewend"),
+                exclude=("apply",)),
             impossible_days=str(c.get("impossibleDays") or "").strip(),
             applied_checked=True,
         ))
@@ -2186,7 +2212,16 @@ def _main_detail_priority(c):
             str(c.get("dday", "")) + " " + str(c.get("text") or ""))
     except Exception:
         dday = 999
-    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+    # 빈칸 점수: 체험시간만이 아니라 제공·신청마감·리뷰마감 빈칸도
+    # 상세 1회로 함께 채워지므로 빈칸 많은 후보를 먼저 연다.
+    # 마감 임박(dday<=2) 본 후보는 경쟁률보다 먼저 확인한다.
+    blank = ((3 if not t else 0)
+             + (2 if not (c.get("offer") or c.get("benefit")) else 0)
+             + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
+             + (1 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
+             + (1 if not a or not r else 0))
+    urgent = 0 if dday <= 2 else 1
+    return (0 if main else 1, urgent, -blank, -ratio, -a,
             r or 9999, dday)
 
 

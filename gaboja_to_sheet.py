@@ -1493,7 +1493,16 @@ def _main_detail_priority(c):
             str(c.get("dday", "")) + " " + str(c.get("text") or ""))
     except Exception:
         dday = 999
-    return (0 if main else 1, 0 if not t else 1, -ratio, -a,
+    # 빈칸 점수: 체험시간만이 아니라 제공·신청마감·리뷰마감 빈칸도
+    # 상세 1회로 함께 채워지므로 빈칸 많은 후보를 먼저 연다.
+    # 마감 임박(dday<=2) 본 후보는 경쟁률보다 먼저 확인한다.
+    blank = ((3 if not t else 0)
+             + (2 if not (c.get("offer") or c.get("benefit")) else 0)
+             + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
+             + (1 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
+             + (1 if not a or not r else 0))
+    urgent = 0 if dday <= 2 else 1
+    return (0 if main else 1, urgent, -blank, -ratio, -a,
             r or 9999, dday)
 
 
