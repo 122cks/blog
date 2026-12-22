@@ -94,7 +94,7 @@ def _applied_status_reason(counts, applied_items):
             f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
             f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
             f"만료 처리 대상 {expire_targets}건·"
-            f"마감일 미확보 {deadline_missing}건{unknown_note}")
+            f"마감일 미확보 {deadline_missing}건·발표일 빈칸 "f"{sum(1 for it in applied_items if not it.get('announceAt'))}건{unknown_note}")
 
 
 # 429 방지: 하루 4번만 허용한다(2026-12-21 사용자 지시로 2회 추가).
@@ -402,10 +402,15 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP_REQUESTS else "ok")
+    _reason = reason or STOP_REASON
+    if status in ("restricted", "timeout") and "다음" not in _reason:
+        # 403·타임아웃은 재시도하지 않고 다음 정기 회차에 1회만
+        # 확인한다(쿨다운). 조회 기록만 봐도 알 수 있게 사유에 남긴다.
+        _reason = f"{_reason} (재시도 없음, 다음 정기 회차 1회 확인)"
     return {
         "platform": PLATFORM_NAME,
         "status": status,
-        "reason": (reason or STOP_REASON)[:300],
+        "reason": _reason[:300],
         "startedAt": PARSE_STARTED_AT,
         "finishedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "forced": os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1",
@@ -413,9 +418,51 @@ def parse_status_payload(status=None, reason="", counts=None):
     }
 
 
+
+def _dedupe_payload_items(items):
+    """같은 캠페인 중복 행 방지(2026-12-22 248그릴 중복 사례).
+
+    캠페인ID -> 링크 -> 업체명(공백 제거)+마감일 순으로 키를 잡아
+    한 행으로 합치고 빈칸은 서로 채운다. ID가 다른 같은 업체
+    캠페인은 합치지 않는다. 선정 상태가 신청중보다 우선한다.
+    """
+    out, by_key = [], {}
+    for it in items or []:
+        if not isinstance(it, dict):
+            out.append(it)
+            continue
+        cid = str(it.get("campaignId") or "").strip()
+        link = str(it.get("link") or "").strip()
+        name = re.sub(r"\s+", "", str(it.get("storeName") or ""))
+        if cid:
+            key = ("id", cid)
+        elif link:
+            key = ("link", link)
+        elif name:
+            key = ("name", name, str(it.get("reviewEndAt") or ""),
+                   str(it.get("applyEndAt") or ""))
+        else:
+            out.append(it)
+            continue
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = it
+            out.append(it)
+            continue
+        for k, v in it.items():
+            if v not in ("", None) and prev.get(k) in ("", None):
+                prev[k] = v
+        if "선정" in str(it.get("status", "")) and \
+                "선정" not in str(prev.get("status", "")):
+            prev["status"] = it["status"]
+    return out
+
+
 def send_webhook(session, applied_items, candidate_items, status=None,
                  metric_items=None,
                  reason="", counts=None, items=None, removed_applied_ids=None, applied_checked=False):
+    applied_items = _dedupe_payload_items(applied_items)
+    candidate_items = _dedupe_payload_items(candidate_items)
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
     중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
@@ -666,6 +713,35 @@ def _competition_fields(c, detail=None):
     }
 
 
+
+def _announce_at_from_obj(obj):
+    """이미 받은 목록/상세 응답에서 발표일만 뽑는다(추가 요청 없음).
+
+    키 이름에 announce/selection/result/notice가 있고 날짜 값이
+    있는 경우만 인정한다. 신청/리뷰 마감 키는 제외해 오인을 막고,
+    없으면 빈 값으로 둔다(지어내지 않음).
+    """
+    found = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                lk = str(k).lower().replace("_", "").replace("-", "")
+                if any(h in lk for h in ("announce", "selectiondate",
+                                         "resultdate", "noticedate",
+                                         "winnerdate")) and not any(
+                        h in lk for h in ("review", "apply", "deadline")):
+                    d = format_date(v)
+                    if d:
+                        found.append(d)
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj or {})
+    return found[0] if found else ""
+
 def candidate_item(c, status="후보", possible_time="", apply_end="",
                    review_end="", impossible_days="", applied_checked=True):
     a, r = _to_int(c.get("applicants")), _to_int(c.get("recruit"))
@@ -682,6 +758,7 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "impossibleDays": impossible_days,
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
+        "announceAt": c.get("announceAt", ""),
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
@@ -1953,6 +2030,7 @@ def fetch_candidates(session, applied_ids):
                     **sheet_fill_fields_from_obj(
                         c, _s(c.get("title"))),
                     "possibleDays": str(c.get("possibleDays") or "").strip(),
+                    "announceAt": _announce_at_from_obj(c),
                 },
                 status=status,
                 possible_time=extract_available_time(c) or "확인 불가",
@@ -2368,6 +2446,8 @@ def main():
             "impossibleDays": impossible_days,
             "applyEndAt": format_date(apply_end),
             "reviewEndAt": format_date(review_end),
+            "announceAt": (_announce_at_from_obj(c)
+                           or _announce_at_from_obj(detail)),
             "contact": contact,
             "link": f"https://www.reviewnote.co.kr/campaigns/{cid}" if cid else "",
             "campaignId": str(cid) if cid else "",

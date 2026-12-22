@@ -494,10 +494,15 @@ def parse_status_payload(status=None, reason="", counts=None):
         reason = STOP_REASON or reason
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
+    _reason = reason or STOP_REASON
+    if status in ("restricted", "timeout") and "다음" not in _reason:
+        # 403·타임아웃은 재시도하지 않고 다음 정기 회차에 1회만
+        # 확인한다(쿨다운). 조회 기록만 봐도 알 수 있게 사유에 남긴다.
+        _reason = f"{_reason} (재시도 없음, 다음 정기 회차 1회 확인)"
     return {
         "platform": PLATFORM_NAME,
         "status": status,
-        "reason": (reason or STOP_REASON)[:300],
+        "reason": _reason[:300],
         "startedAt": PARSE_STARTED_AT,
         "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "forced": os.environ.get("FOURBLOG_FORCE_RUN", "").strip() == "1",
@@ -505,9 +510,51 @@ def parse_status_payload(status=None, reason="", counts=None):
     }
 
 
+
+def _dedupe_payload_items(items):
+    """같은 캠페인 중복 행 방지(2026-12-22 248그릴 중복 사례).
+
+    캠페인ID -> 링크 -> 업체명(공백 제거)+마감일 순으로 키를 잡아
+    한 행으로 합치고 빈칸은 서로 채운다. ID가 다른 같은 업체
+    캠페인은 합치지 않는다. 선정 상태가 신청중보다 우선한다.
+    """
+    out, by_key = [], {}
+    for it in items or []:
+        if not isinstance(it, dict):
+            out.append(it)
+            continue
+        cid = str(it.get("campaignId") or "").strip()
+        link = str(it.get("link") or "").strip()
+        name = re.sub(r"\s+", "", str(it.get("storeName") or ""))
+        if cid:
+            key = ("id", cid)
+        elif link:
+            key = ("link", link)
+        elif name:
+            key = ("name", name, str(it.get("reviewEndAt") or ""),
+                   str(it.get("applyEndAt") or ""))
+        else:
+            out.append(it)
+            continue
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = it
+            out.append(it)
+            continue
+        for k, v in it.items():
+            if v not in ("", None) and prev.get(k) in ("", None):
+                prev[k] = v
+        if "선정" in str(it.get("status", "")) and \
+                "선정" not in str(prev.get("status", "")):
+            prev["status"] = it["status"]
+    return out
+
+
 def send_webhook(session, applied_items, candidate_items, status=None,
                  metric_items=None,
                  reason="", counts=None, items=None, removed_applied_ids=None, applied_checked=False):
+    applied_items = _dedupe_payload_items(applied_items)
+    candidate_items = _dedupe_payload_items(candidate_items)
     """후보(candidateItems)·실행상태(parseStatus)까지 실어 웹훅 전송.
 
     중단(인증 만료·타임아웃·제한) 회차도 이 함수로 보내 조회 기록에
@@ -1122,6 +1169,11 @@ def extract_deadline(text, keywords):
             cut_re = (r"체험\s*(기간|가능)|방문\s*(기간|가능)|"
                       r"리뷰\s*(마감|등록|기간)|후기\s*마감|"
                       r"신청\s*(마감|기간)|모집\s*(마감|기간)")
+        elif "발표" in kw:
+            # 발표일 뒤 체험기간(A~B)이 같은 줄에 붙으면 끝 날짜를
+            # 발표일로 오인하므로 체험/신청/모집/리뷰 구간 앞에서 끊는다.
+            cut_re = (r"체험\s*(기간|가능)|신청\s*(마감|기간)|"
+                      r"모집\s*(마감|기간)|리뷰\s*(마감|등록|기간)|후기\s*마감")
         else:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감"
         for km in re.finditer(re.escape(kw), text):
@@ -1334,7 +1386,9 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         or not it.get("address"))]
     today = kst_now().strftime("%Y-%m-%d")
     blanks.sort(key=lambda it: (
-        0 if "선정" in str(it.get("status", "")) else 1,
+        0 if (str(it.get("status", "")) == "신청중"
+                  and not it.get("announceAt"))
+        else 1 if "선정" in str(it.get("status", "")) else 2,
         -sum(1 for k in ("reviewEndAt", "benefit", "possibleTime", "announceAt")
              if not it.get(k)),
         _hl.md5(f"{it.get('campaignId')}|{today}".encode()).hexdigest()))
@@ -1632,7 +1686,7 @@ def _applied_status_reason(counts, applied_items, unknown_diags=None):
               f"(신청내역 행 미생성, 마감경과 만료 "
               f"{counts.get('확인불가만료', 0)}건)·"
               f"만료 처리 대상 {expire_targets}건·"
-              f"마감일 미확보 {deadline_missing}건")
+              f"마감일 미확보 {deadline_missing}건·발표일 빈칸 "f"{sum(1 for it in applied_items if not it.get('announceAt'))}건")
     if unknown_diags:
         reason += f"·확인불가토큰[{_unknown_token_summary(unknown_diags)}]"
     return reason
@@ -2007,7 +2061,7 @@ def main():
             "reviewEndAt": (c.get("reviewEndAt", "")
                             or extract_deadline(c.get("text") or "",
                                                 ["리뷰 마감", "후기 마감"])),
-            "announceAt": extract_deadline(c.get("text") or "", ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
+            "announceAt": c.get("announce_at") or extract_deadline(c.get("text") or "", ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
             "contact": extract_contact_detail(c.get("text") or ""),
             "link": c.get("link", ""),
             "campaignId": c.get("campaignId", ""),
