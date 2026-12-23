@@ -8,6 +8,7 @@ import importlib.util
 import sys
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -62,24 +63,29 @@ class ReviewnoteCoverageGuardTest(unittest.TestCase):
         parser.STOP_KIND = ""
         parser.STOP_REASON = ""
 
-    def run_fetch(self, pages, applied_ids=()):
+    def run_fetch(self, pages, applied_ids=(), second_page=6):
+        # 서버 page 값(0/6/7/8)이 아니라 요청 순서로 합성 응답을 준다.
         urls = []
 
         def fake_fetch_json(_session, url):
             urls.append(url)
-            page = int(parse_qs(urlsplit(url).query)["page"][0])
-            return pages[page] if page < len(pages) else []
+            index = len(urls) - 1
+            return pages[index] if index < len(pages) else []
 
         with mock.patch.object(parser, "fetch_json", fake_fetch_json), \
                 mock.patch.object(parser.time, "sleep", lambda _seconds: None):
-            result = parser.fetch_candidates(object(), set(applied_ids))
+            result = parser.fetch_candidates(
+                object(), set(applied_ids), second_page=second_page)
         return result, urls
 
     def test_candidate_url_invariants(self):
-        for page in (0, 1):
-            url = parser.build_candidate_list_url(page)
+        # 첫 요청 page=0(limit=96으로 0~95건), 두 번째 요청은 회전
+        # 탐색 page=6/7/8만 허용한다(서버 페이지 단위 16건).
+        for page, second_page, expected in (
+                (0, 6, "0"), (1, 6, "6"), (1, 7, "7"), (1, 8, "8")):
+            url = parser.build_candidate_list_url(page, second_page)
             params = parse_qs(urlsplit(url).query)
-            self.assertEqual(params["page"], [str(page)])
+            self.assertEqual(params["page"], [expected])
             self.assertEqual(params["channel"], ["BLOG"])
             self.assertEqual(params["sort"], ["VISIT"])
             self.assertEqual(params["limit"], ["96"])
@@ -95,6 +101,12 @@ class ReviewnoteCoverageGuardTest(unittest.TestCase):
             "?page=0&channel=INSTAGRAM&sort=VISIT&limit=96",
             "https://www.reviewnote.co.kr/api/v2/campaigns"
             "?page=0&channel=BLOG&sort=DELIVERY&limit=96",
+            # 회전 탐색 범위 밖 page는 중복 구간(page=1)이나
+            # 검증 안 된 깊은 구간(page=9)이라 허용하지 않는다.
+            "https://www.reviewnote.co.kr/api/v2/campaigns"
+            "?page=1&channel=BLOG&sort=VISIT&limit=96",
+            "https://www.reviewnote.co.kr/api/v2/campaigns"
+            "?page=9&channel=BLOG&sort=VISIT&limit=96",
         ]
         for url in bad_urls:
             self.assertFalse(parser.validate_candidate_list_url(url)[0], url)
@@ -166,6 +178,57 @@ class ReviewnoteCoverageGuardTest(unittest.TestCase):
         self.assertEqual(stats["candidatePage1DuplicateScanned"], 96)
         self.assertEqual(stats["candidateCoverageWarning"], 1)
         self.assertIn("전부 중복", parser.CANDIDATE_COVERAGE_REASON)
+
+    def test_second_page_rotation_by_slot(self):
+        kst = timezone(timedelta(hours=9))
+        # 2026-12-24는 목요일(평일), 2026-12-26은 토요일(주말).
+        cases = [
+            (datetime(2026, 12, 24, 5, 46, tzinfo=kst), 6),
+            (datetime(2026, 12, 24, 10, 46, tzinfo=kst), 7),
+            (datetime(2026, 12, 24, 14, 46, tzinfo=kst), 6),
+            (datetime(2026, 12, 24, 20, 46, tzinfo=kst), 8),
+            (datetime(2026, 12, 26, 8, 46, tzinfo=kst), 6),
+            (datetime(2026, 12, 26, 11, 46, tzinfo=kst), 7),
+            (datetime(2026, 12, 26, 15, 46, tzinfo=kst), 6),
+            (datetime(2026, 12, 26, 20, 46, tzinfo=kst), 8),
+            # 실행 창 밖(강제 실행 등)은 기존 page=6으로 돌아간다.
+            (datetime(2026, 12, 24, 3, 0, tzinfo=kst), 6),
+        ]
+        for now, expected in cases:
+            self.assertEqual(parser.candidate_second_page(now), expected, now)
+
+    def test_exploration_page_collects_beyond_112(self):
+        # page=7 구간(112~127건)에 포함지역 본후보가 있으면 같은
+        # 요청 횟수(2회)로 수집되고 page 표기가 기록에 남는다.
+        page0 = fillers(1000, 96)
+        page1 = [card(1, "서울", "강서구", 100, 10,
+                      title="112건 밖 강서 본후보")] + fillers(2000, 15)
+        result, urls = self.run_fetch([page0, page1], second_page=7)
+
+        self.assertEqual([item["campaignId"] for item in result], ["1"])
+        self.assertEqual(
+            [parse_qs(urlsplit(u).query)["page"][0] for u in urls],
+            ["0", "7"])
+        stats = parser.CANDIDATE_COVERAGE
+        self.assertEqual(stats["candidateScanned"], 112)
+        self.assertEqual(stats["candidateSecondPage"], 7)
+        self.assertEqual(stats["candidateIncludedRegionScanned"], 1)
+        self.assertEqual(stats["candidateMain"], 1)
+        self.assertEqual(stats["candidateCoverageWarning"], 0)
+
+    def test_empty_exploration_page_is_evidence_not_warning(self):
+        # 탐색 페이지 0건은 전체 112건 이하라는 근거이지 수집
+        # 축소가 아니다. page 표기로 조회 기록에서 구분된다.
+        page0 = [card(1, "서울", "강서구", 100, 10)] + fillers(1000, 95)
+        result, urls = self.run_fetch([page0, []], second_page=8)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(len(urls), 2)
+        stats = parser.CANDIDATE_COVERAGE
+        self.assertEqual(stats["candidateScanned"], 96)
+        self.assertEqual(stats["candidateSecondPage"], 8)
+        self.assertEqual(stats["candidateCoverageWarning"], 0)
+        self.assertEqual(stats["candidateCoverageComplete"], 1)
 
     def test_platform_minimum_fallback_is_kept_separate(self):
         page0 = [card(1, "서울", "강서구", 20, 10)] + fillers(1000, 95)

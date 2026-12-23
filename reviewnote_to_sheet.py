@@ -1895,6 +1895,17 @@ CANDIDATE_MAX_PAGES = 2
 # 전부 중복). 두 번째 요청은 page=6(96건째부터)으로 보내야 새
 # 구간을 본다. 요청 횟수는 최대 2회 그대로다.
 CANDIDATE_PAGE_STEP = 6
+# 두 번째 요청 회전 탐색(2026-12-24): 실측 스캔이 매 회차 96+16=112건에서
+# 멈춰, 전체가 112건인지 page>0에서 limit이 16건으로 잘리는지 구분이
+# 안 됐다. 요청 횟수(최대 2회)·limit(96)은 그대로 두고, 보고 전 회차
+# (슬롯 0·2)는 기존 page=6(96~111건)을 유지해 보고 신선도를 지키고,
+# 나머지 회차(슬롯 1·3)만 page=7(112~127건)·page=8(128~143건)을
+# 탐색한다. 후보는 시트 '후보 상태'에 upsert로 누적되므로 탐색 회차에
+# 찾은 포함지역 후보가 다음 보고에 그대로 남는다. 탐색 페이지가
+# 0건이면 전체 112건 이하라는 근거가 조회 기록(page 표기+96+0)에
+# 남고, 새 카드가 오면 그만큼 포함지역 누락이 줄어든다.
+CANDIDATE_SECOND_PAGES_BY_SLOT = (6, 7, 6, 8)
+CANDIDATE_ALLOWED_PAGES = (0, 6, 7, 8)
 CANDIDATE_PAGE_SIZE = 96
 CANDIDATE_MIN_PAGE_SIZE = 96
 CANDIDATE_DEFAULT_PAGE_SIZE = 16
@@ -1914,6 +1925,7 @@ def _reset_candidate_coverage():
         "candidatePagesRequested": 0,
         "candidatePage0Size": 0,
         "candidatePage1Size": 0,
+        "candidateSecondPage": CANDIDATE_PAGE_STEP,
         "candidateScanned": 0,
         "candidateUniqueScanned": 0,
         "candidateDuplicateScanned": 0,
@@ -1967,18 +1979,30 @@ def validate_candidate_list_url(url):
         return False, "후보 목록 sort=VISIT 아님"
     page = _to_int(params["page"])
     limit = _to_int(params["limit"])
-    if page is None or page not in (
-            0, CANDIDATE_PAGE_STEP * (CANDIDATE_MAX_PAGES - 1)):
+    if page is None or page not in CANDIDATE_ALLOWED_PAGES:
         return False, "후보 목록 page 범위 오류"
     if limit is None or limit < CANDIDATE_MIN_PAGE_SIZE:
         return False, f"후보 목록 limit {limit} < {CANDIDATE_MIN_PAGE_SIZE}"
     return True, ""
 
 
-def build_candidate_list_url(page):
+def candidate_second_page(kst_now=None):
+    """이번 회차 두 번째 요청의 서버 page. 실행 창 밖이면 기존 page=6."""
+    now = kst_now or get_kst_now()
+    times = (REVIEWNOTE_SCHEDULE_WEEKEND_KST if now.weekday() >= 5
+             else REVIEWNOTE_SCHEDULE_WEEKDAY_KST)
+    now_minutes = now.hour * 60 + now.minute
+    for slot, (hour, minute) in enumerate(times):
+        start = hour * 60 + minute
+        if start <= now_minutes < start + REVIEWNOTE_SCHEDULE_WINDOW_MINUTES:
+            return CANDIDATE_SECOND_PAGES_BY_SLOT[slot]
+    return CANDIDATE_PAGE_STEP
+
+
+def build_candidate_list_url(page, second_page=CANDIDATE_PAGE_STEP):
     """검증된 후보 목록 URL만 만든다. 상수가 바뀌어도 여기서 걸린다."""
     url = CANDIDATE_LIST_API + "?" + urlencode([
-        ("page", page * CANDIDATE_PAGE_STEP),
+        ("page", 0 if page == 0 else second_page),
         ("channel", CANDIDATE_CHANNEL),
         ("sort", CANDIDATE_SORT),
         ("limit", CANDIDATE_PAGE_SIZE),
@@ -2053,7 +2077,7 @@ def _candidate_status(kind, applicants, ratio):
     return ""
 
 
-def fetch_candidates(session, applied_ids):
+def fetch_candidates(session, applied_ids, second_page=None):
     """목록 API 최대 2페이지에서 후보를 뽑는다. 상세 접속 없음.
 
     이미 신청·선정한 캠페인(applied_ids)은 제외한다. 실패하면
@@ -2062,6 +2086,9 @@ def fetch_candidates(session, applied_ids):
     """
     global CANDIDATE_COVERAGE_REASON
     stats = _reset_candidate_coverage()
+    if second_page not in CANDIDATE_SECOND_PAGES_BY_SLOT:
+        second_page = candidate_second_page()
+    stats["candidateSecondPage"] = second_page
     CANDIDATE_COVERAGE_REASON = ""
     candidates = []
     fallback = None
@@ -2075,7 +2102,7 @@ def fetch_candidates(session, applied_ids):
         if page:
             time.sleep(CANDIDATE_PAGE_DELAY)
         try:
-            url = build_candidate_list_url(page)
+            url = build_candidate_list_url(page, second_page)
         except ValueError as exc:
             stats["candidateCoverageWarning"] = 1
             CANDIDATE_COVERAGE_REASON = f"후보 수집 범위 경고: {exc}"
@@ -2300,7 +2327,7 @@ def fetch_candidates(session, applied_ids):
 
     print(
         f"후보 수집: 목록 {stats['candidateScanned']}건 스캔"
-        f"(페이지 {page_sizes}), 포함지역 "
+        f"(페이지 {page_sizes}, 두 번째 page={second_page}), 포함지역 "
         f"{stats['candidateIncludedRegionScanned']}건, 본 후보 "
         f"{stats['candidateMain']}건, 추천 "
         f"{stats['candidateRecommendation']}건, 신청400+ "
@@ -2750,6 +2777,8 @@ def main():
             f"후보 리뷰마감 빈칸 {candidate_review_missing}/"
             f"{len(candidate_items)}건"
             f"(후보 상세 보완 {candidate_detail_calls}건)",
+            "후보 두 번째 페이지 page="
+            f"{CANDIDATE_COVERAGE.get('candidateSecondPage', 6)}",
             _applied_status_reason(status_counts, applied_items)]),
         removed_applied_ids=removed_applied_ids,
         applied_checked=applied_checked,
