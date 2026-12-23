@@ -840,6 +840,29 @@ GUIDE_FIELD_KEYS = [
     "information",
     "mission",
     "description",
+    # 캠페인 하단 체험 가이드 블록이 담길 수 있는 키(2026-12-23
+    # 삼정집: 필수 가이드 라인·업체 특징·운영 정보가 시트에서 누락).
+    # 키 이름이 달라도 아래 하단 블록 스캔이 중첩 문자열까지 본다.
+    "experienceGuide",
+    "campaignGuide",
+    "guideLine",
+    "essentialGuide",
+    "requiredGuide",
+    "storeGuide",
+    "businessGuide",
+    "companyGuide",
+    "detailGuide",
+    "feature",
+    "features",
+    "storeFeature",
+    "businessFeature",
+    "operationInfo",
+    "operatingInfo",
+    "storeInfo",
+    "businessInfo",
+    "additionalInfo",
+    "visitInformation",
+    "experienceInformation",
 ]
 
 KEYWORD_FIELD_KEYS = [
@@ -1516,6 +1539,84 @@ def extract_available_time(obj):
     return ""
 
 
+# 캠페인 하단 체험 가이드 블록 표식(2026-12-23 삼정집 사례).
+# 상세 응답의 어느 키·중첩 객체에 있든 이 표식이 있는 문자열에서
+# 하단 블록을 원문 그대로 뽑는다. 포스팅 가이드 구간은 섞지 않는다.
+_BOTTOM_GUIDE_MARKER_RE = re.compile(
+    r"필수['‘’\"“”]?\s*가이드\s*라인|업체\s*특징|운영\s*정보")
+_BOTTOM_GUIDE_HEADING_RE = re.compile(
+    r"^(?:\d+\s*[.)]\s*)?['‘’\"“”]?\s*(?:필수['‘’\"“”]?\s*가이드\s*라인|"
+    r"업체\s*특징|운영\s*정보|체험\s*가이드|방문\s*가이드)"
+    r"\s*['‘’\"“”]?\s*[:：]?$")
+_POSTING_HEADING_RE = re.compile(
+    r"^<?\s*(?:포스팅\s*가이드|리뷰\s*작성\s*가이드|작성\s*가이드|"
+    r"블로그\s*가이드)\s*>?\s*[:：]?$")
+
+
+def has_bottom_guide(text):
+    return bool(_BOTTOM_GUIDE_MARKER_RE.search(str(text or "")))
+
+
+def _bottom_guide_section(raw):
+    """하단 블록(필수 가이드 라인·업체 특징·운영 정보)만 원문으로.
+
+    표식이 없으면 빈 문자열. 블록 앞의 방문 고지 줄(✓매장 방문 시
+    리뷰노트 체험단임을 사전 고지...)은 함께 살리고, 포스팅 가이드
+    제목 줄부터는 잘라 체험 가이드와 섞지 않는다.
+    """
+    cleaned = clean_text(raw)
+    if not has_bottom_guide(cleaned):
+        return ""
+    lines = cleaned.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if _BOTTOM_GUIDE_HEADING_RE.match(line.strip()) or (
+                _BOTTOM_GUIDE_MARKER_RE.search(line)
+                and len(line) <= 40):
+            start = i
+            break
+    if start is None:
+        return ""
+    # 바로 앞 고지 줄(체험단 사전 고지 등)까지 포함한다.
+    while start > 0 and re.search(
+            r"체험단임을|사전\s*고지|매장\s*방문\s*시", lines[start - 1]):
+        start -= 1
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if _POSTING_HEADING_RE.match(lines[j].strip()):
+            end = j
+            break
+    section = "\n".join(lines[start:end]).strip()
+    return section if has_bottom_guide(section) else ""
+
+
+def _walk_guide_strings(obj):
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk_guide_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_guide_strings(v)
+    elif isinstance(obj, str) and obj.strip():
+        yield obj
+
+
+def merge_guide_text(old, new):
+    """기존 가이드에 하단 블록이 없으면 새 블록을 앞에 붙인다."""
+    old = str(old or "").strip()
+    new = str(new or "").strip()
+    if not new:
+        return old
+    if not old:
+        return new
+    norm_old = re.sub(r"\s+", "", old)
+    if re.sub(r"\s+", "", new) in norm_old:
+        return old
+    if has_bottom_guide(new) and not has_bottom_guide(old):
+        return (new + "\n\n" + old)[:2000]
+    return old
+
+
 def extract_business_guide(obj, detail=None):
     parts = []
     seen = set()
@@ -1533,9 +1634,31 @@ def extract_business_guide(obj, detail=None):
             seen.add(norm)
             parts.append(cleaned)
 
+    # 고정 키에 없거나 중첩 객체에 있는 하단 블록을 전 문자열에서
+    # 찾아 원문 그대로 앞에 붙인다(요약·의역 금지).
+    bottom = ""
+    for source in (detail or {}, obj):
+        if not isinstance(source, (dict, list)):
+            continue
+        for raw in _walk_guide_strings(source):
+            section = _bottom_guide_section(raw)
+            if section and len(section) > len(bottom):
+                bottom = section
+        if bottom:
+            break
+    if bottom:
+        joined_norm = re.sub(r"\s+", "", "\n".join(parts))
+        if re.sub(r"\s+", "", bottom) not in joined_norm:
+            parts.insert(0, bottom)
     if not parts:
         return ""
-    return "\n\n".join(parts)[:1000]
+    return "\n\n".join(parts)[:2000]
+
+
+# 상세까지 열었는데 가이드가 원래 없는 경우의 사유 표기.
+# '미확인(' 형태를 포함해 시트 자리표시 판정에 걸리게 한다
+# (실제 가이드가 오면 덮어쓸 수 있어야 하므로).
+GUIDE_ABSENT_REASON = "체험 가이드 미표시·미확인(상세에 없음)"
 
 
 def extract_keywords(obj, detail=None, guide_text=""):
@@ -2219,6 +2342,7 @@ def _main_detail_priority(c):
     # 검증) 리뷰마감 빈칸 가중치를 1->4로 올려 남은 상세 슬롯을
     # 리뷰마감 빈칸 본 후보부터 배정한다(상한·요청 수 그대로).
     blank = ((3 if not t else 0)
+             + (2 if not c.get("businessGuide") else 0)
              + (2 if not (c.get("offer") or c.get("benefit")) else 0)
              + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
              + (4 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
@@ -2317,9 +2441,13 @@ def main():
         avail_time = extract_available_time(c)
         contact = extract_contact(c)
         fill_fields = sheet_fill_fields_from_obj(c, store_name)
+        guide0 = extract_business_guide(c)
         detail = {}
+        # 하단 체험 가이드(필수 가이드 라인·업체 특징·운영 정보)가
+        # 목록 응답에 없어도 상세에서 확인한다(2026-12-23 삼정집).
         if cid and not rate_limited and (not has_clock_time(avail_time) or not contact or not fill_fields["address"]
-                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]):
+                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]
+                or not has_bottom_guide(guide0)):
             detail = get_detail(cid)
             detail_time = extract_available_time(detail)
             if has_clock_time(detail_time) or not avail_time:
@@ -2328,6 +2456,9 @@ def main():
             for _k, _v in sheet_fill_fields_from_obj(
                     detail, store_name).items():
                 fill_fields[_k] = fill_fields.get(_k) or _v
+        business_guide = extract_business_guide(c, detail)
+        if not business_guide and detail:
+            business_guide = GUIDE_ABSENT_REASON
 
         items.append({
             "targetSheet": target_sheet,
@@ -2340,7 +2471,7 @@ def main():
             "note": "체험중",
             "link": link,
             "contact": contact,
-            "businessGuide": extract_business_guide(c, detail),
+            "businessGuide": business_guide,
             "keywords": extract_keywords(c, detail),
             **fill_fields,
             **_competition_fields(c, detail),
@@ -2383,14 +2514,19 @@ def main():
         # 선정 API에 없던 건(인라이크 등)도 N~U 빈칸 보완 대상이다.
         # 상세 상한(DEFAULT_MAX_DETAIL_CALLS)은 그대로 지킨다.
         fill_fields = sheet_fill_fields_from_obj(c, store_name)
+        guide0 = extract_business_guide(c)
         detail = {}
         if not rate_limited and (not fill_fields["address"]
                 or not fill_fields["postingGuide"]
-                or not fill_fields["tmapUrl"]):
+                or not fill_fields["tmapUrl"]
+                or not has_bottom_guide(guide0)):
             detail = get_detail(cid)
             for _k, _v in sheet_fill_fields_from_obj(
                     detail, store_name).items():
                 fill_fields[_k] = fill_fields.get(_k) or _v
+        business_guide = extract_business_guide(c, detail)
+        if not business_guide and detail:
+            business_guide = GUIDE_ABSENT_REASON
         items.append({
             "targetSheet": ("릴스 체험단" if channel in
                             ("INSTAGRAM", "REELS", "CLIP", "SHORTS")
@@ -2405,7 +2541,7 @@ def main():
             "note": "체험중",
             "link": f"https://www.reviewnote.co.kr/campaigns/{cid}",
             "contact": extract_contact(c) or extract_contact(detail),
-            "businessGuide": extract_business_guide(c, detail),
+            "businessGuide": business_guide,
             "keywords": extract_keywords(c, detail),
             **fill_fields,
             **_competition_fields(c, detail),
@@ -2455,7 +2591,9 @@ def main():
 
         detail = {}
         if cid and not rate_limited and (not has_clock_time(possible_time) or not contact or not business_guide or not fill_fields["address"]
-                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]):
+                or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]
+                or (status_label == "선정(체험중)"
+                    and not has_bottom_guide(business_guide))):
             detail = get_detail(cid)
             possible_days = possible_days or _s(detail.get("possibleDays"))
             detail_time = extract_available_time(detail)
@@ -2467,6 +2605,8 @@ def main():
             apply_end = apply_end or detail.get("applyEndAt")
             review_end = review_end or detail.get("reviewEndAt") or detail.get("extendedReviewEndAt")
             business_guide = extract_business_guide(c, detail)
+            if not business_guide and detail:
+                business_guide = GUIDE_ABSENT_REASON
             if not keywords:
                 keywords = extract_keywords(c, detail, business_guide)
             for _k, _v in sheet_fill_fields_from_obj(
@@ -2522,7 +2662,8 @@ def main():
             if (it.get("reviewEndAt") and it.get("applyEndAt")
                     and it.get("benefit")
                     and it.get("possibleTime")
-                    and it.get("possibleTime") != "확인 불가"):
+                    and it.get("possibleTime") != "확인 불가"
+                    and it.get("businessGuide")):
                 continue
             _before = detail_calls
             detail = get_detail(it.get("campaignId"))
@@ -2545,8 +2686,10 @@ def main():
             it["announceAt"] = (it.get("announceAt")
                                 or _announce_at_from_obj(detail))
             it["contact"] = it.get("contact") or extract_contact(detail)
+            it["businessGuide"] = merge_guide_text(
+                it.get("businessGuide"), extract_business_guide(detail))
             if not it.get("businessGuide"):
-                it["businessGuide"] = extract_business_guide(detail)
+                it["businessGuide"] = GUIDE_ABSENT_REASON
             if not it.get("keywords"):
                 it["keywords"] = extract_keywords(
                     detail, None, it.get("businessGuide", ""))
