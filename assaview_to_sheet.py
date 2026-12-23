@@ -124,15 +124,29 @@ def _same_site_url(url, base=None):
 
 
 def _is_login_url(url):
-    """경로 구간이 login/signin일 때만 로그인으로 본다(?next=/login 오탐 방지)."""
-    from urllib.parse import urlsplit
+    """로그인 주소인지 본다.
+
+    경로 구간이 login/signin인 경우와, 한 파일에서 mode 파라미터로
+    화면을 가르는 경우(?mode=login)를 함께 본다. returnUrl/next 같은
+    복귀 주소 파라미터 속 login 문자열은 오탐이라 보지 않는다.
+    """
+    from urllib.parse import parse_qsl, urlsplit
     try:
-        path = urlsplit(url or "").path.lower()
+        parts = urlsplit(url or "")
     except Exception:
         return False
-    segs = [s for s in re.split(r"[/._-]", path) if s]
-    return ("login" in segs or "signin" in segs
-            or ("sign" in segs and "in" in segs))
+    segs = [s for s in re.split(r"[/._-]", parts.path.lower()) if s]
+    if ("login" in segs or "signin" in segs
+            or ("sign" in segs and "in" in segs)):
+        return True
+    for key, val in parse_qsl(parts.query, keep_blank_values=True):
+        if key.lower() in ("mode", "type", "page", "act", "action",
+                           "cmd", "sub"):
+            v = re.sub(r"[^a-z]", "", (val or "").lower())
+            if v in ("login", "signin", "memberlogin", "loginform",
+                     "dologin"):
+                return True
+    return False
 
 
 def _fix_encoding(res):
@@ -188,8 +202,13 @@ def _follow_redirects(session, res, url, label):
     """
     from urllib.parse import urljoin
     seen = {url}
+    chain = [_safe_url(url)]
+    set_cookie_names = []
     for _ in range(5):
         _sync_cookie_header(session, res)
+        for _c in (getattr(res, "cookies", None) or []):
+            if _c.name not in set_cookie_names:
+                set_cookie_names.append(_c.name)
         if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
             return res
         loc = ""
@@ -200,15 +219,22 @@ def _follow_redirects(session, res, url, label):
         if not loc:
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
+        chain.append(_safe_url(target))
         if target in seen:
-            mark_stop("error", f"{label} 리다이렉트 루프 감지")
+            mark_stop("error", f"{label} 리다이렉트 루프 감지 "
+                               f"경로={'>'.join(chain)} "
+                               f"Set-Cookie이름="
+                               f"{','.join(set_cookie_names[:12]) or '없음'} "
+                               f"쿠키이름="
+                               f"{','.join(_cookie_names(session)[:12]) or '없음'}")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
             return None
         seen.add(target)
         if not _same_site_url(target):
             if _is_login_url(target) or "oauth" in target.lower():
                 mark_stop("auth_expired",
-                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정")
+                          f"{label} 외부 로그인으로 이동 -> 인증 만료 추정 "
+                          f"경로={'>'.join(chain)}")
                 print(f"{label} 외부 로그인으로 이동 -> 인증 만료 추정, 중단",
                       flush=True)
             else:
@@ -228,7 +254,10 @@ def _follow_redirects(session, res, url, label):
             return None
         if "LAST_REQUEST_AT" in globals():
             globals()["LAST_REQUEST_AT"] = time.time()
-    mark_stop("error", f"{label} 리다이렉트 5회 초과")
+    mark_stop("error", f"{label} 리다이렉트 5회 초과 "
+                       f"경로={'>'.join(chain)} "
+                       f"Set-Cookie이름="
+                       f"{','.join(set_cookie_names[:12]) or '없음'}")
     print(f"{label} 리다이렉트 5회 초과 -> 중단", flush=True)
     return None
 
@@ -331,13 +360,17 @@ def _sync_cookie_header(session, res):
     수동 헤더가 있으면 requests 쿠키 jar가 헤더를 만들지 못해,
     서버가 회전시킨 세션 ID·보조 쿠키가 다음 요청에 실리지 않는다
     (홈에서 세션을 새로 발급받고 마이페이지에서 못 알아보는 형태).
-    브라우저처럼 응답 쿠키로 헤더를 갱신하되, 빈 값은 삭제한다.
-    값은 로그에 남기지 않는다.
+    브라우저처럼 응답 쿠키로 헤더를 갱신하되 빈 값은 삭제한다.
+    다른 서브도메인 전용 쿠키는 헤더에 섞지 않는다(호스트 간 오염이
+    리다이렉트 루프를 만들 수 있다). 값은 로그에 남기지 않는다.
     """
     try:
         jar = getattr(res, "cookies", None)
         if not jar:
             return
+        from urllib.parse import urlsplit
+        host = (urlsplit(getattr(res, "url", "") or "").hostname
+                or "").lower()
         current = {}
         for chunk in (session.headers.get("Cookie") or "").split(";"):
             if "=" in chunk:
@@ -345,6 +378,10 @@ def _sync_cookie_header(session, res):
                 current[k.strip()] = val.strip()
         changed = False
         for c in jar:
+            domain = (getattr(c, "domain", "") or "").lower().lstrip(".")
+            if domain and host and domain != host \
+                    and not host.endswith("." + domain):
+                continue  # 다른 호스트 전용 쿠키는 보내지 않는다
             if c.value:
                 if current.get(c.name) != c.value:
                     current[c.name] = c.value
@@ -360,6 +397,69 @@ def _sync_cookie_header(session, res):
                 session.headers.pop("Cookie", None)
     except Exception:
         pass
+
+# --- 인증 진단 기록 (2026-12-23, 디너의여왕 방식) ---
+# 쿠키 값은 절대 남기지 않고 이름만 남긴다. 분석·광고 쿠키만 있으면
+# 다른 요청의 Cookie를 복사한 것으로 본다(_fwb/fwb는 세션이 아니다).
+_ANALYTICS_COOKIE_PREFIXES = ("_fwb", "fwb", "_ga", "_gid", "_gat",
+                              "_gcl", "_fbp", "_fbc", "_scid", "wcs_bt",
+                              "nwb", "na_", "kk_", "_clck", "_clsk")
+HOME_LOGOUT = None  # 메인 페이지 로그아웃 표식 유무(진단용, None=미확인)
+
+
+def _analytics_only_cookie(names):
+    return bool(names) and all(
+        n.strip().lower().startswith(_ANALYTICS_COOKIE_PREFIXES)
+        for n in names)
+
+
+def _cookie_names(session):
+    try:
+        header = session.headers.get("Cookie") or ""
+    except Exception:
+        header = ""
+    return [p.split("=", 1)[0].strip() for p in header.split(";")
+            if "=" in p and p.split("=", 1)[0].strip()]
+
+
+def _safe_url(url):
+    """호스트+경로+mode류 파라미터만 남긴다(토큰성 쿼리 기록 방지)."""
+    from urllib.parse import parse_qsl, urlsplit
+    try:
+        u = urlsplit(url or "")
+    except Exception:
+        return "?"
+    keep = [(k, v) for k, v in parse_qsl(u.query)
+            if k.lower() in ("mode", "type", "page", "act", "action",
+                             "cmd", "sub", "category")
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", v or "")]
+    qs = ("?" + "&".join(f"{k}={v}" for k, v in keep)) if keep else ""
+    return f"{u.hostname or ''}{u.path or '/'}{qs}"
+
+
+def _auth_diag(session, page, cards, discovered=None):
+    """신청 목록 대조 실패 진단 한 줄(추가 접속 없음, 값 미기록).
+
+    최종 경로·카드·로그아웃·로그인 신호·쿠키 이름·발견 링크만으로
+    세션 만료/경로 문제/판정 오탐을 다음 회차 기록에서 가른다.
+    """
+    text = clean(page or "") if "clean" in globals() else (page or "")
+    names = _cookie_names(session)
+    links = [_safe_url(p) if p.startswith("http") else p.split("?")[0]
+             + (("?mode=" + re.search(r"mode=([A-Za-z0-9_-]+)", p).group(1))
+                if "mode=" in p else "")
+             for p in (discovered or [])[:3]]
+    home = ("미확인" if HOME_LOGOUT is None
+            else "있음" if HOME_LOGOUT else "없음")
+    return (f"최종={_safe_url(globals().get('LAST_FINAL_URL') or '')} "
+            f"카드={len(cards or [])} "
+            f"로그아웃={'있음' if '로그아웃' in text else '없음'} "
+            f"홈로그아웃={home} "
+            f"신호={_login_required_signal(page) or '-'} "
+            f"html={len(page or '')}자 "
+            f"쿠키이름={','.join(names[:12]) or '없음'}"
+            f"{'(분석쿠키만)' if _analytics_only_cookie(names) else ''} "
+            f"발견링크={','.join(links) or '없음'}")
 
 
 def _match_href_id(m):
@@ -386,13 +486,17 @@ def _login_required_signal(page):
         r"<meta[^>]+http-equiv\s*=\s*['\"]?refresh['\"]?[^>]+"
         r"url\s*=\s*([^'\">\s]+)", raw, flags=re.I)
     for t in targets:
-        if _is_login_url(t) or "login" in t.lower():
+        if _is_login_url(t):
             return "js_login"
     if re.search(r"(alert|confirm)\s*\(\s*['\"][^'\"]*"
                  r"(로그인\s*(후|해|이\s*필요|하세요)|회원만|"
                  r"접근\s*권한|권한이\s*없)", raw):
         return "alert_login"
-    if 'type="password"' in raw or "type='password'" in raw:
+    if ('type="password"' in raw or "type='password'" in raw) \
+            and "로그아웃" not in (clean(raw) if "clean" in globals()
+                                  else raw):
+        # 비밀번호 칸만으로는 단정하지 않는다: 로그인 상태 페이지의
+        # 비밀번호 변경 칸·숨은 모달이 오탐이 된다(로그아웃 표식 우선).
         return "login_form"
     for t in targets:
         from urllib.parse import urlsplit as _us
@@ -643,7 +747,9 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     if _is_login_url(final):
-        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
+        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> "
+                  f"인증 만료 추정 최종={_safe_url(final)} "
+                  f"쿠키이름={','.join(_cookie_names(session)[:12]) or '없음'}")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               f"{AUTH_ENV_NAME} 값을 갱신해 주세요.", flush=True)
         return ""
@@ -1648,6 +1754,7 @@ def main():
 
     # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
     home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
+    globals()["HOME_LOGOUT"] = "로그아웃" in clean(home)
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
         return
@@ -1681,7 +1788,10 @@ def main():
         if _login_required_signal(page) in (
                 "js_login", "alert_login", "login_form"):
             auth_suspected = True
-            applied_diag.append(_applied_diag(path, page, cards))
+            applied_diag.append(_applied_diag(path, page, cards) + " "
+                                + _auth_diag(session, page, cards,
+                                             discover_applied_path(
+                                                 session, page)))
             print(f"신청 목록 {path}: 로그인 요구 신호 -> 인증 만료로 보고 "
                   "다른 경로를 더 시도하지 않습니다", flush=True)
             break
