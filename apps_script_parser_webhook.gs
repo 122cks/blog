@@ -470,7 +470,12 @@ function parserMergeCandidateRow_(row, col, item) {
   }
 
   set('플랫폼', parserText_(item.platform));
-  set('업체명', parserCleanName_(item.storeName));
+  // 쓰레기 업체명은 기존 실제 이름을 덮지 않는다(기존도 쓰레기/
+  // 자리표시면 그대로 두고 실제 이름이 올 때 교체된다).
+  var incomingName = parserCleanName_(item.storeName);
+  if (!parserIsGarbageName_(incomingName)) {
+    set('업체명', incomingName);
+  }
   set('지역', parserText_(item.region));
   set('제공', parserCleanOffer_(item.benefit));
   // 기존 제공 셀이 CSS 클래스 토큰 등 명백한 쓰레기면 비운다
@@ -1299,6 +1304,22 @@ function parserCleanName_(v) {
   return parserStripHtml_(s);
 }
 
+// RSC/React 내부 토큰 업체명 판정(2026-12-24 위유 사례). 파서가
+// 고쳐졌어도 옛 payload·다른 플랫폼 쓰레기가 복원된 실제 업체명을
+// 다시 덮지 못하게 병합 단계에서 한 번 더 거부한다.
+function parserIsGarbageName_(v) {
+  var s = parserText_(v).replace(/\s+/g, ' ').trim();
+  if (!s) return true;
+  if (/LoadingBoundary|BoundaryProvider|Suspense|__next|next_f|webpack|turbopack|ReactDOM|hydrat|className|children|self\.__next|push\(\[/i.test(s)) {
+    return true;
+  }
+  if (/["{}\[\]\\]|",|":/.test(s)) return true;
+  // 공백 없는 CamelCase 3단어 이상은 컴포넌트 이름이다.
+  if (/^[A-Z][a-z]+(?:[A-Z][a-z]+){2,}$/.test(s)) return true;
+  if (/^[A-Za-z_$][\w$]*$/.test(s) && s.length >= 24) return true;
+  return false;
+}
+
 function parserCleanLink_(v) {
   var s = parserText_(v);
   var m = s.match(/href=(?:"([^"]+)"|'([^']+)')/);
@@ -1662,17 +1683,31 @@ function fillParserAppliedBlanks_(ss, data) {
         filled++;
       }
     });
-    // 신청자수/모집인원·경쟁률: 파서가 보낸 수치로 빈칸만 채운다
-    // (선정 후 신청자수 미표시 자리표시도 실제 수치가 오면 교체).
+    // 신청자수/모집인원·경쟁률: 빈칸·자리표시는 채우고, 신청중
+    // 행은 payload(신청/후보 상세) 최신값으로 갱신한다(stale 방지,
+    // 2026-12-24 개선 5). 선정 이후 행은 선정 시점 값을 유지하고,
+    // 빈값으로는 기존 실제값을 절대 덮지 않는다. 행 상태가 있으면
+    // 행 상태를, 없으면 payload 상태를 기준으로 판단한다.
     var compText = parserCompetitionText_(item.applicants, item.recruit,
       item.competitionRatio);
     if (compText) {
+      var rowStatus = '';
+      ['상태', '신청 상태', '진행 상태', '구분'].forEach(function (h) {
+        if (!rowStatus && h in col) {
+          rowStatus = parserText_(rows[rowIdx][col[h]]);
+        }
+      });
+      var itemStatus = parserText_(item.status);
+      var isPendingRow = rowStatus
+        ? rowStatus === '신청중'
+        : itemStatus === '신청중';
       var pairText = compText.split(' ')[0];
       [['신청자수/모집인원', pairText.indexOf('/') >= 0 ? pairText : ''],
        ['경쟁률', compText]].forEach(function (pair) {
         if (!(pair[0] in col) || !pair[1]) return;
         var curC = parserText_(rows[rowIdx][col[pair[0]]]);
-        if (parserIsPlaceholder_(curC)) {
+        if (parserIsPlaceholder_(curC) ||
+            (isPendingRow && curC !== pair[1])) {
           sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(pair[1]);
           rows[rowIdx][col[pair[0]]] = pair[1];
           filled++;
@@ -2367,6 +2402,10 @@ function appendParserStatus_(ss, st, candidateResult) {
   }
 
   var noteParts = ['파싱 status=' + status];
+  // 예정 실행 슬롯(파서가 parseStatus.slot으로 보냄). 정기 회차와
+  // 강제 실행·창 밖 스킵을 조회 기록만으로 구분한다(개선 6).
+  var slotLabel = parserText_(st.slot).slice(0, 40);
+  if (slotLabel) noteParts.push('예정 슬롯 ' + slotLabel);
   if (reason) noteParts.push(reason);
   if (counts.detailCalls != null) noteParts.push('상세 ' + counts.detailCalls + '회');
   if (counts.cooldownStreak != null) {
@@ -2447,7 +2486,8 @@ function appendParserStatus_(ss, st, candidateResult) {
 
   var values = {
     '조회 일시': parserPeriodLabel_(startedAt, finishedAt),
-    '회차': parserParseRoundLabel_(finishedAt || startedAt),
+    '회차': parserParseRoundLabel_(finishedAt || startedAt) +
+      (slotLabel ? ' ' + slotLabel : ''),
     '플랫폼': platform,
     '접속 방법': 'GitHub Actions 파싱',
     '로그인 대조 결과': loginResult,

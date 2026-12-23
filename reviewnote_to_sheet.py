@@ -88,7 +88,7 @@ def _applied_status_reason(counts, applied_items):
     if UNKNOWN_STATUS_TOKENS:
         # 토큰 이름만 남긴다(비밀값·업체명 아님). 다음 회차 매핑 근거.
         unknown_note = ("·확인불가 원본토큰 "
-                        + ",".join(sorted(set(UNKNOWN_STATUS_TOKENS))[:10]))
+                        + ",".join(re.sub(r"\d{4,}", "#", t)[:28] for t in sorted(set(UNKNOWN_STATUS_TOKENS))[:10]))
     return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
             f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
             f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
@@ -554,6 +554,214 @@ def mark_stop(kind, reason):
         STOP_KIND, STOP_REASON = kind, reason
 
 
+# --- 2026-12-24 개선 1·5·6 공통 헬퍼 ---
+# 1) 타임아웃은 재시도 없이 즉시 중단·기록한다(스킬 무재시도 통일).
+# 5) 신청중 행 신청자수·경쟁률은 이미 연 상세/후보의 최신값으로
+#    갱신하되 빈값으로 기존 실제값을 덮지 않는다. 선정 상세에서는
+#    포스팅 가이드도 같은 상세에서 함께 뽑는다(추가 요청 없음).
+# 6) 조회 기록에 예정 슬롯이 남게 parseStatus.slot을 채우고, 상태
+#    확인불가 카드는 본 표식 후보 토큰을 진단으로 남긴다(비밀값·
+#    쿠키 값은 기록하지 않는다).
+
+
+def _scheduled_slot_label(started=None):
+    """실행 시작 시각이 속한 예정 슬롯 표기(예: '평일 04:00 슬롯').
+
+    창을 벗어난 실행(강제 실행·스킵)은 '예정 슬롯 창 밖'으로 구분해
+    정기 회차로 오인하지 않게 한다.
+    """
+    try:
+        now = started
+        if isinstance(now, str):
+            now = datetime.fromisoformat(now) if now else None
+        if now is None:
+            _fn = globals().get("kst_now") or globals().get("get_kst_now")
+            now = _fn() if _fn else None
+        if now is None:
+            return ""
+        weekday = (globals().get("SCHEDULE_WEEKDAY_KST")
+                   or globals().get("REVIEWNOTE_SCHEDULE_WEEKDAY_KST") or ())
+        weekend = (globals().get("SCHEDULE_WEEKEND_KST")
+                   or globals().get("REVIEWNOTE_SCHEDULE_WEEKEND_KST") or ())
+        window = (globals().get("SCHEDULE_WINDOW_MINUTES")
+                  or globals().get("REVIEWNOTE_SCHEDULE_WINDOW_MINUTES") or 45)
+        mins = now.hour * 60 + now.minute
+        for day_offset in (0, -1):
+            day = now + timedelta(days=day_offset)
+            times = weekend if day.weekday() >= 5 else weekday
+            cur = mins if day_offset == 0 else mins + 1440
+            for h, m in times:
+                if h * 60 + m <= cur < h * 60 + m + window:
+                    return (f"{'주말' if day.weekday() >= 5 else '평일'} "
+                            f"{h:02d}:{m:02d} 슬롯")
+        return "예정 슬롯 창 밖"
+    except Exception:
+        return ""
+
+
+def _extract_applicants_recruit(text):
+    """상세 텍스트의 신청자수·모집인원 쌍(없으면 (None, None)).
+
+    날짜(신청 12/25)와 섞이지 않게 신청/모집 라벨이 붙은 쌍만
+    인정하고, 단독 라벨은 신청자수·모집인원 명시 표기만 인정한다.
+    """
+    t = text or ""
+    pair_patterns = [
+        (r"신청\s*([\d,]+)\s*명?\s*/\s*모집\s*([\d,]+)", False),
+        (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
+        (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
+        (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
+        (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
+    ]
+    for pattern, reversed_pair in pair_patterns:
+        m = re.search(pattern, t)
+        if not m:
+            continue
+        first = int(m.group(1).replace(",", ""))
+        second = int(m.group(2).replace(",", ""))
+        applicants, recruit = ((second, first) if reversed_pair
+                               else (first, second))
+        if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
+            return applicants, recruit
+    applicants = recruit = None
+    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    if m:
+        applicants = int(m.group(1).replace(",", ""))
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    if m:
+        recruit = int(m.group(1).replace(",", ""))
+    if applicants is not None and not 0 <= applicants <= 100000:
+        applicants = None
+    if recruit is not None and not 1 <= recruit <= 10000:
+        recruit = None
+    return applicants, recruit
+
+
+def _refresh_pending_counts(item, applicants, recruit):
+    """신청중 항목의 신청자수·경쟁률을 최신값으로 갱신한다.
+
+    빈값(None)으로 기존 실제값을 덮지 않고, 선정 이후 항목은
+    건드리지 않는다(신청자수는 선정 시점 값 유지). 경쟁률은
+    신청/모집이 모두 있을 때만 다시 계산한다.
+    """
+    if str(item.get("status", "")) != "신청중":
+        return False
+    changed = False
+    if applicants is not None:
+        item["applicants"] = applicants
+        changed = True
+    if recruit:
+        item["recruit"] = recruit
+        changed = True
+    if not changed:
+        return False
+    try:
+        a = int(str(item.get("applicants")).replace(",", ""))
+    except (TypeError, ValueError):
+        a = None
+    try:
+        r = int(str(item.get("recruit")).replace(",", ""))
+    except (TypeError, ValueError):
+        r = None
+    if a is not None and r:
+        item["competitionRatio"] = round(a / r, 1)
+    elif applicants is not None:
+        # 모집인원을 모르면 옛 경쟁률을 최신값처럼 남기지 않는다
+        # (웹훅은 빈값으로 기존 실제값을 덮지 않는다).
+        item["competitionRatio"] = ""
+    return True
+
+
+def _refresh_pending_counts_from_text(item, text):
+    applicants, recruit = _extract_applicants_recruit(text)
+    return _refresh_pending_counts(item, applicants, recruit)
+
+
+def _posting_guide_from_detail(text):
+    """이미 연 상세에서 포스팅 가이드 구간만 뽑는다(체험 가이드와 분리)."""
+    fn = globals().get("extract_posting_guide_detail")
+    if fn is not None:
+        return fn(text) or ""
+    label_re = re.compile(
+        r"포스팅\s*가이드|리뷰\s*작성\s*가이드|작성\s*가이드|"
+        r"블로그\s*가이드|포스팅\s*안내|리뷰\s*미션|포스팅\s*미션|"
+        r"리뷰\s*가이드")
+    break_re = re.compile(
+        r"체험\s*가이드|방문\s*가이드|키워드|리뷰\s*마감|신청\s*마감|"
+        r"체험\s*시간|제공\s*내역|연락처|주소|위치|신청\s*기간|"
+        r"리뷰\s*기간|체험\s*기간|예약\s*조건|가까운\s*역")
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if not label_re.search(line):
+            continue
+        parts = []
+        rest = label_re.sub("", line, count=1).strip(" :：-·")
+        if len(rest) >= 5:
+            parts.append(rest)
+        for nxt in lines[i + 1:i + 7]:
+            # '키워드 3회 포함' 같은 가이드 본문 줄에서 끊지 않는다.
+            if len(nxt) <= 30 and re.match(
+                    r"^[\[\(【]?\s*(?:" + break_re.pattern + r")", nxt) \
+                    and not re.match(r"키워드\s*\d", nxt):
+                break
+            parts.append(nxt)
+            if sum(len(p) for p in parts) > 400:
+                break
+        val = " ".join(parts).strip()
+        if len(val) >= 5:
+            return val[:500]
+    return ""
+
+
+
+def _unknown_status_tokens(text, attr_tokens=None, limit=8):
+    """확인불가 카드의 원본 상태 표식 후보(짧은 상태 관련 줄+속성 토큰).
+
+    다음 파싱에서 매핑을 추가할 수 있게 진단으로 기록한다. 업체명·
+    신청자수·날짜 줄은 빼고, 긴 숫자열은 가린다(비밀값 기록 금지).
+    """
+    out = []
+
+    def add(tok):
+        tok = re.sub(r"\d{4,}", "#",
+                     re.sub(r"\s+", " ", str(tok or "")).strip(" []()·-|"))
+        tok = tok.replace("·", "/")[:28]
+        if len(tok) >= 2 and tok not in out and len(out) < limit:
+            out.append(tok)
+
+    for tok in attr_tokens or []:
+        add(tok)
+    kw = re.compile(r"신청|선정|대기|심사|검토|발표|진행|참여|체험|등록|"
+                    r"완료|종료|취소|당첨|접수|결과|승인|반려|탈락|리뷰|"
+                    r"상태|마감|선발|합격|불합격|처리|보류|확인중")
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or len(s) > 28:
+            continue
+        if re.fullmatch(r"[\d,./:~\- ]+", s):
+            continue
+        if re.search(r"신청\s*[\d,]+\s*/|모집\s*[\d,]+", s):
+            continue
+        if _is_accessory_line(s):
+            continue
+        if kw.search(s) or (len(s) <= 12
+                            and re.search(r"(중|완료|됨|대기)$", s)):
+            add(s)
+    return out or ["표식후보없음"]
+
+
+def _unknown_token_summary(diags, max_chars=100):
+    counts = {}
+    for d in diags or []:
+        for tok in d.get("tokens") or []:
+            counts[tok] = counts.get(tok, 0) + 1
+    parts = [f"{tok}×{n}" for tok, n in
+             sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+    s = ",".join(parts)
+    return s[:max_chars - 1] + "…" if len(s) > max_chars else s
+
+
 def parse_status_payload(status=None, reason="", counts=None):
     # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
     if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
@@ -572,6 +780,7 @@ def parse_status_payload(status=None, reason="", counts=None):
         "status": status,
         "reason": _reason[:300],
         "startedAt": PARSE_STARTED_AT,
+        "slot": _scheduled_slot_label(PARSE_STARTED_AT or None),
         "finishedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "forced": os.environ.get("REVIEWNOTE_FORCE_RUN", "").strip() == "1",
         "counts": counts or {},
@@ -772,7 +981,7 @@ def extract_posting_guide_detail(text):
             # '키워드' 같은 단어가 들어간 내용 줄에서 끊지 않는다.
             if len(nxt) <= 30 and re.match(
                     r"^[\[\(【]?\s*(?:" + _SECTION_BREAK_RE.pattern + r")",
-                    nxt):
+                    nxt) and not re.match(r"키워드\s*\d", nxt):
                 break
             parts.append(nxt)
             if sum(len(p) for p in parts) > 400:
@@ -908,12 +1117,15 @@ def _competition_fields(c, detail=None):
     선정 건도 applicantCount/infNum이 응답에 있으면 블로그 체험단
     T열(경쟁률)을 채울 수 있다. 없으면 빈 값으로 두고 지어내지 않는다.
     """
-    a = _to_int((c or {}).get("applicantCount"))
-    r = _to_int((c or {}).get("infNum"))
-    if a is None and detail:
-        a = _to_int(detail.get("applicantCount"))
-    if r is None and detail:
-        r = _to_int(detail.get("infNum"))
+    # 이미 연 상세가 목록보다 최신이다. 신청중 행이 옛
+    # 신청자수에 머물지 않게 상세값을 우선하고, 상세에
+    # 없으면 목록값을 유지한다(빈값으로 덮지 않음).
+    a = _to_int((detail or {}).get("applicantCount"))
+    if a is None:
+        a = _to_int((c or {}).get("applicantCount"))
+    r = _to_int((detail or {}).get("infNum"))
+    if r is None:
+        r = _to_int((c or {}).get("infNum"))
     return {
         "applicants": a if a is not None else "",
         "recruit": r if r is not None else "",
@@ -1254,24 +1466,17 @@ def fetch_json(session, url):
         print("이전 요청 실패로 이번 회차 리뷰노트 요청을 중단합니다.", flush=True)
         return {}
     res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90),
-                              allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"목록 API 요청 타임아웃({type(exc).__name__}) -> "
-                      "30초 기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"목록 API 요청 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
-            print("목록 API 요청 타임아웃 재시도 후에도 실패 -> 이번 회차 중단", flush=True)
-            return {}
-        except Exception as exc:
-            mark_stop("error", f"목록 API 요청 실패({type(exc).__name__})")
-            print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
-            return {}
+    try:
+        res = session.get(url, timeout=(15, 90),
+                          allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"목록 API 요청 타임아웃({type(exc).__name__}) 재시도 없이 중단")
+        print("목록 API 요청 타임아웃 재시도 없이 중단 -> 이번 회차 중단", flush=True)
+        return {}
+    except Exception as exc:
+        mark_stop("error", f"목록 API 요청 실패({type(exc).__name__})")
+        print(f"목록 API 요청 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+        return {}
     if res.status_code in (301, 302, 303, 307, 308, 401):
         mark_stop("auth_expired",
                   f"리뷰노트 인증 만료 추정 (HTTP {res.status_code})")
@@ -1333,24 +1538,17 @@ def fetch_profile_active_ids(session, profile_url):
         return set()
     time.sleep(DETAIL_REQUEST_DELAY)
     res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(profile_url, timeout=(15, 90),
-                              allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"프로필 조회 타임아웃({type(exc).__name__}) -> "
-                      "30초 기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"프로필 조회 타임아웃({type(exc).__name__}) 재시도 후에도 실패")
-            print("프로필 조회 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
-            return set()
-        except Exception as exc:
-            mark_stop("error", f"프로필 조회 실패({type(exc).__name__})")
-            print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
-            return set()
+    try:
+        res = session.get(profile_url, timeout=(15, 90),
+                          allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"프로필 조회 타임아웃({type(exc).__name__}) 재시도 없이 중단")
+        print("프로필 조회 타임아웃 재시도 없이 중단 -> 중단", flush=True)
+        return set()
+    except Exception as exc:
+        mark_stop("error", f"프로필 조회 실패({type(exc).__name__})")
+        print(f"프로필 조회 실패({type(exc).__name__}) -> 이번 회차 추가 요청 중단", flush=True)
+        return set()
     if res.status_code != 200:
         mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
                   f"프로필 조회 HTTP {res.status_code}")
@@ -1591,20 +1789,15 @@ def fetch_my_campaign(session, stats=None):
     if STOP_REQUESTS:
         return []
     res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(MY_CAMPAIGN_URL, timeout=(15, 90),
-                              allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"my_campaign 타임아웃({type(exc).__name__})")
-            return []
-        except Exception as exc:
-            mark_stop("error", f"my_campaign 요청 실패({type(exc).__name__})")
-            return []
+    try:
+        res = session.get(MY_CAMPAIGN_URL, timeout=(15, 90),
+                          allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"my_campaign 타임아웃({type(exc).__name__})")
+        return []
+    except Exception as exc:
+        mark_stop("error", f"my_campaign 요청 실패({type(exc).__name__})")
+        return []
     if res.status_code in (301, 302, 303, 307, 308, 401):
         mark_stop("auth_expired",
                   f"my_campaign 인증 만료 추정 (HTTP {res.status_code})")
@@ -1633,20 +1826,13 @@ def fetch_campaign_detail_once(session, cid):
     url = ("https://www.reviewnote.co.kr/api/campaign?id="
            + _quote(str(cid), safe=""))
     time.sleep(DETAIL_REQUEST_DELAY)
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90),
-                              allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"상세 API 타임아웃(id={cid}, {type(exc).__name__}) -> "
-                      "30초 기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            return {}, f"TIMEOUT({type(exc).__name__})"
-        except Exception as exc:
-            return {}, f"ERR({type(exc).__name__})"
+    try:
+        res = session.get(url, timeout=(15, 90),
+                          allow_redirects=False)
+    except requests.Timeout as exc:
+        return {}, f"TIMEOUT({type(exc).__name__})"
+    except Exception as exc:
+        return {}, f"ERR({type(exc).__name__})"
     if res.status_code == 200:
         try:
             data = res.json()

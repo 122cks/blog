@@ -17,7 +17,7 @@ parseStatus만 전송하고 중단한다.
   추천, 기준 통과 없으면 플랫폼별 최소 1건 추천.
 - 실행 창: 평일 03:15·12:15 / 주말 06:15·13:15 KST부터 45분. 수동 검증은 CHUBLE_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
-  응답 90초, 30초 대기 후 1회 재시도. 429·403·제한·캡차는
+  응답 90초, 재시도 없이 즉시 중단·기록. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
 """
 import html
@@ -669,6 +669,214 @@ def mark_stop(kind, reason):
         STOP_KIND, STOP_REASON = kind, reason
 
 
+# --- 2026-12-24 개선 1·5·6 공통 헬퍼 ---
+# 1) 타임아웃은 재시도 없이 즉시 중단·기록한다(스킬 무재시도 통일).
+# 5) 신청중 행 신청자수·경쟁률은 이미 연 상세/후보의 최신값으로
+#    갱신하되 빈값으로 기존 실제값을 덮지 않는다. 선정 상세에서는
+#    포스팅 가이드도 같은 상세에서 함께 뽑는다(추가 요청 없음).
+# 6) 조회 기록에 예정 슬롯이 남게 parseStatus.slot을 채우고, 상태
+#    확인불가 카드는 본 표식 후보 토큰을 진단으로 남긴다(비밀값·
+#    쿠키 값은 기록하지 않는다).
+
+
+def _scheduled_slot_label(started=None):
+    """실행 시작 시각이 속한 예정 슬롯 표기(예: '평일 04:00 슬롯').
+
+    창을 벗어난 실행(강제 실행·스킵)은 '예정 슬롯 창 밖'으로 구분해
+    정기 회차로 오인하지 않게 한다.
+    """
+    try:
+        now = started
+        if isinstance(now, str):
+            now = datetime.fromisoformat(now) if now else None
+        if now is None:
+            _fn = globals().get("kst_now") or globals().get("get_kst_now")
+            now = _fn() if _fn else None
+        if now is None:
+            return ""
+        weekday = (globals().get("SCHEDULE_WEEKDAY_KST")
+                   or globals().get("REVIEWNOTE_SCHEDULE_WEEKDAY_KST") or ())
+        weekend = (globals().get("SCHEDULE_WEEKEND_KST")
+                   or globals().get("REVIEWNOTE_SCHEDULE_WEEKEND_KST") or ())
+        window = (globals().get("SCHEDULE_WINDOW_MINUTES")
+                  or globals().get("REVIEWNOTE_SCHEDULE_WINDOW_MINUTES") or 45)
+        mins = now.hour * 60 + now.minute
+        for day_offset in (0, -1):
+            day = now + timedelta(days=day_offset)
+            times = weekend if day.weekday() >= 5 else weekday
+            cur = mins if day_offset == 0 else mins + 1440
+            for h, m in times:
+                if h * 60 + m <= cur < h * 60 + m + window:
+                    return (f"{'주말' if day.weekday() >= 5 else '평일'} "
+                            f"{h:02d}:{m:02d} 슬롯")
+        return "예정 슬롯 창 밖"
+    except Exception:
+        return ""
+
+
+def _extract_applicants_recruit(text):
+    """상세 텍스트의 신청자수·모집인원 쌍(없으면 (None, None)).
+
+    날짜(신청 12/25)와 섞이지 않게 신청/모집 라벨이 붙은 쌍만
+    인정하고, 단독 라벨은 신청자수·모집인원 명시 표기만 인정한다.
+    """
+    t = text or ""
+    pair_patterns = [
+        (r"신청\s*([\d,]+)\s*명?\s*/\s*모집\s*([\d,]+)", False),
+        (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
+        (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
+        (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
+        (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
+    ]
+    for pattern, reversed_pair in pair_patterns:
+        m = re.search(pattern, t)
+        if not m:
+            continue
+        first = int(m.group(1).replace(",", ""))
+        second = int(m.group(2).replace(",", ""))
+        applicants, recruit = ((second, first) if reversed_pair
+                               else (first, second))
+        if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
+            return applicants, recruit
+    applicants = recruit = None
+    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    if m:
+        applicants = int(m.group(1).replace(",", ""))
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    if m:
+        recruit = int(m.group(1).replace(",", ""))
+    if applicants is not None and not 0 <= applicants <= 100000:
+        applicants = None
+    if recruit is not None and not 1 <= recruit <= 10000:
+        recruit = None
+    return applicants, recruit
+
+
+def _refresh_pending_counts(item, applicants, recruit):
+    """신청중 항목의 신청자수·경쟁률을 최신값으로 갱신한다.
+
+    빈값(None)으로 기존 실제값을 덮지 않고, 선정 이후 항목은
+    건드리지 않는다(신청자수는 선정 시점 값 유지). 경쟁률은
+    신청/모집이 모두 있을 때만 다시 계산한다.
+    """
+    if str(item.get("status", "")) != "신청중":
+        return False
+    changed = False
+    if applicants is not None:
+        item["applicants"] = applicants
+        changed = True
+    if recruit:
+        item["recruit"] = recruit
+        changed = True
+    if not changed:
+        return False
+    try:
+        a = int(str(item.get("applicants")).replace(",", ""))
+    except (TypeError, ValueError):
+        a = None
+    try:
+        r = int(str(item.get("recruit")).replace(",", ""))
+    except (TypeError, ValueError):
+        r = None
+    if a is not None and r:
+        item["competitionRatio"] = round(a / r, 1)
+    elif applicants is not None:
+        # 모집인원을 모르면 옛 경쟁률을 최신값처럼 남기지 않는다
+        # (웹훅은 빈값으로 기존 실제값을 덮지 않는다).
+        item["competitionRatio"] = ""
+    return True
+
+
+def _refresh_pending_counts_from_text(item, text):
+    applicants, recruit = _extract_applicants_recruit(text)
+    return _refresh_pending_counts(item, applicants, recruit)
+
+
+def _posting_guide_from_detail(text):
+    """이미 연 상세에서 포스팅 가이드 구간만 뽑는다(체험 가이드와 분리)."""
+    fn = globals().get("extract_posting_guide_detail")
+    if fn is not None:
+        return fn(text) or ""
+    label_re = re.compile(
+        r"포스팅\s*가이드|리뷰\s*작성\s*가이드|작성\s*가이드|"
+        r"블로그\s*가이드|포스팅\s*안내|리뷰\s*미션|포스팅\s*미션|"
+        r"리뷰\s*가이드")
+    break_re = re.compile(
+        r"체험\s*가이드|방문\s*가이드|키워드|리뷰\s*마감|신청\s*마감|"
+        r"체험\s*시간|제공\s*내역|연락처|주소|위치|신청\s*기간|"
+        r"리뷰\s*기간|체험\s*기간|예약\s*조건|가까운\s*역")
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        if not label_re.search(line):
+            continue
+        parts = []
+        rest = label_re.sub("", line, count=1).strip(" :：-·")
+        if len(rest) >= 5:
+            parts.append(rest)
+        for nxt in lines[i + 1:i + 7]:
+            # '키워드 3회 포함' 같은 가이드 본문 줄에서 끊지 않는다.
+            if len(nxt) <= 30 and re.match(
+                    r"^[\[\(【]?\s*(?:" + break_re.pattern + r")", nxt) \
+                    and not re.match(r"키워드\s*\d", nxt):
+                break
+            parts.append(nxt)
+            if sum(len(p) for p in parts) > 400:
+                break
+        val = " ".join(parts).strip()
+        if len(val) >= 5:
+            return val[:500]
+    return ""
+
+
+
+def _unknown_status_tokens(text, attr_tokens=None, limit=8):
+    """확인불가 카드의 원본 상태 표식 후보(짧은 상태 관련 줄+속성 토큰).
+
+    다음 파싱에서 매핑을 추가할 수 있게 진단으로 기록한다. 업체명·
+    신청자수·날짜 줄은 빼고, 긴 숫자열은 가린다(비밀값 기록 금지).
+    """
+    out = []
+
+    def add(tok):
+        tok = re.sub(r"\d{4,}", "#",
+                     re.sub(r"\s+", " ", str(tok or "")).strip(" []()·-|"))
+        tok = tok.replace("·", "/")[:28]
+        if len(tok) >= 2 and tok not in out and len(out) < limit:
+            out.append(tok)
+
+    for tok in attr_tokens or []:
+        add(tok)
+    kw = re.compile(r"신청|선정|대기|심사|검토|발표|진행|참여|체험|등록|"
+                    r"완료|종료|취소|당첨|접수|결과|승인|반려|탈락|리뷰|"
+                    r"상태|마감|선발|합격|불합격|처리|보류|확인중")
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or len(s) > 28:
+            continue
+        if re.fullmatch(r"[\d,./:~\- ]+", s):
+            continue
+        if re.search(r"신청\s*[\d,]+\s*/|모집\s*[\d,]+", s):
+            continue
+        if _is_accessory_line(s):
+            continue
+        if kw.search(s) or (len(s) <= 12
+                            and re.search(r"(중|완료|됨|대기)$", s)):
+            add(s)
+    return out or ["표식후보없음"]
+
+
+def _unknown_token_summary(diags, max_chars=100):
+    counts = {}
+    for d in diags or []:
+        for tok in d.get("tokens") or []:
+            counts[tok] = counts.get(tok, 0) + 1
+    parts = [f"{tok}×{n}" for tok, n in
+             sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+    s = ",".join(parts)
+    return s[:max_chars - 1] + "…" if len(s) > max_chars else s
+
+
 def parse_status_payload(status=None, reason="", counts=None):
     # 캡차·타임아웃·인증 만료 중단은 not_found로 덮지 않는다.
     if STOP_KIND in ("restricted", "timeout", "auth_expired", "error") \
@@ -687,6 +895,7 @@ def parse_status_payload(status=None, reason="", counts=None):
         "status": status,
         "reason": _reason[:300],
         "startedAt": PARSE_STARTED_AT,
+        "slot": _scheduled_slot_label(PARSE_STARTED_AT or None),
         "finishedAt": kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
         "forced": os.environ.get(FORCE_ENV_NAME, "").strip() == "1",
         "counts": counts or {},
@@ -841,6 +1050,7 @@ def candidate_item(c, possible_time="", apply_end="", review_end="",
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
         "businessGuide": c.get("guide", ""),
+        "postingGuide": c.get("postingGuide", ""),
         "keywords": c.get("keywords", ""),
         "applicants": a if a is not None else "",
         "recruit": r if r is not None else "",
@@ -899,7 +1109,7 @@ def clean(raw):
 
 
 def fetch(session, url, label, allow_404=False):
-    """실패·인증 만료 시 STOP. 타임아웃만 30초 대기 후 1회 재시도."""
+    """실패·인증 만료 시 STOP. 타임아웃 포함 재시도 없이 즉시 중단·기록."""
     global LAST_REQUEST_AT, LAST_FINAL_URL
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
@@ -912,23 +1122,16 @@ def fetch(session, url, label, allow_404=False):
     if LAST_REQUEST_AT and wait > 0:
         time.sleep(wait)
     res = None
-    for attempt in (1, 2):
-        try:
-            res = session.get(url, timeout=(15, 90), allow_redirects=False)
-            break
-        except requests.Timeout as exc:
-            if attempt == 1:
-                print(f"{label} 타임아웃({type(exc).__name__}) -> 30초 "
-                      "기다린 뒤 1회만 재시도", flush=True)
-                time.sleep(30)
-                continue
-            mark_stop("timeout", f"{label} 타임아웃 재시도 후에도 실패")
-            print(f"{label} 타임아웃 재시도 후에도 실패 -> 중단", flush=True)
-            return ""
-        except Exception as exc:
-            mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
-            print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
-            return ""
+    try:
+        res = session.get(url, timeout=(15, 90), allow_redirects=False)
+    except requests.Timeout as exc:
+        mark_stop("timeout", f"{label} 타임아웃 재시도 없이 중단")
+        print(f"{label} 타임아웃 재시도 없이 중단 -> 중단", flush=True)
+        return ""
+    except Exception as exc:
+        mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
+        print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
+        return ""
     LAST_REQUEST_AT = time.time()
     res = _follow_redirects(session, res, url, label)
     if res is None:
@@ -1608,6 +1811,13 @@ def enrich_card_from_detail(c, text):
     c["contact"] = c.get("contact") or extract_contact_detail(text)
     c["guide"] = c.get("guide") or extract_guide_detail(text)
     c["keywords"] = c.get("keywords") or extract_keywords_detail(text)
+    _a, _r = _extract_applicants_recruit(text)
+    if _a is not None:
+        c["applicants"] = _a
+    if _r:
+        c["recruit"] = _r
+    if not c.get("postingGuide"):
+        c["postingGuide"] = _posting_guide_from_detail(text)
     return c
 
 
@@ -1624,7 +1834,8 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         not it.get("benefit") or not it.get("reviewEndAt")
         or not it.get("announceAt")
         or not it.get("businessGuide") or not it.get("keywords")
-        or not it.get("contact") or not it.get("possibleTime"))]
+        or not it.get("contact") or not it.get("possibleTime")
+        or ("선정" in str(it.get("status", "")) and not it.get("postingGuide")))]
     today = kst_now().strftime("%Y-%m-%d")
     blanks.sort(key=lambda it: (
         0 if (str(it.get("status", "")) == "신청중"
@@ -1641,6 +1852,10 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         if STOP:
             break
         text = clean_fn(detail)
+        _refresh_pending_counts_from_text(it, text)
+        if ("선정" in str(it.get("status", ""))
+                and not it.get("postingGuide")):
+            it["postingGuide"] = _posting_guide_from_detail(text)
         card = {"offer": it.get("benefit", ""),
                 "experience_time": it.get("possibleTime", ""),
                 "apply_end": it.get("applyEndAt", ""),
@@ -1758,18 +1973,23 @@ def _applied_status_count_fields(counts):
             "appliedStatusUnknown": counts["상태 확인불가"]}
 
 
-def _applied_status_reason(counts, applied_items):
+def _applied_status_reason(counts, applied_items,
+                           unknown_diags=None):
     expire_targets = (counts["종료"] + counts["미선정"]
                       + counts["취소"] + counts["등록완료"])
     deadline_missing = sum(
         1 for it in applied_items
         if not it.get("applyEndAt") and not it.get("reviewEndAt"))
-    return (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
+    reason = (f"신청 상태별 신청중 {counts['신청중']}건·선정 {counts['선정']}건·"
             f"종료 {counts['종료']}건·미선정 {counts['미선정']}건·"
             f"취소 {counts['취소']}건·등록완료 {counts['등록완료']}건·"
             f"상태 확인불가 {counts['상태 확인불가']}건(신청내역 행 미생성)·"
             f"만료 처리 대상 {expire_targets}건·"
             f"마감일 미확보 {deadline_missing}건·발표일 빈칸 "f"{sum(1 for it in applied_items if not it.get('announceAt'))}건")
+    if unknown_diags:
+        reason += (f"·확인불가토큰"
+                   f"[{_unknown_token_summary(unknown_diags)}]")
+    return reason
 
 # 신청 목록에서 끝난 상태: appliedItems 대신 removedAppliedIds로 보내
 # 후보 행을 '신청함'으로 표시한다(리뷰노트 EXCLUDED_APPLIED_STATUSES와 동일).
@@ -2127,6 +2347,7 @@ def main():
     applied_items = []
     removed_applied_ids = []
     status_counts = _new_applied_status_counts()
+    unknown_diags = []
     for c in applied_cards:
         _st = status_of(c["text"])
         _count_applied_status(status_counts, _st)
@@ -2135,6 +2356,12 @@ def main():
                 removed_applied_ids.append(str(c["campaignId"]))
             continue
         if _st == APPLIED_STATUS_UNKNOWN:
+            # 행은 만들지 않고 본 표식 후보만 진단으로 남긴다.
+            unknown_diags.append({"tokens":
+                _unknown_status_tokens(
+                    (c.get("statusPrefixText") or "")
+                    + "\n" + (c.get("text") or ""),
+                    c.get("statusAttrTokens"))})
             continue  # 상태 미검증: 신청내역 행을 만들지 않는다
         c["name"] = _sanitize_name(c.get("name") or "")
         if not c["name"]:
@@ -2159,6 +2386,7 @@ def main():
             "link": c["link"],
             "campaignId": c["campaignId"],
             "businessGuide": extract_guide_detail(c["text"]),
+            "postingGuide": _posting_guide_from_detail(c.get("text") or ""),
             "keywords": extract_keywords_detail(c["text"]),
             "applicants": a,
             "recruit": r,
@@ -2276,7 +2504,8 @@ def main():
         print(f"깨진 업체명 복구 {broken_recovered}건·"
               f"복구불가 제외 {broken_dropped}건·"
               f"교체/정리 신호 {len(name_fixes)}건", flush=True)
-    _reason = (_applied_status_reason(status_counts, applied_items)
+    _reason = (_applied_status_reason(status_counts, applied_items,
+                                                 unknown_diags)
                if applied_checked else
                ("신청목록 대조 불가(인증 만료 추정·로그인 요구 신호) "
                 if applied_auth_signal else "신청 목록 경로 확인 불가 ")
