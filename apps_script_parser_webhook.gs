@@ -568,7 +568,31 @@ function parserIsPlaceholder_(v) {
   // ·'티맵 링크 미생성(좌표 확인 불가)' 같은 사유 문장도 자리표시다.
   // 실제 값이 오면 덮어야 하는데, 자리표시로 안 보면 영원히 남는다
   // (2026-12-22 블로그 체험단 S/T 0/8·U 5/8 사례).
-  return s.length <= 60 && /(미확인|미생성|확인불가)\(/.test(s);
+  // '확인 필요(리뷰노트 제한 해제 후 캠페인 원본 확인)'·
+  // '체험 가이드 미표시·미확인(상세에 없음)'도 같은 자리표시다
+  // (2026-12-23 삼정집 하단 가이드가 이 셀에 막힘).
+  if (s === '확인필요' || /^확인필요\(/.test(s)) return true;
+  return s.length <= 60 && /(미확인|미생성|확인불가|미표시)\(/.test(s);
+}
+
+// 캠페인 하단 체험 가이드 블록 표식(필수 가이드 라인·업체 특징·운영 정보)
+function parserHasBottomGuide_(v) {
+  return /필수['‘’"“”]?\s*가이드\s*라인|업체\s*특징|운영\s*정보/
+    .test(parserText_(v));
+}
+
+// 들어온 가이드에 하단 블록이 있고 기존 셀에 없으면, 기존 부분
+// 가이드를 버리지 않고 하단 블록을 앞에 붙인 값을 돌려준다.
+// 그 외에는 빈 문자열(기존 값 유지).
+function parserGuideUpgrade_(cur, val) {
+  var c = parserText_(cur);
+  var v = parserText_(val);
+  if (!v || parserIsPlaceholder_(v)) return '';
+  if (!parserHasBottomGuide_(v) || parserHasBottomGuide_(c)) return '';
+  if (!c || parserIsPlaceholder_(c)) return v;
+  var norm = function (s) { return s.replace(/\s+/g, ''); };
+  if (norm(v).indexOf(norm(c)) >= 0) return v;
+  return (v + '\n\n' + c).slice(0, 2000);
 }
 
 function parserIsHttpLink_(v) {
@@ -1495,7 +1519,14 @@ function fillParserBlogBlanks_(ss, data) {
     fillCols.forEach(function (h) {
       var cur = parserText_(row[col[h]]);
       var val = merged[h];
-      if (val && parserIsPlaceholder_(cur)) {
+      // 체험 가이드는 빈칸이 아니어도 하단 블록이 새로 오면 붙인다.
+      if (h === '체험 가이드') {
+        var upgraded = parserGuideUpgrade_(cur, val);
+        if (upgraded && upgraded !== cur) val = upgraded;
+      }
+      if (val && (parserIsPlaceholder_(cur) ||
+          (h === '체험 가이드' && val !== cur &&
+           parserHasBottomGuide_(val) && !parserHasBottomGuide_(cur)))) {
         sheet.getRange(i + 2, col[h] + 1).setValue(val);
         row[col[h]] = val;
         filled++;
@@ -1554,8 +1585,17 @@ function fillParserAppliedBlanks_(ss, data) {
         // 과거면 내년으로 미는 보정을 적용하지 않는다.
         val = parserNormalizeOneDate_(val, parserTodayKst_(), true) || val;
       }
+      // 체험 가이드는 빈칸이 아니어도 하단 블록이 새로 오면 붙인다.
+      if (pair[0] === '체험 가이드') {
+        var upgradedGuide = parserGuideUpgrade_(cur, val);
+        if (upgradedGuide) val = upgradedGuide;
+      }
       // 빈칸뿐 아니라 '확인 불가' 자리표시도 실제 값으로 채운다.
-      if (parserIsPlaceholder_(cur) && val && !parserIsPlaceholder_(val)) {
+      if (val && !parserIsPlaceholder_(val) &&
+          (parserIsPlaceholder_(cur) ||
+           (pair[0] === '체험 가이드' && val !== cur &&
+            parserHasBottomGuide_(val) &&
+            !parserHasBottomGuide_(cur)))) {
         sheet.getRange(rowIdx + 2, col[pair[0]] + 1).setValue(val);
         rows[rowIdx][col[pair[0]]] = val;
         filled++;
