@@ -1811,11 +1811,20 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
     });
 
     if (Object.keys(values).length === 0) {
-      var hasDetails = Array.isArray(item.detailItems) && item.detailItems.length > 0;
-      if (!hasDetails && ignored.length === ignoredBefore) {
-        ignored.push(platform + ': 지표 값 없음');
+      // 세부지수(detailItems)만 있는 플랫폼(예: 파블로체험단 매너·활동지수)은
+      // 메인 지표 값이 비어도 '블로그 지표' 행을 남긴다. detailItems는
+      // item 안뿐 아니라 payload 최상위로도 오므로 양쪽을 확인한다.
+      var hasDetails = (Array.isArray(item.detailItems) && item.detailItems.length > 0) ||
+        (topDetailItems || []).some(function (d) {
+          return d && parserMetricPlatform_(parserText_(d.platform)) === platform;
+        });
+      if (!hasDetails) {
+        if (ignored.length === ignoredBefore) {
+          ignored.push(platform + ': 지표 값 없음');
+        }
+        return;
       }
-      return;
+      diffs.push('세부지수 기록(블로그 지표 상세)');
     }
     // 지표기준(periodLabel)만 바뀐 경우는 변동으로 치지 않는다.
     if (prev && diffs.length === 0) { unchanged++; return; }
