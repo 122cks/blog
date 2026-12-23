@@ -342,6 +342,22 @@ def _clean_cookie_header(raw):
     return "; ".join(parts)
 
 
+# 분석·광고 쿠키 이름 접두사. _fwb/fwb는 네이버 광고 전환 쿠키로
+# 로그인 세션이 아니다. Cookie 줄이 이 이름으로 시작해도 뒤에 세션
+# 쿠키가 함께 있어야 인증되며, 이런 이름만 있으면 다른 요청(분석
+# 요청)의 Cookie를 복사한 것으로 본다.
+_ANALYTICS_COOKIE_PREFIXES = ("_fwb", "fwb", "_ga", "_gid", "_gat",
+                              "_gcl", "_fbp", "_fbc", "_scid", "wcs_bt",
+                              "nwb", "na_", "kk_")
+
+
+def _analytics_only_cookie(names):
+    """쿠키 이름이 전부 분석·광고 쿠키면 True(세션 쿠키 없음)."""
+    return bool(names) and all(
+        n.strip().lower().startswith(_ANALYTICS_COOKIE_PREFIXES)
+        for n in names)
+
+
 def _sync_cookie_header(session, res):
     """서버 Set-Cookie를 수동 Cookie 헤더에 반영한다.
 
@@ -1649,9 +1665,10 @@ def applied_summary_counts(page):
         m = re.search(label + r"\s*[:：]?\s*(\d{1,4})", text)
         out[key] = int(m.group(1)) if m else None
     if out["applied"] is None or out["selected"] is None:
-        # '신청 1 · 선정 0 · 리뷰 25' 쌍 표기. 메인 공개 카드의
-        # '신청 n/모집 m'과 섞이지 않게 구분자+선정 쌍일 때만 본다.
-        m = re.search(r"신청\s*[:：]?\s*(\d{1,4})\s*(?:건|개)?\s*[·|/]"
+        # '신청 01 선정 00 리뷰 25' 쌍 표기(구분자·줄바꿈 포함).
+        # 메인 공개 카드의 '신청 n/모집 m'과 섞이지 않게 신청 수
+        # 바로 뒤에 선정 수가 붙은 쌍일 때만 본다.
+        m = re.search(r"신청\s*[:：]?\s*(\d{1,4})\s*(?:건|개)?\s*[·|/]?"
                       r"\s*선정\s*[:：]?\s*(\d{1,4})", text)
         if m:
             if out["applied"] is None:
@@ -1955,6 +1972,11 @@ def main():
                 _main and not _logged_in
                 and summary.get("applied") is None):
             auth_suspected = True
+        # 쿠키 이름(값 제외)과 페이지가 건 신청내역 링크 경로는
+        # 추가 접속 없이 기록만 한다. 쿠키 복사 대상 오류(분석
+        # 쿠키만 있음)와 실제 신청 목록 경로를 다음 회차 기록만으로
+        # 구분하기 위함이다.
+        _discovered = discover_applied_path(session, page)
         applied_diag.append(
             f"{path}→{_final} 요약 신청={summary.get('applied')} "
             f"선정={summary.get('selected')} 리뷰={summary.get('reviewed')} "
@@ -1962,7 +1984,9 @@ def main():
             f"로그인문구={'있음' if _logged_in else '없음'} "
             f"신호={_signal or '-'} "
             f"한글={'있음' if re.search(r'[가-힣]', _text) else '없음'} "
-            f"html={len(page)}자")
+            f"html={len(page)}자 "
+            f"쿠키이름={','.join(names[:12]) or '없음'} "
+            f"발견링크={','.join(_discovered[:4]) or '없음'}")
         if applied_page_evidence(page, cards):
             print(f"신청 목록 확정: {path} (신청 {summary.get('applied')}건·"
                   f"선정 {summary.get('selected')}건·추출 {len(cards)}건 일치)",
@@ -1978,7 +2002,7 @@ def main():
         # 게이트 유지). 미로그인 서명이면 추가 접속하지 않는다.
         if _logged_in and not _probed_discovered:
             _probed_discovered = True
-            for _p in discover_applied_path(session, page):
+            for _p in _discovered:
                 if _p not in paths and len(paths) < 3:
                     paths.append(_p)
             if len(paths) > 1:
@@ -2157,7 +2181,10 @@ def main():
                  reason=((_applied_status_reason(status_counts, applied_items)
                           + " / " + _rev_summary)
                          if applied_checked else
-                         ("인증 미인식 추정(메인 이동·로그아웃 없음) / "
+                         (("쿠키 복사 대상 오류 추정"
+                           "(분석 쿠키만 있음·세션 쿠키 없음) / "
+                           if _analytics_only_cookie(names) else
+                           "인증 미인식 추정(메인 이동·로그아웃 없음) / ")
                           if auth_suspected else "")
                          + f"후보 제공 빈칸 "
                            f"{sum(1 for c in ordered if not clean_offer_value(c.get('offer', '')))}/{len(ordered)}건"
