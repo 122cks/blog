@@ -938,6 +938,19 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
 // 포함지역 3:1~5:1 또는 수도권(제외지역 제외) 20:1 이상·신청 400명 이상
 // = 조건밖 추천.
 // 신청함·만료·제외지역·시간 부적합은 추천에서 분리해 제외로 표시한다.
+// 마지막 확인('마지막 확인 회차'·'확인 일시' 중 늦은 날짜)이 3일 이상
+// 지난 행도 만료로 처리한다(2026-12-24 사용자 승인, 옛 행 재고 정리).
+// 파싱·조회에서 다시 확인되면 확인 일시가 갱신돼 자동으로 되살아난다.
+function parserCandidateLastCheckedIso_(row, col) {
+  var best = '';
+  ['마지막 확인 회차', '확인 일시'].forEach(function (header) {
+    // 날짜형 셀(Date)도 읽도록 문자열화하지 않은 원본 값을 넘긴다.
+    var v = header in col ? parserDateOnly_(row[col[header]]) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(v) && v > best) best = v;
+  });
+  return best;
+}
+
 function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var changed = [];
   var today = parserTodayKst_();
@@ -991,8 +1004,16 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   }
 
   // 만료 여부·날짜 확인
+  // 마지막 확인이 3일 이상 지났으면 신청 마감이 남아 있어도 만료 처리한다.
+  // 신청함·선정 행은 신청내역이 기준이라 이 규칙으로 만료시키지 않는다.
+  // 확인 날짜를 읽을 수 없는 행은 판단하지 않는다(기존 판정 유지).
+  var lastCheckedIso = parserCandidateLastCheckedIso_(row, col);
+  var staleChecked = !!lastCheckedIso &&
+    !parserIsAppliedStatus_(status) &&
+    Math.round((today - new Date(lastCheckedIso + 'T00:00:00')) / 86400000) >= 3;
   var expiry;
-  if (status === '만료' || status === '종료') expiry = '만료';
+  if (staleChecked) expiry = '만료';
+  else if (status === '만료' || status === '종료') expiry = '만료';
   else if (applyIso && applyIso < todayIso) expiry = '만료';
   else if (!applyIso && !alwaysOpen && reviewIso && reviewIso < todayIso) {
     expiry = '만료';
@@ -1080,7 +1101,10 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     reason = '신청 상태 미선정';
   } else if (expiry === '만료') {
     recommend = '제외(만료)';
-    reason = applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료';
+    reason = staleChecked
+      ? '마지막 확인 ' + lastCheckedIso + ', 3일 이상 미확인이라 만료 처리' +
+        (applyIso ? ' (신청 마감 ' + applyIso + ')' : '')
+      : (applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료');
   } else if (region.kind === '제외') {
     recommend = '제외(제외지역)';
     reason = '제외지역(' + region.token + ')';
