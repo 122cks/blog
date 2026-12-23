@@ -63,6 +63,8 @@ LOGIN_MARKERS = ["/login"]
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+LAST_REDIRECT_CHAIN = []  # 최근 fetch 이동 단계(상태:경로만)
+LAST_SET_COOKIE_NAMES = []  # 최근 응답 Set-Cookie 이름만(값 금지)
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
@@ -186,7 +188,8 @@ def _follow_redirects(session, res, url, label):
     최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
     이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
     """
-    from urllib.parse import urljoin
+    from urllib.parse import urljoin, urlsplit as _usplit
+    globals()["LAST_REDIRECT_CHAIN"] = []
     seen = {url}
     for _ in range(5):
         _sync_cookie_header(session, res)
@@ -200,6 +203,8 @@ def _follow_redirects(session, res, url, label):
         if not loc:
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
+        globals()["LAST_REDIRECT_CHAIN"].append(
+            f"{res.status_code}:{_usplit(target).path or '/'}")
         if target in seen:
             mark_stop("error", f"{label} 리다이렉트 루프 감지")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
@@ -338,6 +343,9 @@ def _sync_cookie_header(session, res):
         jar = getattr(res, "cookies", None)
         if not jar:
             return
+        for _c in jar:
+            if _c.name not in globals()["LAST_SET_COOKIE_NAMES"]:
+                globals()["LAST_SET_COOKIE_NAMES"].append(_c.name)
         current = {}
         for chunk in (session.headers.get("Cookie") or "").split(";"):
             if "=" in chunk:
@@ -1451,9 +1459,23 @@ def _applied_diag(path, page, cards):
     # JS alert+location 로그인 스텁일 수 있어 신호를 함께 남긴다.
     signal = _login_required_signal(page)
     hangul = bool(re.search(r"[가-힣]", text))
+    # JS 스텁이 어디로 보내는지(경로만, 쿼리 제외)와 HTTP 이동
+    # 체인을 남겨 로그인 이동인지 메인 이동인지 가른다.
+    _targets = re.findall(
+        r"location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*"
+        r"['\"]([^'\"]+)['\"]", page or "")
+    _target_path = _us(_targets[0]).path if _targets else "-"
+    _logout = "로그아웃" in text
+    _login_link = bool(re.search(
+        r'href\s*=\s*[\'"][^\'"]*login', page or "", re.I)) or \
+        "로그인" in text.replace("로그아웃", "")
     return (f"{req_path}->{final_path} 카드{len(cards or [])} "
             f"nav{int(nav)} 빈목록{int(empty)} 로그인폼{int(login_form)} "
             f"카드상태{int(card_status)} 신호{signal or '-'} "
+            f"이동대상{_target_path} "
+            f"이동{','.join(globals().get('LAST_REDIRECT_CHAIN') or []) or '없음'} "
+            f"로그아웃{int(_logout)} 로그인링크{int(_login_link)} "
+            f"응답쿠키{','.join(globals().get('LAST_SET_COOKIE_NAMES') or []) or '없음'} "
             f"한글{int(hangul)} html{len(page or '')}")
 
 
@@ -1657,12 +1679,27 @@ def main():
         if p not in paths:
             paths.append(p)
     print(f"신청 목록 후보 경로: {paths}", flush=True)
+    # 메인에서 이미 로그인 상태인지와 발견 경로를 진단 첫머리에
+    # 남긴다. 마이페이지가 JS 로그인 스텁이어도 메인이 로그아웃
+    # 상태면 쿠키 문제, 메인이 로그인 상태면 경로 문제로 좁혀진다.
+    _home_text = clean(home)
+    _analytics = ("_fwb", "fwb", "_ga", "_gid", "_gat", "_gcl", "_fbp",
+                  "_fbc", "_scid", "wcs_bt", "_clck", "_clsk")
+    _session_names = [n for n in names
+                      if not n.strip().lower().startswith(_analytics)]
+    _home_diag = (
+        f"메인 로그아웃{'있음' if '로그아웃' in _home_text else '없음'} "
+        f"로그인링크{'있음' if '로그인' in _home_text.replace('로그아웃', '') else '없음'} "
+        f"발견경로{','.join(paths[1:]) or '없음'} "
+        f"세션후보쿠키{','.join(_session_names[:6]) or '없음'}"
+        f"(분석{len(names) - len(_session_names)}개)")
     page = None
     applied_cards = []
     applied_checked = False
-    applied_diag = []
+    applied_diag = [_home_diag]
     auth_suspected = False
     for path in paths[:6]:
+        LAST_SET_COOKIE_NAMES.clear()
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
@@ -1682,6 +1719,11 @@ def main():
                 "js_login", "alert_login", "login_form"):
             auth_suspected = True
             applied_diag.append(_applied_diag(path, page, cards))
+            _unprobed = [p for p in paths if p != path]
+            if _unprobed:
+                applied_diag.append(
+                    f"미확인발견경로{','.join(_unprobed)}"
+                    "(로그인 요구 신호로 중단해 시도 안 함)")
             print(f"신청 목록 {path}: 로그인 요구 신호 -> 인증 만료로 보고 "
                   "다른 경로를 더 시도하지 않습니다", flush=True)
             break

@@ -62,15 +62,13 @@ AUTH_RAW = os.environ.get("GANGNAM_AUTH", "").strip()
 # 신청 목록 경로를 환경변수로 직접 지정할 수 있다(전체 URL 또는 경로).
 APPLIED_URL_OVERRIDE = os.environ.get("GANGNAM_APPLIED_URL", "").strip()
 # 목록 HTML 메뉴 링크에서 못 찾을 때만 시도하는 후보 경로.
-# 그누보드 계열 패턴(/bbs/...)과 캠페인 모듈 패턴(/cp/...)을 넓혀 확인하되
-# 신청 목록 요청은 최대 6회, 간격 10초를 지킨다(404만 다음 후보).
+# 확인된 실주소만 둔다. 추측 경로(/bbs/mypage.php·/cp/mypage.php·
+# /cp/my.php·/mypage/campaigns·/mypage/)는 2026-12-22~23 매 회차
+# 경로문제추정으로 반복 확인돼 2026-12-24 제거했다(회차당 신청
+# 목록 요청 5회->실주소+ajax 힌트 최대 2회). 메뉴 링크·환경변수
+# 지정·스크립트 ajax 힌트 경로는 그대로 쓴다.
 APPLIED_CANDIDATE_PATHS = [
     "/mypage/index.php",  # 2026-12-20 인증 통과·신청 목록 대조 확인된 실주소
-    "/bbs/mypage.php",
-    "/cp/mypage.php",
-    "/cp/my.php",
-    "/mypage/campaigns",
-    "/mypage/",
 ]
 MAX_APPLIED_CALLS = 6
 OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
@@ -954,6 +952,7 @@ def is_login_page(page_html):
 # 404)를 parseStatus 사유만으로 구분할 수 있게 최종경로(쿼리 제외)·
 # 로그인문구(화이트리스트만, 원문/비밀값 금지)·카드수를 남긴다.
 LAST_AUTH_DIAG = ""
+AUTH_DIAG_PREFIX = ""  # 인증 방식·사용 쿠키 이름(값 금지)
 _LOGIN_DIAG_PHRASES = ("로그인이 필요", "로그인이 필요한", "로그인 후 이용",
                        "로그인 후 확인", "로그인해주세요", "로그인 해주세요",
                        "아이디와 비밀번호", "세션이 만료", "인증이 만료",
@@ -987,10 +986,29 @@ def _auth_diag(final_url="", page_html="", card_count=0, http_status=None):
             judgement = "경로문제추정"
         elif card_count:
             judgement = "구조문제추정(카드있으나신청표식없음)"
+        elif logged_in_mark:
+            judgement = "구조문제추정(로그인표식있으나카드없음)"
         else:
-            judgement = "구조문제추정(로그인문구·카드없음)"
+            # 로그인 표식도 카드도 없으면 구조 문제로 단정할 근거가
+            # 없다. 인증 미인식(비로그인 200)과 구분 불가로 남긴다.
+            judgement = "인증·구조구분불가(표식·카드없음)"
+    if page_html is None:
+        return (f"최종경로={path}{' (옛주소)' if old_domain else ''} "
+                f"로그인문구={','.join(phrases) if phrases else '없음'} "
+                f"카드={card_count}건 판정={judgement}")
+    _text = clean_text(page_html or "")
+    _login_link = bool(re.search(
+        r'href\s*=\s*[\'"][^\'"]*login', page_html or "", re.I)) or \
+        "로그인" in _text.replace("로그아웃", "")
+    _ajax_hint = bool(re.search(r"_ajax\.mylist|mylist|my_list",
+                                page_html or ""))
     return (f"최종경로={path}{' (옛주소)' if old_domain else ''} "
             f"로그인문구={','.join(phrases) if phrases else '없음'} "
+            f"로그아웃={'있음' if '로그아웃' in _text else '없음'} "
+            f"마이페이지문구={'있음' if '마이페이지' in _text else '없음'} "
+            f"로그인링크={'있음' if _login_link else '없음'} "
+            f"ajax힌트={'있음' if _ajax_hint else '없음'} "
+            f"html={len(page_html or '')}자 "
             f"카드={card_count}건 판정={judgement}")
 
 
@@ -1908,10 +1926,12 @@ def fetch_applied(session, urls):
             _ajax = re.search(
                 r"['\"]([^'\"]*(?:_ajax\.mylist|mylist|my_list)"
                 r"[^'\"]*)['\"]", page or "")
+            # 스크립트에 실제 ajax 경로가 있을 때만 따라간다.
+            # 힌트 없이 /mypage/_ajax.mylist.php를 추측해 찌르던
+            # 폴백은 매 회차 카드0으로 반복돼 제거했다.
             _target = (urljoin(url, html.unescape(_ajax.group(1)))
-                       if _ajax else urljoin(
-                           url, "/mypage/_ajax.mylist.php"))
-            if _target not in seen_urls and calls < MAX_APPLIED_CALLS:
+                       if _ajax else "")
+            if _target and _target not in seen_urls and calls < MAX_APPLIED_CALLS:
                 print(f"신청 목록 ajax 경로 발견/폴백: {_target} "
                       "(상한 안에서 1회 확인)", flush=True)
                 queue.insert(0, (_target, tab_status))
@@ -1995,7 +2015,11 @@ def main():
     })
     cookie = cookie_header_value(AUTH_RAW)
     if cookie:
-        seed_fixed_auth(session, cookie, BASE_URL, "GANGNAM_AUTH")
+        _auth_mode, _auth_names, _auth_used = seed_fixed_auth(
+            session, cookie, BASE_URL, "GANGNAM_AUTH")
+        globals()["AUTH_DIAG_PREFIX"] = (
+            f"인증방식={_auth_mode or '없음'} "
+            f"사용쿠키={','.join(_auth_used[:6]) or '없음'} / ")
     else:
         print("GANGNAM_AUTH가 없어 신청목록 확인불가로 목록만 파싱합니다.",
               flush=True)
@@ -2227,7 +2251,7 @@ def main():
         final_reason = (
             f"후보 수집 정상(후보 {len(candidate_items)}건), "
             f"신청 목록 대조 확인불가({auth_state}): "
-            f"{LAST_AUTH_DIAG or '진단서명 없음'}"
+            f"{AUTH_DIAG_PREFIX}{LAST_AUTH_DIAG or '진단서명 없음'}"
             + (" -> GANGNAM_AUTH 쿠키 갱신 필요"
                if "쿠키만료추정" in LAST_AUTH_DIAG else
                " -> 쿠키 갱신보다 경로·구조 확인 우선"

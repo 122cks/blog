@@ -112,6 +112,9 @@ def captcha_challenge_or_suspect(text, label):
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+AUTH_COOKIE_NAMES = []  # 쿠키 이름만(값 금지)
+LAST_REDIRECT_CHAIN = []  # 최근 fetch 이동 단계(상태:경로만)
+LAST_SET_COOKIE_NAMES = []  # 최근 응답 Set-Cookie 이름만(값 금지)
 
 PLATFORM_NAME = "체험인"
 PARSE_STARTED_AT = ""
@@ -233,7 +236,8 @@ def _follow_redirects(session, res, url, label):
     최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
     이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
     """
-    from urllib.parse import urljoin
+    from urllib.parse import urljoin, urlsplit as _usplit
+    globals()["LAST_REDIRECT_CHAIN"] = []
     seen = {url}
     for _ in range(5):
         if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
@@ -246,6 +250,8 @@ def _follow_redirects(session, res, url, label):
         if not loc:
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
+        globals()["LAST_REDIRECT_CHAIN"].append(
+            f"{res.status_code}:{_usplit(target).path or '/'}")
         if target in seen:
             mark_stop("error", f"{label} 리다이렉트 루프 감지")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
@@ -813,6 +819,8 @@ def fetch(session, url, label, allow_404=False):
     _fix_encoding(res)
     final = res.url or ""
     LAST_FINAL_URL = final
+    globals()["LAST_SET_COOKIE_NAMES"] = [
+        c.name for c in (getattr(res, "cookies", None) or [])]
     if res.status_code in (404, 410) and allow_404:
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
@@ -1293,8 +1301,17 @@ def _applied_diag(page, cards, path, final_path):
                 if k in title_text]
     digest = hashlib.sha256((page or "").encode("utf-8", "ignore")) \
         .hexdigest()[:8]
+    _analytics = ("_fwb", "fwb", "_ga", "_gid", "_gat", "_gcl", "_fbp",
+                  "_fbc", "_scid", "wcs_bt", "_clck", "_clsk")
+    _names = globals().get("AUTH_COOKIE_NAMES") or []
+    _session_names = [n for n in _names
+                      if not n.strip().lower().startswith(_analytics)]
     text = (
         f"{path}→{final_path} 카드={len(cards)} "
+        f"이동={','.join(globals().get('LAST_REDIRECT_CHAIN') or []) or '없음'} "
+        f"세션후보쿠키={','.join(_session_names[:6]) or '없음'}"
+        f"(분석{len(_names) - len(_session_names)}개) "
+        f"응답쿠키={','.join(globals().get('LAST_SET_COOKIE_NAMES') or []) or '없음'} "
         f"제목표식={'있음' if has_title else '없음'} "
         f"내비={'있음' if has_nav else '없음'} "
         f"로그인표식={'있음' if has_login else '없음'} "
@@ -1718,6 +1735,9 @@ def main():
                      reason="CHEHEOMIN_AUTH 미설정")
         return
     cookie = _clean_cookie_header(AUTH_RAW)
+    globals()["AUTH_COOKIE_NAMES"] = [
+        p.split("=", 1)[0].strip() for p in cookie.split(";")
+        if "=" in p]
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

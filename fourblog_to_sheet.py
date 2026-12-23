@@ -73,6 +73,9 @@ RESTRICTION_PHRASES = ["비정상적인 접근", "자동입력 방지", "보안�
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+LAST_APPLIED_DIAG = ""
+LAST_REDIRECT_CHAIN = []  # 최근 fetch 이동 단계(상태:경로만)
+LAST_SET_COOKIE_NAMES = []  # 최근 응답 Set-Cookie 이름만(값 금지)
 
 PLATFORM_NAME = "포블로그"
 PARSE_STARTED_AT = ""
@@ -194,7 +197,8 @@ def _follow_redirects(session, res, url, label):
     최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
     이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
     """
-    from urllib.parse import urljoin
+    from urllib.parse import urljoin, urlsplit as _usplit
+    globals()["LAST_REDIRECT_CHAIN"] = []
     seen = {url}
     for _ in range(5):
         if getattr(res, "status_code", 0) not in (301, 302, 303, 307, 308):
@@ -207,6 +211,8 @@ def _follow_redirects(session, res, url, label):
         if not loc:
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
+        globals()["LAST_REDIRECT_CHAIN"].append(
+            f"{res.status_code}:{_usplit(target).path or '/'}")
         if target in seen:
             mark_stop("error", f"{label} 리다이렉트 루프 감지")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
@@ -885,6 +891,36 @@ def stop_fail(label, exc):
     print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
 
 
+def _http_error_diag(res):
+    """HTTP 오류 응답 분류(추가 접속 없음, 본문 원문·헤더 값 미기록).
+
+    403이 챌린지인지, 제한 문구인지, 로그인 폼인지, 일반 오류
+    페이지인지 기록만으로 가른다. cf-ray/retry-after는 유무만.
+    """
+    body = getattr(res, "text", "") or ""
+    low = body.lower()
+    if _captcha_is_challenge(body):
+        kind = "챌린지"
+    elif any(p.lower() in low for p in RESTRICTION_PHRASES):
+        kind = "제한문구"
+    elif 'type="password"' in low or "type='password'" in low:
+        kind = "로그인폼"
+    elif not body.strip():
+        kind = "빈본문"
+    else:
+        kind = "일반오류페이지"
+    headers = getattr(res, "headers", {}) or {}
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    title = clean(title_m.group(1)).lower() if title_m else ""
+    title_kw = [k for k in ("403", "forbidden", "just a moment",
+                            "attention required", "접근", "차단")
+                if k in title]
+    return (f"본문분류={kind} html={len(body)}자 "
+            f"cf-ray={'있음' if headers.get('cf-ray') else '없음'} "
+            f"retry-after={'있음' if headers.get('retry-after') else '없음'} "
+            f"제목키워드={','.join(title_kw) or '없음'}")
+
+
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP을 세우고 빈 문자열 반환. 재시도 없음.
     allow_404면 404에서 STOP 없이 None 반환(경로 후보 탐색용)."""
@@ -928,9 +964,10 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} HTTP 404 -> 다음 경로 후보로", flush=True)
         return None
     if res.status_code != 200:
+        _diag = _http_error_diag(res)
         mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
-                  f"{label} HTTP {res.status_code}")
-        print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
+                  f"{label} HTTP {res.status_code} {_diag}")
+        print(f"{label} HTTP {res.status_code} {_diag} -> 중단, 재시도 없음", flush=True)
         return ""
     _fix_encoding(res)
     if is_login_page(res.url or "", res.text):
@@ -1818,6 +1855,15 @@ def fetch_applied(session):
             print(f"신청 목록 경로 확정: {path} (카드 {len(cards)}건)", flush=True)
             return cards
         title = re.search(r"<title>(.*?)</title>", page, re.S)
+        _text = clean(page)
+        from urllib.parse import urlsplit as _usplit
+        globals()["LAST_APPLIED_DIAG"] = (
+            f"{path}→{_usplit(LAST_FINAL_URL or '').path or '?'} "
+            f"카드={len(cards)} "
+            f"로그아웃={'있음' if '로그아웃' in _text else '없음'} "
+            f"마이페이지문구={'있음' if '마이페이지' in _text else '없음'} "
+            f"이동={','.join(LAST_REDIRECT_CHAIN) or '없음'} "
+            f"html={len(page)}자")
         print(f"신청 목록 후보 {path}: 캠페인 카드·마이페이지 표식 없음"
               f"(제목: {clean(title.group(1))[:40] if title else '없음'}) -> 다음 후보",
               flush=True)
@@ -2028,7 +2074,7 @@ def main():
               "재시도하지 않습니다.", flush=True)
         send_webhook(session, [], [],
                      status=None if STOP else "not_found",
-                     reason="" if STOP else "신청 목록 경로를 찾지 못함",
+                     reason="" if STOP else ("신청 목록 경로를 찾지 못함: " + LAST_APPLIED_DIAG),
                      counts={"detailCalls": 0})
         return
     applied_ids = {c.get("campaignId") for c in applied_cards if c.get("campaignId")}

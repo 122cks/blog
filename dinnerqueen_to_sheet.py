@@ -80,6 +80,8 @@ LOGIN_MARKERS = ["/login/form", "/login?"]
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+LAST_REDIRECT_CHAIN = []  # 최근 fetch 이동 단계(상태:경로만)
+LAST_SET_COOKIE_NAMES = []  # 최근 응답 Set-Cookie 이름만(값 금지)
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
@@ -203,7 +205,8 @@ def _follow_redirects(session, res, url, label):
     최대 5회 따라가고, 외부 로그인은 인증 만료로, 그 외 외부
     이동은 중단 없이 빈 결과로 처리한다(호출부가 "" 반환).
     """
-    from urllib.parse import urljoin
+    from urllib.parse import urljoin, urlsplit as _usplit
+    globals()["LAST_REDIRECT_CHAIN"] = []
     seen = {url}
     for _ in range(5):
         _sync_cookie_header(session, res)
@@ -217,6 +220,8 @@ def _follow_redirects(session, res, url, label):
         if not loc:
             return res
         target = urljoin(getattr(res, "url", "") or url, loc)
+        globals()["LAST_REDIRECT_CHAIN"].append(
+            f"{res.status_code}:{_usplit(target).path or '/'}")
         if target in seen:
             mark_stop("error", f"{label} 리다이렉트 루프 감지")
             print(f"{label} 리다이렉트 루프 -> 중단", flush=True)
@@ -348,7 +353,7 @@ def _clean_cookie_header(raw):
 # 요청)의 Cookie를 복사한 것으로 본다.
 _ANALYTICS_COOKIE_PREFIXES = ("_fwb", "fwb", "_ga", "_gid", "_gat",
                               "_gcl", "_fbp", "_fbc", "_scid", "wcs_bt",
-                              "nwb", "na_", "kk_")
+                              "nwb", "na_", "kk_", "_clck", "_clsk")
 
 
 def _analytics_only_cookie(names):
@@ -371,6 +376,9 @@ def _sync_cookie_header(session, res):
         jar = getattr(res, "cookies", None)
         if not jar:
             return
+        for _c in jar:
+            if _c.name not in globals()["LAST_SET_COOKIE_NAMES"]:
+                globals()["LAST_SET_COOKIE_NAMES"].append(_c.name)
         current = {}
         for chunk in (session.headers.get("Cookie") or "").split(";"):
             if "=" in chunk:
@@ -1955,6 +1963,7 @@ def main():
     while _idx < len(paths) and _idx < 6:
         path = paths[_idx]
         _idx += 1
+        LAST_SET_COOKIE_NAMES.clear()
         page = fetch(session, urljoin(BASE_URL, path),
                      f"신청 목록({path})", allow_404=True)
         if STOP:
@@ -1984,15 +1993,29 @@ def main():
         # 쿠키만 있음)와 실제 신청 목록 경로를 다음 회차 기록만으로
         # 구분하기 위함이다.
         _discovered = discover_applied_path(session, page)
+        # '로그인문구'는 실제로 로그아웃 유무였다(오표기 정정).
+        # 메인 이동이 비로그인 렌더링인지(로그인링크 있음·마이페이지
+        # 문구 없음) 로그인 상태인데 경로만 틀렸는지(로그아웃·
+        # 마이페이지 있음)를 기록만으로 가른다. 응답이 새 세션
+        # 쿠키를 발급했는지(응답쿠키)도 함께 남긴다.
+        _login_link = bool(re.search(
+            r'href\s*=\s*[\'"][^\'"]*login', page or "", re.I)) or \
+            "로그인" in _text.replace("로그아웃", "")
+        _session_names = [n for n in names if not n.strip().lower(
+        ).startswith(_ANALYTICS_COOKIE_PREFIXES)]
         applied_diag.append(
-            f"{path}→{_final} 요약 신청={summary.get('applied')} "
+            f"{path}→{_final} "
+            f"이동={','.join(LAST_REDIRECT_CHAIN) or '없음'} "
+            f"요약 신청={summary.get('applied')} "
             f"선정={summary.get('selected')} 리뷰={summary.get('reviewed')} "
             f"표식카드={len(cards)} "
-            f"로그인문구={'있음' if _logged_in else '없음'} "
-            f"신호={_signal or '-'} "
-            f"한글={'있음' if re.search(r'[가-힣]', _text) else '없음'} "
-            f"html={len(page)}자 "
-            f"쿠키이름={','.join(names[:12]) or '없음'} "
+            f"로그아웃={'있음' if _logged_in else '없음'} "
+            f"로그인링크={'있음' if _login_link else '없음'} "
+            f"마이페이지문구={'있음' if '마이페이지' in _text else '없음'} "
+            f"신호={_signal or '-'} html={len(page)}자 "
+            f"세션후보쿠키={','.join(_session_names[:6]) or '없음'}"
+            f"(분석{len(names) - len(_session_names)}개) "
+            f"응답쿠키={','.join(LAST_SET_COOKIE_NAMES[:6]) or '없음'} "
             f"발견링크={','.join(_discovered[:4]) or '없음'}")
         if applied_page_evidence(page, cards):
             print(f"신청 목록 확정: {path} (신청 {summary.get('applied')}건·"
