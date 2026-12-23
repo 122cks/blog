@@ -501,44 +501,92 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 
+def _normalize_payload_link(link):
+    """웹훅 parserNormalizeLink_와 같은 기준으로 링크 키를 만든다."""
+    s = str(link or "").strip().lower().split("#")[0]
+    s = re.sub(r"^http://", "https://", s)
+    s = re.sub(r"^(https://)www\.", r"\1", s)
+    if "?" in s:
+        base, query = s.split("?", 1)
+        kept = sorted(p for p in query.split("&") if p and not re.match(
+            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            p.split("=")[0]))
+        s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
+    else:
+        s = s.rstrip("/")
+    return s
+
+
 def _dedupe_payload_items(items):
     """같은 캠페인 중복 행 방지(2026-12-22 248그릴 중복 사례).
 
-    캠페인ID -> 링크 -> 업체명(공백 제거)+마감일 순으로 키를 잡아
-    한 행으로 합치고 빈칸은 서로 채운다. ID가 다른 같은 업체
-    캠페인은 합치지 않는다. 선정 상태가 신청중보다 우선한다.
+    플랫폼+대상시트/채널 범위 안에서 캠페인ID와 정규화 링크를 모두
+    키로 등록해, 한쪽만 ID가 있고 다른 쪽만 링크가 있는 중복도
+    한 행으로 합친다(2026-12-24 공통 점검). ID·링크가 둘 다 없을
+    때만 업체명+마감일 키를 쓴다. ID가 다른 같은 업체 캠페인은
+    합치지 않고, 채널/대상시트가 다르면 합치지 않는다.
+    상태 우선순위: 등록완료 > 선정 > 신청중.
     """
     out, by_key = [], {}
+
+    def _rank(status):
+        st = str(status or "")
+        if "등록완료" in st:
+            return 3
+        if "선정" in st:
+            return 2
+        if st == "신청중":
+            return 1
+        return 0
+
     for it in items or []:
         if not isinstance(it, dict):
             out.append(it)
             continue
+        scope = (str(it.get("platform") or ""),
+                 str(it.get("targetSheet") or it.get("channel") or ""))
         cid = str(it.get("campaignId") or "").strip()
-        link = str(it.get("link") or "").strip()
+        link = _normalize_payload_link(it.get("link"))
         name = re.sub(r"\s+", "", str(it.get("storeName") or ""))
+        keys = []
         if cid:
-            key = ("id", cid)
-        elif link:
-            key = ("link", link)
-        elif name:
-            key = ("name", name, str(it.get("reviewEndAt") or ""),
-                   str(it.get("applyEndAt") or ""))
-        else:
+            keys.append(scope + ("id", cid))
+        if link:
+            keys.append(scope + ("link", link))
+            m = re.search(r"[?&](?:cp_id|campaign_id|campaignId|number|"
+                          r"idx|seq|no|id|c)=(\d{3,})", link)
+            if not m:
+                m = re.search(r"/(\d{3,})/?$", link.split("?")[0])
+                if m and re.fullmatch(r"(19|20)\d{2}|(19|20)\d{6}",
+                                      m.group(1)):
+                    m = None
+            if m:
+                keys.append(scope + ("id", m.group(1)))
+        if not keys and name:
+            keys.append(scope + ("name", name,
+                                 str(it.get("reviewEndAt") or ""),
+                                 str(it.get("applyEndAt") or "")))
+        if not keys:
             out.append(it)
             continue
-        prev = by_key.get(key)
+        prev = None
+        for k in keys:
+            if k in by_key:
+                prev = by_key[k]
+                break
         if prev is None:
-            by_key[key] = it
+            for k in keys:
+                by_key[k] = it
             out.append(it)
             continue
+        for k in keys:
+            by_key.setdefault(k, prev)
         for k, v in it.items():
             if v not in ("", None) and prev.get(k) in ("", None):
                 prev[k] = v
-        if "선정" in str(it.get("status", "")) and \
-                "선정" not in str(prev.get("status", "")):
+        if _rank(it.get("status")) > _rank(prev.get("status")):
             prev["status"] = it["status"]
     return out
-
 
 def send_webhook(session, applied_items, candidate_items, status=None,
                  reason="", counts=None, removed_applied_ids=None, applied_checked=False):
@@ -687,7 +735,8 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     if _is_login_url(final):
-        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
+        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정 "
+                  f"최종={final.split('?')[0][-80:]}")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               f"{AUTH_ENV_NAME} 값을 갱신해 주세요.", flush=True)
         return ""

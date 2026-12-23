@@ -248,35 +248,141 @@ def _follow_redirects(session, res, url, label):
     return None
 
 
-_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료", "신청취소", "취소완료", "취소",
+# 신청 대기 계열 표식(2026-12-22): 대기중·심사중·선정대기·신청완료·
+# 접수완료 등은 선정 전 신청 상태이므로 신청중으로 흡수한다. 단
+# '리뷰 심사중'·'체험 대기중'처럼 선정 후 단계일 수 있는 접두어가
+# 붙으면 흡수하지 않고 상태 확인불가+진단 토큰으로 남긴다. 긴 표식을
+# 앞에 둬 '선정대기'가 '선정'으로, '신청완료'가 '완료'(등록완료)로
+# 오판되지 않게 한다.
+_PENDING_STATUS_LABELS = ("선정대기중", "선정대기", "발표대기중", "발표대기",
+                          "결과대기중", "결과대기", "심사대기중", "심사대기",
+                          "신청접수완료", "접수완료", "신청완료",
+                          "심사중", "검토중", "접수중", "대기중")
+_STATUS_LABELS = ("미선정", "미당첨", "리뷰등록완료", "등록완료",
+                  "신청취소", "취소완료", "취소",
+                  *_PENDING_STATUS_LABELS,
                   "선정완료", "선정", "당첨", "체험중", "참여중", "진행중",
-                  "신청완료", "신청중", "종료", "완료")
+                  "신청중", "종료", "완료")
+_STATUS_LABEL_ALT = "|".join(
+    re.escape(x) for x in sorted(_STATUS_LABELS, key=len, reverse=True))
+
+
+# 카드 부속 문구(2026-12-22 강제 실행 진단): 마감일·신청자수·리뷰 링크/
+# 이미지 등록 버튼은 내 신청 상태 표식이 아니다. 가보자 확인불가 토큰이
+# 마감·신청 숫자, 링블이 '오늘 마감', 포블로그가 리뷰 링크·이미지 등록
+# 계열로 채워져 실제 표식 유무를 가렸다. 부속 문구는 상태 판정과
+# 확인불가 토큰에서 제외하되, 그것만으로 신청중/선정/등록완료로
+# 단정하지 않는다(fail-closed: 표식 없으면 상태 확인불가 유지).
+# 단 '리뷰(링크) 등록완료'는 실제 등록완료 표식이라 제외하지 않고,
+# '이미지/사진 등록완료'는 리뷰 등록완료가 아니므로 제외한다.
+_ACCESSORY_LINE_RES = tuple(re.compile(p) for p in (
+    # 마감·기간·발표일·D-day
+    r"^(오늘|내일)마감[\d:]*$",
+    r"^(오늘|내일)?마감(임박|예정)?$",
+    r"^(신청|모집|리뷰|후기)?마감[:：]?(d-?\d{1,3}|d-day|오늘|내일)?$",
+    r"^d-?\d{1,3}(마감)?$", r"^d-day$", r"^마감까지\d{1,3}일$",
+    r"^\d{1,3}일(남음|남았.*)$",
+    r"^(신청|모집|리뷰|후기|체험)?(마감일?|기간)[:：]?[\d./~:-]+$",
+    r"^(신청|모집|리뷰|후기)?마감\d{1,2}월\d{1,2}일$",
+    r"^(선정)?발표일?[:：]?[\d./~:-]+$",
+    r"^[\d./~-]+(신청|모집|리뷰|후기)?마감$",
+    r"^(모집|리뷰|신청|후기)[\d./~-]+$",
+    r"^d-day마감$",
+    # 신청자수·모집인원 숫자
+    r"^신청[\d,]+명?/모집[\d,]+명?$",
+    r"^신청[\d,]+/[\d,]+명?$",
+    r"^신청자[\d,]+명모집[\d,]+명$",
+    r"^[\d,]+/[\d,]+명$",
+    r"^[\d,]+명신청중(/[\d,]+명모집)?$",
+    r"^신청중[\d,]+명$",
+    r"^(신청자?|모집)[\d,]+명$",
+    r"^[\d,]+명(신청|모집)$",
+    r"^(신청자수|신청인원|신청현황|모집인원)[\d,]+명?"
+    r"(/((모집인원|모집)[\d,]+명?))?$",
+    r"^[\d,]+명신청(/?[\d,]+명모집)?$",
+    # 리뷰 링크·이미지 등록 버튼/단계 (완료 표식 아님)
+    r"^(리뷰|후기)(링크|url|주소)?등록(하기)?$",
+    r"^(링크|url|주소)등록(하기)?$",
+    r"^(이미지|사진|썸네일)등록(하기|완료)?$",
+    r"^등록하기$",
+    # 신청 버튼·모집 마감/종료 배지 (내 상태 아님)
+    r"^신청하기$",
+    r"^(신청|모집|접수)마감(완료)?$",
+    r"^(신청|모집|접수)종료$",
+    r"^캠페인진행중$",
+))
+
+
+# 한 줄에 붙어 나온 부속 문구 조합(예: 리뷰 링크 등록·이미지 등록,
+# 오늘 마감 D-day)도 통째로 부속 문구로 본다. '리뷰 링크 등록완료'는
+# 등록 뒤 완료가 남아 조합으로 지워지지 않으므로 실제 표식으로 남는다.
+_ACCESSORY_PHRASE_RE = re.compile(
+    r"(리뷰|후기)(링크|url|주소)?등록(하기)?"
+    r"|(링크|url|주소)등록(하기)?"
+    r"|(이미지|사진|썸네일)등록(하기|완료)?"
+    r"|(오늘|내일)마감|마감(오늘|내일|임박)|d-day|등록하기")
+
+
+def _is_accessory_line(line):
+    """마감일·신청자수·등록 버튼 등 카드 부속 문구인지."""
+    compact = re.sub(r"\s+", "", str(line or ""))
+    compact = compact.strip("[]()·-|:：!！~").lower()
+    if not compact:
+        return True
+    if any(p.match(compact) for p in _ACCESSORY_LINE_RES):
+        return True
+    segments = [s for s in re.split(r"[·/|]", compact) if s]
+    if len(segments) > 1 and all(
+            _is_accessory_line(s) for s in segments):
+        return True
+    return not _ACCESSORY_PHRASE_RE.sub("", compact).strip("·/|")
 
 
 def _explicit_status(text):
     """상태 배지/라벨로 보이는 표기만 상태로 인정한다.
 
     가이드 문장 속 '선정 시', '취소 시 패널티' 같은 단어를
-    신청 상태로 오판하지 않기 위함이다.
+    신청 상태로 오판하지 않기 위함이다. '신청 완료'·'선정 대기중'처럼
+    띄어 쓴 배지도 공백을 지워 같은 표식으로 본다.
     """
     t = text or ""
     for line in t.splitlines():
         s = line.strip().strip("[]()·- ")
         s = re.sub(r"^(상태|진행상태|신청상태)\s*[:：]?\s*", "", s)
+        compact = re.sub(r"\s+", "", s)
+        if _is_accessory_line(compact):
+            continue
         for label in _STATUS_LABELS:
-            if s == label:
+            if compact == label:
                 return label
-            if s.endswith(label) and len(s) <= len(label) + 40 and \
-                    not re.search(r"안내|예정|대기|가능|정책|후$|시$",
-                                  s[:-len(label)]):
+            if compact.endswith(label) and len(compact) <= len(label) + 40:
+                prefix = compact[:-len(label)]
+                if re.search(r"안내|예정|가능|정책|후$|시$", prefix):
+                    continue
+                if label in _PENDING_STATUS_LABELS and \
+                        re.search(r"리뷰|체험|방문", prefix):
+                    continue
+                # 부속 문구의 접미사 오판 방지: 이미지 등록완료·체험완료·
+                # 신청마감완료는 리뷰 등록완료가 아니고, '30명 신청중'은
+                # 신청자수이며, 모집종료·캠페인 진행중은 내 상태가 아니다.
+                if label in ("등록완료", "완료") and re.search(
+                        r"이미지|사진|썸네일|체험|방문|마감|모집", prefix):
+                    continue
+                if label == "신청중" and re.search(r"명|\d", prefix):
+                    continue
+                if label == "종료" and re.search(
+                        r"(모집|신청|접수)$", prefix):
+                    continue
+                if label == "진행중" and re.search(r"캠페인|모집", prefix):
+                    continue
                 return label
-    m = re.search(r"\[\s*(미선정|등록완료|취소|선정|체험중|신청중|종료)\s*\]", t)
+    compact_t = re.sub(r"\s+", "", t)
+    m = re.search(r"\[(" + _STATUS_LABEL_ALT + r")\]", compact_t)
     if m:
         return m.group(1)
-    m = re.search(r"(?:상태|진행상태|신청상태)\s*[:：]\s*"
-                  r"(미선정|등록완료|취소|선정|체험중|신청중|종료)", t)
+    m = re.search(r"(?:상태|진행상태|신청상태)[:：]("
+                  + _STATUS_LABEL_ALT + r")", compact_t)
     return m.group(1) if m else ""
-
 
 def _type_excluded_text(head, types):
     """선택/가산점 언급(인스타 업로드 시 가산점 등)은 유형 제외로 안 본다."""
@@ -370,44 +476,92 @@ def parse_status_payload(status=None, reason="", counts=None):
 
 
 
+def _normalize_payload_link(link):
+    """웹훅 parserNormalizeLink_와 같은 기준으로 링크 키를 만든다."""
+    s = str(link or "").strip().lower().split("#")[0]
+    s = re.sub(r"^http://", "https://", s)
+    s = re.sub(r"^(https://)www\.", r"\1", s)
+    if "?" in s:
+        base, query = s.split("?", 1)
+        kept = sorted(p for p in query.split("&") if p and not re.match(
+            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            p.split("=")[0]))
+        s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
+    else:
+        s = s.rstrip("/")
+    return s
+
+
 def _dedupe_payload_items(items):
     """같은 캠페인 중복 행 방지(2026-12-22 248그릴 중복 사례).
 
-    캠페인ID -> 링크 -> 업체명(공백 제거)+마감일 순으로 키를 잡아
-    한 행으로 합치고 빈칸은 서로 채운다. ID가 다른 같은 업체
-    캠페인은 합치지 않는다. 선정 상태가 신청중보다 우선한다.
+    플랫폼+대상시트/채널 범위 안에서 캠페인ID와 정규화 링크를 모두
+    키로 등록해, 한쪽만 ID가 있고 다른 쪽만 링크가 있는 중복도
+    한 행으로 합친다(2026-12-24 공통 점검). ID·링크가 둘 다 없을
+    때만 업체명+마감일 키를 쓴다. ID가 다른 같은 업체 캠페인은
+    합치지 않고, 채널/대상시트가 다르면 합치지 않는다.
+    상태 우선순위: 등록완료 > 선정 > 신청중.
     """
     out, by_key = [], {}
+
+    def _rank(status):
+        st = str(status or "")
+        if "등록완료" in st:
+            return 3
+        if "선정" in st:
+            return 2
+        if st == "신청중":
+            return 1
+        return 0
+
     for it in items or []:
         if not isinstance(it, dict):
             out.append(it)
             continue
+        scope = (str(it.get("platform") or ""),
+                 str(it.get("targetSheet") or it.get("channel") or ""))
         cid = str(it.get("campaignId") or "").strip()
-        link = str(it.get("link") or "").strip()
+        link = _normalize_payload_link(it.get("link"))
         name = re.sub(r"\s+", "", str(it.get("storeName") or ""))
+        keys = []
         if cid:
-            key = ("id", cid)
-        elif link:
-            key = ("link", link)
-        elif name:
-            key = ("name", name, str(it.get("reviewEndAt") or ""),
-                   str(it.get("applyEndAt") or ""))
-        else:
+            keys.append(scope + ("id", cid))
+        if link:
+            keys.append(scope + ("link", link))
+            m = re.search(r"[?&](?:cp_id|campaign_id|campaignId|number|"
+                          r"idx|seq|no|id|c)=(\d{3,})", link)
+            if not m:
+                m = re.search(r"/(\d{3,})/?$", link.split("?")[0])
+                if m and re.fullmatch(r"(19|20)\d{2}|(19|20)\d{6}",
+                                      m.group(1)):
+                    m = None
+            if m:
+                keys.append(scope + ("id", m.group(1)))
+        if not keys and name:
+            keys.append(scope + ("name", name,
+                                 str(it.get("reviewEndAt") or ""),
+                                 str(it.get("applyEndAt") or "")))
+        if not keys:
             out.append(it)
             continue
-        prev = by_key.get(key)
+        prev = None
+        for k in keys:
+            if k in by_key:
+                prev = by_key[k]
+                break
         if prev is None:
-            by_key[key] = it
+            for k in keys:
+                by_key[k] = it
             out.append(it)
             continue
+        for k in keys:
+            by_key.setdefault(k, prev)
         for k, v in it.items():
             if v not in ("", None) and prev.get(k) in ("", None):
                 prev[k] = v
-        if "선정" in str(it.get("status", "")) and \
-                "선정" not in str(prev.get("status", "")):
+        if _rank(it.get("status")) > _rank(prev.get("status")):
             prev["status"] = it["status"]
     return out
-
 
 def send_webhook(session, applied_items, candidate_items, status=None,
                  reason="", counts=None, removed_applied_ids=None, applied_checked=False):
@@ -549,7 +703,8 @@ def fetch(session, url, label, allow_404=False):
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     if _is_login_url(final):
-        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정")
+        mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정 "
+                  f"최종={final.split('?')[0][-80:]}")
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               f"{AUTH_ENV_NAME} 값을 갱신해 주세요.", flush=True)
         return ""
@@ -1169,23 +1324,42 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
     return detail_calls
 
 
-def status_of(text):
+def status_of(text, prefix=""):
     """명시 상태 배지를 우선하고, 없으면 앞부분에서만 추정한다.
 
     가이드 문장의 '선정 시 개별 연락', '취소 시 패널티'를
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
-    label = _explicit_status(t)
+    label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
-        head = re.sub(r"선정\s*(예정|대기|후보|시|되면|후|자)", " ", head)
+        # '선정 발표일'은 선정이 아니고, '선정대기'는 대기 표식으로
+        # 남겨 신청중으로 흡수한다. 신청자수 표기('10명 신청중')와
+        # 선정 후 단계('리뷰 심사중')도 상태로 보지 않는다.
+        head = re.sub(r"선정\s*(예정|후보|발표|시|되면|후|자)", " ", head)
+        head = re.sub(r"(리뷰|체험|방문)\s*(심사중|검토중|대기중)", " ", head)
+        head = re.sub(r"[\d,]+\s*명\s*신청중|신청중\s*/", " ", head)
         head = re.sub(r"취소\s*(가능|시|하면|정책|수수료)", " ", head)
         head = re.sub(r"(등록완료|종료)\s*(후|시|하면|일|예정)", " ", head)
+        # 카드 부속 문구는 앞부분 추정에서도 제외한다(표식 없으면 확인불가).
+        head = re.sub(r"오늘\s*마감|내일\s*마감|마감\s*임박", " ", head)
+        head = re.sub(r"(이미지|사진|썸네일)\s*등록\s*완료", " ", head)
+        head = re.sub(r"(리뷰|후기)\s*(링크|URL|주소)?\s*등록하기",
+                      " ", head, flags=re.I)
+        head = re.sub(r"(신청|모집|접수)\s*(마감\s*완료|종료)", " ", head)
+        head = re.sub(r"(체험|방문)\s*완료", " ", head)
+        head = re.sub(r"캠페인\s*진행중", " ", head)
+        head = re.sub(r"신청중\s*[\d,]+\s*명", " ", head)
+        head = re.sub(r"신청\s*[\d,]+\s*명?\s*/\s*(모집\s*)?[\d,]+\s*명?",
+                      " ", head)
+        compact = re.sub(r"\s+", "", head)
         for cand in _STATUS_LABELS:
-            if cand in head:
+            if cand in compact:
                 label = cand
                 break
+    if label in _PENDING_STATUS_LABELS or label == "신청중":
+        return "신청중"
     if label in ("선정", "선정완료", "당첨", "체험중", "참여중", "진행중"):
         return "선정(체험중)"
     if label == "미당첨":
@@ -1194,10 +1368,7 @@ def status_of(text):
         return "취소"
     if label in ("리뷰등록완료", "완료"):
         return "등록완료"
-    if label == "신청완료":
-        return "신청중"
     return label or "상태 확인불가"
-
 
 # 신청 목록 대조 근거: 엉뚱한 200(메인/목록 리다이렉트)을 신청 0건
 # 대조완료로 오기록하지 않는다. 강한 표식(신청한/내 캠페인·신청내역 등)
