@@ -417,7 +417,8 @@ def _is_closed_text(head):
     return bool(re.search(
         r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
         r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
-        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료|접수\s*종료|"
+        r"모집\s*완료(?!\s*(?:후|되면|시))", head or ""))
 
 
 def _clean_cookie_header(raw):
@@ -434,7 +435,14 @@ def _card_dday_days(text):
         return int(m.group(1))
     if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
         return 0
+    if re.search(r"내일\s*마감", text or ""):
+        return 1
+    if re.search(r"모레\s*마감", text or ""):
+        return 2
     m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text or "")
     return int(m.group(1)) if m else 999
 
 
@@ -530,6 +538,8 @@ def _extract_applicants_recruit(text):
         (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
         (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
         (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명\s*신청\s*([\d,]+)\s*명", True),
+        (r"신청\s*([\d,]+)\s*명\s*모집\s*([\d,]+)\s*명", False),
         (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
         (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
     ]
@@ -544,10 +554,10 @@ def _extract_applicants_recruit(text):
         if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
             return applicants, recruit
     applicants = recruit = None
-    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"(?:신청자수|신청인원)\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         applicants = int(m.group(1).replace(",", ""))
-    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         recruit = int(m.group(1).replace(",", ""))
     if applicants is not None and not 0 <= applicants <= 100000:
@@ -716,7 +726,8 @@ def _normalize_payload_link(link):
     if "?" in s:
         base, query = s.split("?", 1)
         kept = sorted(p for p in query.split("&") if p and not re.match(
-            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            r"^(?:wtu_from|utm_.*|fbclid|gclid|igshid|_gl|spm|mc_cid|"
+            r"mc_eid|yclid|msclkid|ref|referer|source)$",
             p.split("=")[0]))
         s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
     else:
@@ -1688,6 +1699,13 @@ def extract_dday_deadline(text):
     today = get_kst_now().date()
     if re.search(r"오늘\s*마감|D\s*-\s*day\b", text, re.I):
         return today.isoformat()
+    if re.search(r"내일\s*마감", text):
+        return (today + timedelta(days=1)).isoformat()
+    if re.search(r"모레\s*마감", text):
+        return (today + timedelta(days=2)).isoformat()
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text)
+    if m and not re.search(r"리뷰|후기", text[max(0, m.start() - 14):m.start()]):
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
     m = re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
     if m:
         return (today + timedelta(days=int(m.group(1)))).isoformat()
@@ -1712,9 +1730,11 @@ def _relative_review_deadline(text):
     상대 표기는 원문 그대로, 확인불가로 뭉개지 않음).
     """
     rel_re = re.compile(
-        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:후|로부터|이후)\s*\d{1,3}\s*일\s*이내"
-        r"|상시\s*등록)")
-    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅", text or ""):
+        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:종료\s*)?(?:후|로부터|이후)\s*"
+        r"(?:\d{1,3}\s*일|일주일|\d{1,2}\s*주일?)\s*(?:이내|내)"
+        r"|상시\s*등록|상시(?!\s*모집))")
+    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅|등록\s*(?:마감|기한)",
+                          text or ""):
         m = rel_re.search((text or "")[km.start():km.start() + 120])
         if m:
             return re.sub(r"\s+", " ", m.group(1)).strip()
@@ -1865,7 +1885,8 @@ def title_of(card_text):
 def status_of_applied(card_text):
     """명시 상태 표식만 인정한다. 없으면 신청중으로 단정하지 않는다."""
     text = card_text or ""
-    if "미선정" in text or "미당첨" in text:
+    if "미선정" in text or "미당첨" in text or \
+            re.search(r"(?:선정|당첨)되지\s*(?:않|못)", text):
         return "미선정"
     if "신청취소" in text or "취소완료" in text:
         return "취소"
@@ -1876,7 +1897,8 @@ def status_of_applied(card_text):
         return "등록완료"
     # 선정 발표/대기/예정은 선정이 아니고, 선정대기는 신청중이다.
     sel_text = re.sub(r"선정\s*(발표|대기|예정|후보|시|후|자)", " ", text)
-    if "선정완료" in text or "체험중" in text or "선정" in sel_text:
+    if "선정완료" in text or re.search(r"체험중(?!지)", text) or \
+            "선정" in sel_text:
         return "선정(체험중)"
     # 신청자수 표기('30명 신청중')는 내 상태가 아니다(2026-12-24 공통 점검).
     pending_text = re.sub(r"[\d,]+\s*명\s*신청중|신청중\s*[\d,]+\s*명",

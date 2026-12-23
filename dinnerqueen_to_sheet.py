@@ -403,7 +403,8 @@ def _is_closed_text(head):
     return bool(re.search(
         r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
         r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
-        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료|접수\s*종료|"
+        r"모집\s*완료(?!\s*(?:후|되면|시))", head or ""))
 
 
 _COOKIE_ATTR_NAMES = {"path", "domain", "expires", "max-age", "httponly",
@@ -555,7 +556,14 @@ def _card_dday_days(text):
         return int(m.group(1))
     if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
         return 0
+    if re.search(r"내일\s*마감", text or ""):
+        return 1
+    if re.search(r"모레\s*마감", text or ""):
+        return 2
     m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text or "")
     return int(m.group(1)) if m else 999
 
 
@@ -650,6 +658,8 @@ def _extract_applicants_recruit(text):
         (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
         (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
         (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명\s*신청\s*([\d,]+)\s*명", True),
+        (r"신청\s*([\d,]+)\s*명\s*모집\s*([\d,]+)\s*명", False),
         (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
         (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
     ]
@@ -664,10 +674,10 @@ def _extract_applicants_recruit(text):
         if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
             return applicants, recruit
     applicants = recruit = None
-    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"(?:신청자수|신청인원)\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         applicants = int(m.group(1).replace(",", ""))
-    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         recruit = int(m.group(1).replace(",", ""))
     if applicants is not None and not 0 <= applicants <= 100000:
@@ -835,7 +845,8 @@ def _normalize_payload_link(link):
     if "?" in s:
         base, query = s.split("?", 1)
         kept = sorted(p for p in query.split("&") if p and not re.match(
-            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            r"^(?:wtu_from|utm_.*|fbclid|gclid|igshid|_gl|spm|mc_cid|"
+            r"mc_eid|yclid|msclkid|ref|referer|source)$",
             p.split("=")[0]))
         s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
     else:
@@ -1356,6 +1367,16 @@ def card_dict(link, cid, inner):
            or re.search(r"([\d,]+)\s*/\s*([\d,]+)\s*명", text))
     applicants = int(cnt.group(1).replace(",", "")) if cnt else None
     recruit = int(cnt.group(2).replace(",", "")) if cnt else None
+    # '신청 12/25 마감' 날짜를 신청자수/모집인원으로 오인하지 않는다.
+    if cnt and applicants is not None and recruit is not None and \
+            applicants <= 12 and recruit <= 31 and \
+            "명" not in cnt.group(0) and re.match(
+                r"\s*(?:마감|까지|\()", text[cnt.end():cnt.end() + 6] or ""):
+        applicants = recruit = None
+    if applicants is not None and not 0 <= applicants <= 100000:
+        applicants = None
+    if recruit is not None and not 1 <= recruit <= 10000:
+        recruit = None
     if applicants is None:
         rev = (re.search(r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*"
                          r"신청\s*([\d,]+)", text)
@@ -1412,6 +1433,11 @@ def card_dict(link, cid, inner):
 
 
 def region_ok(text):
+    # 부산 강서구처럼 비수도권 동명 지역을 서울 강서로 오인하지 않는다.
+    if re.search(r"부산|대구|광주|대전|울산|세종|제주|강원|충북|충남|"
+                 r"전북|전남|경북|경남", text or "") and not re.search(
+                     r"서울|인천|경기|부천|김포|고양", text or ""):
+        return False
     if any(t in text for t in EXCLUDE_TOKENS):
         return False
     return any(t in text for t in INCLUDE_TOKENS)
@@ -1501,8 +1527,9 @@ def extract_deadline(text, keywords):
     return ""
 
 TIME_RANGE_RE = re.compile(
-    r"(?:(월|화|수|목|금|토|일|매일|평일|주말)(?:요일)?"
-    r"(?:\s*[~\-·,/]\s*(월|화|수|목|금|토|일)(?:요일)?)?\s*)?"
+    r"(?:((?:[월화수목금토일]\s*[,·/]\s*)+[월화수목금토일]|"
+    r"월|화|수|목|금|토|일|매일|평일|주말)(?:요일)?(?:만)?"
+    r"(?:\s*[~\-]\s*(월|화|수|목|금|토|일)(?:요일)?)?\s*)?"
     r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)"
     r"\s*[~\-–—]\s*"
     r"(오전|오후)?\s*(\d{1,2})(?:[:시]\s*(\d{2})?\s*분?|시\s*(반)?)")
@@ -1547,8 +1574,31 @@ def extract_experience_time(text):
                 and not re.search(r"마감|신청|리뷰|모집", line):
             cands.append(line)
         for cand in cands:
+            # '월요일~금요일'·'저녁 6시'·'5시부터 9시까지'를 범위 표기로 맞춘다.
+            cand = re.sub(r"([월화수목금토일])요일", r"\1", cand)
+            cand = re.sub(r"(?:저녁|밤)\s*(?=\d)", "오후 ", cand)
+            cand = re.sub(r"(?:아침|새벽)\s*(?=\d)", "오전 ", cand)
+            cand = re.sub(
+                r"(\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}\s*분?|\s*반)?))"
+                r"\s*부터\s*", r"\1~", cand)
+            cand = re.sub(
+                r"(\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}\s*분?|\s*반)?))"
+                r"\s*까지", r"\1", cand)
             m = TIME_RANGE_RE.search(cand)
             if not m:
+                # '평일 18시 이후'처럼 시작만 있는 표기도 시간으로 남긴다.
+                sm = re.search(
+                    r"(평일|주말|매일|[월화수목금토일])?\s*(오전|오후)?\s*"
+                    r"(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)\s*이후",
+                    cand)
+                if sm and int(sm.group(3)) <= 24:
+                    _h = int(sm.group(3))
+                    if sm.group(2) == "오후" and _h < 12:
+                        _h += 12
+                    _min = int(sm.group(4) or sm.group(5) or 0)
+                    if _min < 60:
+                        return (f"{sm.group(1) or ''} "
+                                f"{_h:02d}:{_min:02d} 이후").strip()
                 continue
             (day1, day2, ampm1, h1, min1, half1,
              ampm2, h2, min2, half2) = m.groups()
@@ -1691,6 +1741,13 @@ def extract_dday_deadline(text):
     today = kst_now().date()
     if re.search(r"오늘\s*마감|D\s*-\s*day\b", text, re.I):
         return today.isoformat()
+    if re.search(r"내일\s*마감", text):
+        return (today + timedelta(days=1)).isoformat()
+    if re.search(r"모레\s*마감", text):
+        return (today + timedelta(days=2)).isoformat()
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text)
+    if m and not re.search(r"리뷰|후기", text[max(0, m.start() - 14):m.start()]):
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
     m = re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
     if m:
         return (today + timedelta(days=int(m.group(1)))).isoformat()
@@ -1784,9 +1841,11 @@ def _relative_review_deadline(text):
     상대 표기는 원문 그대로, 확인불가로 뭉개지 않음).
     """
     rel_re = re.compile(
-        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:후|로부터|이후)\s*\d{1,3}\s*일\s*이내"
-        r"|상시\s*등록)")
-    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅", text or ""):
+        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:종료\s*)?(?:후|로부터|이후)\s*"
+        r"(?:\d{1,3}\s*일|일주일|\d{1,2}\s*주일?)\s*(?:이내|내)"
+        r"|상시\s*등록|상시(?!\s*모집))")
+    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅|등록\s*(?:마감|기한)",
+                          text or ""):
         m = rel_re.search((text or "")[km.start():km.start() + 120])
         if m:
             return re.sub(r"\s+", " ", m.group(1)).strip()
@@ -1936,6 +1995,12 @@ def status_of(text, prefix=""):
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
+    # '선정되지 않았습니다' 단독 줄은 미선정이다(선정으로 오판 금지).
+    for _line in t.splitlines():
+        _compact = re.sub(r"\s+", "", _line).strip("[]()·- ")
+        if re.fullmatch(r"(?:선정|당첨)되지(?:않았습니다|않음|못했습니다|못함)",
+                        _compact):
+            return "미선정"
     label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
@@ -1955,6 +2020,13 @@ def status_of(text, prefix=""):
         head = re.sub(r"(신청|모집|접수)\s*(마감\s*완료|종료)", " ", head)
         head = re.sub(r"(체험|방문)\s*완료", " ", head)
         head = re.sub(r"캠페인\s*진행중", " ", head)
+        # 모집/신청 진행중·당첨자 발표·취소 불가·예약 완료·체험 중지는
+        # 내 신청 상태가 아니다(선정/취소/등록완료 오판 방지).
+        head = re.sub(r"(모집|신청|접수)\s*진행중", " ", head)
+        head = re.sub(r"당첨자\s*(발표|안내)", " ", head)
+        head = re.sub(r"취소\s*(불가|불가능|안내|문의)", " ", head)
+        head = re.sub(r"(예약|결제|작성|입력|확인)\s*완료", " ", head)
+        head = re.sub(r"(체험|방문)\s*중지", " ", head)
         head = re.sub(r"신청중\s*[\d,]+\s*명", " ", head)
         head = re.sub(r"신청\s*[\d,]+\s*명?\s*/\s*(모집\s*)?[\d,]+\s*명?",
                       " ", head)

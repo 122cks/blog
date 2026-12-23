@@ -418,7 +418,8 @@ def _is_closed_text(head):
     return bool(re.search(
         r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
         r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
-        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료|접수\s*종료|"
+        r"모집\s*완료(?!\s*(?:후|되면|시))", head or ""))
 
 
 def _clean_cookie_header(raw):
@@ -435,7 +436,14 @@ def _card_dday_days(text):
         return int(m.group(1))
     if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
         return 0
+    if re.search(r"내일\s*마감", text or ""):
+        return 1
+    if re.search(r"모레\s*마감", text or ""):
+        return 2
     m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text or "")
     return int(m.group(1)) if m else 999
 
 
@@ -529,6 +537,8 @@ def _extract_applicants_recruit(text):
         (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
         (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
         (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명\s*신청\s*([\d,]+)\s*명", True),
+        (r"신청\s*([\d,]+)\s*명\s*모집\s*([\d,]+)\s*명", False),
         (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
         (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
     ]
@@ -543,10 +553,10 @@ def _extract_applicants_recruit(text):
         if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
             return applicants, recruit
     applicants = recruit = None
-    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"(?:신청자수|신청인원)\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         applicants = int(m.group(1).replace(",", ""))
-    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         recruit = int(m.group(1).replace(",", ""))
     if applicants is not None and not 0 <= applicants <= 100000:
@@ -714,7 +724,8 @@ def _normalize_payload_link(link):
     if "?" in s:
         base, query = s.split("?", 1)
         kept = sorted(p for p in query.split("&") if p and not re.match(
-            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            r"^(?:wtu_from|utm_.*|fbclid|gclid|igshid|_gl|spm|mc_cid|"
+            r"mc_eid|yclid|msclkid|ref|referer|source)$",
             p.split("=")[0]))
         s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
     else:
@@ -1060,6 +1071,11 @@ def card_dict(cid, inner):
 
 
 def region_ok(text):
+    # 부산 강서구처럼 비수도권 동명 지역을 서울 강서로 오인하지 않는다.
+    if re.search(r"부산|대구|광주|대전|울산|세종|제주|강원|충북|충남|"
+                 r"전북|전남|경북|경남", text or "") and not re.search(
+                     r"서울|인천|경기|부천|김포|고양", text or ""):
+        return False
     if any(t in text for t in EXCLUDE_TOKENS):
         return False
     return any(t in text for t in INCLUDE_TOKENS)
@@ -1077,6 +1093,12 @@ def status_of(text, prefix=""):
     선정/취소로 오판해 신청내역을 잘못 지우는 일을 막는다.
     """
     t = text or ""
+    # '선정되지 않았습니다' 단독 줄은 미선정이다(선정으로 오판 금지).
+    for _line in t.splitlines():
+        _compact = re.sub(r"\s+", "", _line).strip("[]()·- ")
+        if re.fullmatch(r"(?:선정|당첨)되지(?:않았습니다|않음|못했습니다|못함)",
+                        _compact):
+            return "미선정"
     label = _explicit_status(prefix) or _explicit_status(t)
     if not label:
         head = t[:300]
@@ -1096,6 +1118,13 @@ def status_of(text, prefix=""):
         head = re.sub(r"(신청|모집|접수)\s*(마감\s*완료|종료)", " ", head)
         head = re.sub(r"(체험|방문)\s*완료", " ", head)
         head = re.sub(r"캠페인\s*진행중", " ", head)
+        # 모집/신청 진행중·당첨자 발표·취소 불가·예약 완료·체험 중지는
+        # 내 신청 상태가 아니다(선정/취소/등록완료 오판 방지).
+        head = re.sub(r"(모집|신청|접수)\s*진행중", " ", head)
+        head = re.sub(r"당첨자\s*(발표|안내)", " ", head)
+        head = re.sub(r"취소\s*(불가|불가능|안내|문의)", " ", head)
+        head = re.sub(r"(예약|결제|작성|입력|확인)\s*완료", " ", head)
+        head = re.sub(r"(체험|방문)\s*중지", " ", head)
         head = re.sub(r"신청중\s*[\d,]+\s*명", " ", head)
         head = re.sub(r"신청\s*[\d,]+\s*명?\s*/\s*(모집\s*)?[\d,]+\s*명?",
                       " ", head)

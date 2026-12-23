@@ -499,7 +499,8 @@ def _is_closed_text(head):
     return bool(re.search(
         r"모집마감|모집이\s*마감|신청\s*마감\s*완료|모집\s*마감\s*완료|"
         r"마감되었습니다|마감된\s*캠페인|접수\s*마감|캠페인\s*종료|"
-        r"종료되었습니다|모집종료|신청종료|마감\s*완료", head or ""))
+        r"종료되었습니다|모집종료|신청종료|마감\s*완료|접수\s*종료|"
+        r"모집\s*완료(?!\s*(?:후|되면|시))", head or ""))
 
 
 def _clean_cookie_header(raw):
@@ -516,7 +517,14 @@ def _card_dday_days(text):
         return int(m.group(1))
     if re.search(r"D\s*-\s*day|오늘\s*마감", text or "", re.I):
         return 0
+    if re.search(r"내일\s*마감", text or ""):
+        return 1
+    if re.search(r"모레\s*마감", text or ""):
+        return 2
     m = re.search(r"마감까지\s*(\d{1,3})\s*일", text or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,3})\s*일\s*후\s*마감", text or "")
     return int(m.group(1)) if m else 999
 
 
@@ -611,6 +619,8 @@ def _extract_applicants_recruit(text):
         (r"([\d,]+)\s*명\s*신청\s*/\s*([\d,]+)\s*명\s*모집", False),
         (r"신청자\s*([\d,]+)\s*명?\s*/\s*모집인원?\s*([\d,]+)", False),
         (r"신청\s*([\d,]+)\s*/\s*정원\s*([\d,]+)", False),
+        (r"모집\s*([\d,]+)\s*명\s*신청\s*([\d,]+)\s*명", True),
+        (r"신청\s*([\d,]+)\s*명\s*모집\s*([\d,]+)\s*명", False),
         (r"모집\s*([\d,]+)\s*명?\s*[/·,]\s*신청\s*([\d,]+)", True),
         (r"신청\s*([\d,]+)\s*/\s*([\d,]+)\s*명", False),
     ]
@@ -625,10 +635,10 @@ def _extract_applicants_recruit(text):
         if 0 <= applicants <= 100000 and 1 <= recruit <= 10000:
             return applicants, recruit
     applicants = recruit = None
-    m = re.search(r"신청자수\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"(?:신청자수|신청인원)\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         applicants = int(m.group(1).replace(",", ""))
-    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명", t)
+    m = re.search(r"모집인원\s*[:：]?\s*([\d,]+)\s*명?", t)
     if m:
         recruit = int(m.group(1).replace(",", ""))
     if applicants is not None and not 0 <= applicants <= 100000:
@@ -796,7 +806,8 @@ def _normalize_payload_link(link):
     if "?" in s:
         base, query = s.split("?", 1)
         kept = sorted(p for p in query.split("&") if p and not re.match(
-            r"^(wtu_from|utm_|fbclid|gclid|ref|referer|source)",
+            r"^(?:wtu_from|utm_.*|fbclid|gclid|igshid|_gl|spm|mc_cid|"
+            r"mc_eid|yclid|msclkid|ref|referer|source)$",
             p.split("=")[0]))
         s = base.rstrip("/") + ("?" + "&".join(kept) if kept else "")
     else:

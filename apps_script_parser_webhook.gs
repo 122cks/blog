@@ -595,6 +595,7 @@ function parserMergeCandidateRow_(row, col, item) {
 // 신청함·선정 등 '이미 신청한' 상태인지. 이 상태는 후보 payload로 덮지 않는다.
 function parserIsAppliedStatus_(status) {
   var s = parserText_(status).replace(/\s+/g, '');
+  if (s.indexOf('미선정') === 0 || s.indexOf('선정되지') === 0) return false;
   return s === '신청함' || s === '신청완료' || s === '신청중' ||
     s.indexOf('선정') === 0 || s === '체험중' || s === '리뷰완료' ||
     s === '방문완료';
@@ -614,7 +615,9 @@ function parserIsPlaceholder_(v) {
   // '체험 가이드 미표시·미확인(상세에 없음)'도 같은 자리표시다
   // (2026-12-23 삼정집 하단 가이드가 이 셀에 막힘).
   if (s === '확인필요' || /^확인필요\(/.test(s)) return true;
-  return s.length <= 60 && /(미확인|미생성|확인불가|미표시)\(/.test(s);
+  // '리뷰 마감 확인 불가'처럼 괄호 없는 사유 문장도 자리표시다.
+  // 상대 표기(상시등록·선정 후 N일 이내)에는 아래 단어가 없어 영향 없다.
+  return s.length <= 60 && /(미확인|미생성|확인불가|미표시|확인필요)/.test(s);
 }
 
 // 캠페인 하단 체험 가이드 블록 표식(필수 가이드 라인·업체 특징·운영 정보)
@@ -721,6 +724,10 @@ function parserRowText_(row, col, header) {
 function parserRegionKind_(region, storeName) {
   var excludeTokens = ['연수', '송도', '강화', '미추홀', '남동', '영종', '검단',
     '원미', '종로', '용산', '천호', '광진', '성북', '동작', '서초', '강남', '은평',
+    // 제외 구 안 동네만 적힌 표기(파서 EXCLUDE_TOKENS와 동기화).
+    // 부천 상동·중동·춘의·심곡·도당·약대는 원미구다.
+    '주안', '용현', '학익', '구월', '간석', '만수', '동춘', '옥련', '운서',
+    '당하', '논현', '상동', '중동', '춘의', '심곡', '도당', '약대',
     '재택'];
   // 김포는 본 리스트 포함이 아니라 '조건은 안 맞지만 추천' 2순위다
   // (2026-12-22 사용자 지시). 김포·장기·구래·운양·풍무는 포함 토큰에서
@@ -731,7 +738,10 @@ function parserRegionKind_(region, storeName) {
     // 구·동 이름만 적힌 지역 표기 보완(포함 지역 안의 지명만)
     '부평', '계양', '청라', '소사', '오정', '역곡', '송내', '등촌', '염창',
     '방화', '우장산', '까치산', '당산', '선유도',
-    '대화', '주엽', '정발산', '화정', '행신'];
+    '대화', '주엽', '정발산', '화정', '행신',
+    // 파서 INCLUDE_TOKENS와 동기화(동네만 적힌 지역 표기)
+    '가양', '신길', '양평동', '검암', '가정동', '석남', '범박', '옥길',
+    '원종', '고강', '마두', '덕양', '삼송', '원흥'];
   var capitalTokens = ['서울', '경기', '인천', '수원', '성남', '용인', '화성',
     '안양', '안산', '평택', '의정부', '파주', '시흥', '광명', '군포', '하남',
     '오산', '양주', '구리', '안성', '포천', '의왕', '양평', '여주', '동두천',
@@ -752,6 +762,11 @@ function parserRegionKind_(region, storeName) {
     return nameToken
       ? { kind: '포함', token: nameToken + '(업체명)' }
       : { kind: '미확인', token: '' };
+  }
+  // 부산 강서구처럼 비수도권 동명 지역을 서울 강서로 오인하지 않는다.
+  if (/부산|대구|광주|대전|울산|세종|제주|강원|충북|충남|전북|전남|경북|경남/.test(r) &&
+      !/서울|인천|경기|부천|김포|고양/.test(r)) {
+    return { kind: '지역밖', token: r };
   }
   var ex = findToken(r, excludeTokens);
   if (ex) return { kind: '제외', token: ex };
@@ -778,6 +793,17 @@ function parserOfferAmount_(offer) {
   while ((m = re.exec(t)) !== null) {
     var v = Number(m[1]) * 10000;
     if (best === '' || v > best) best = v;
+  }
+  // '3만5천원'은 35000원, '5천원'은 5000원으로 읽는다(김포 제공 판정).
+  re = /(\d+)\s*만\s*(\d+)\s*천\s*원/g;
+  while ((m = re.exec(t)) !== null) {
+    var v3 = Number(m[1]) * 10000 + Number(m[2]) * 1000;
+    if (best === '' || v3 > best) best = v3;
+  }
+  re = /(\d+)\s*천\s*원/g;
+  while ((m = re.exec(t)) !== null) {
+    var v4 = Number(m[1]) * 1000;
+    if (best === '' || v4 > best) best = v4;
   }
   re = /(\d{4,})\s*원/g;
   while ((m = re.exec(t)) !== null) {
@@ -806,7 +832,9 @@ function parserCandidateRatio_(row, col) {
   var applicants = parserCount_(parserRowText_(row, col, '신청자수'));
   var recruit = parserCount_(parserRowText_(row, col, '모집인원'));
   var ratioText = parserRowText_(row, col, '경쟁률');
-  var m = ratioText.match(/([\d,]+(?:\.\d+)?)\s*(?:[:대]|\/\s*1)/) ||
+  // '340/10 34대1'은 34가 경쟁률이다(/10의 /1을 잡으면 340 오판).
+  var m = ratioText.match(/([\d,]+(?:\.\d+)?)\s*(?:[:대]\s*1|대1)/) ||
+    ratioText.match(/([\d,]+(?:\.\d+)?)\s*\/\s*1(?!\d)/) ||
     ratioText.match(/^([\d,]+(?:\.\d+)?)$/);
   var ratio = m ? Number(m[1].replace(/,/g, '')) : '';
   if ((ratio === '' || isNaN(ratio)) && applicants !== '' && recruit) {
@@ -920,6 +948,15 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
   }
 
   var ranges = parserParseTimeRanges_(timeForRanges);
+  if (!ranges.length) {
+    // '평일 18시 이후'처럼 시작만 있는 표기는 그 시각부터로 본다.
+    var sm = timeForRanges.match(/(오전|오후)?\s*(\d{1,2})(?::(\d{2})|시\s*(\d{1,2})?\s*분?)\s*이후/);
+    if (sm) {
+      var sh = Number(sm[2]), smin = Number(sm[3] || sm[4] || 0);
+      if (sm[1] === '오후' && sh < 12) sh += 12;
+      if (sh <= 24 && smin < 60) ranges.push([sh * 60 + smin, 24 * 60]);
+    }
+  }
   if (ranges.length) {
     if (weekendPossible) return { kind: '적합', reason: '주말 가능' };
     var evening = ranges.some(function (r) { return r[1] > 18 * 60; });
@@ -1026,9 +1063,11 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   else expiry = '확인 불가';
   parserForceSet_(row, col, changed, '만료 여부', expiry);
 
+  var reviewRelative = !reviewIso &&
+    /(상시|선정|발표|체험|방문).{0,12}(이내|등록)|일주일|\d+\s*주일?\s*(이내|내)/.test(reviewDate);
   var dateMissing = [];
   if (!applyIso && !alwaysOpen) dateMissing.push('신청 마감 확인 불가');
-  if (!reviewIso) dateMissing.push('리뷰 마감 확인 불가');
+  if (!reviewIso && !reviewRelative) dateMissing.push('리뷰 마감 확인 불가');
   if (applyIso && reviewIso && reviewIso < applyIso) {
     dateMissing.push('리뷰 마감이 신청 마감보다 빠름(확인 필요)');
   }
@@ -1077,7 +1116,7 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   if (parserIsPlaceholder_(parserRowText_(row, col, '제공'))) needs.push('제공');
   if (!hasTime) needs.push('체험시간');
   if (!applyIso && !alwaysOpen) needs.push('신청 마감');
-  if (!reviewIso) needs.push('리뷰 마감');
+  if (!reviewIso && !reviewRelative) needs.push('리뷰 마감');
   if (!hasLink) needs.push('링크');
   if (cr.ratio === '' && cr.applicants === '') needs.push('경쟁률');
   if (check.indexOf('대조 완료') !== 0) needs.push('신청목록 대조');
@@ -1269,7 +1308,7 @@ function parserNormalizeLink_(link) {
   // 추적용 쿼리만 제거하고 의미 있는 쿼리는 순서와 무관하게 비교한다.
   var kept = query.split('&').filter(function (pair) {
     var key = pair.split('=')[0];
-    return pair && !/^(wtu_from|utm_|fbclid|gclid|ref|referer|source)/.test(key);
+    return pair && !/^(?:wtu_from|utm_.*|fbclid|gclid|igshid|_gl|spm|mc_cid|mc_eid|yclid|msclkid|ref|referer|source)$/.test(key);
   }).sort();
   return kept.length ? base + '?' + kept.join('&') : base;
 }
