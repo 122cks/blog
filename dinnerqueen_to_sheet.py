@@ -1091,7 +1091,7 @@ def extract_deadline(text, keywords):
             cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
         elif "신청" in kw or "모집" in kw:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
-        elif "발표" in kw:
+        elif "발표" in kw or "선정일" in kw or "당첨" in kw:
             # 발표일은 단일 날짜다. 뒤 체험/리뷰 기간의 마지막 날짜를
             # 발표일로 오인하지 않게 그 구간 앞에서 끊는다
             # (예: '발표 12.23 체험 12.24~01.05' -> 12/23).
@@ -1121,7 +1121,7 @@ def extract_deadline(text, keywords):
             if not dates or dates[0].start() > 30:
                 continue
             pick = dates[0]
-            if "발표" not in kw and len(dates) >= 2 and re.search(
+            if "발표" not in kw and "선정일" not in kw and "당첨" not in kw and len(dates) >= 2 and re.search(
                     r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
                 pick = dates[-1]
             y = pick.group(1)
@@ -1469,7 +1469,14 @@ def enrich_card_from_detail(c, text):
         "" if c.get("review_end")
         else _review_end_missing_reason(text))
     if not c.get("announce_at"):
-        c["announce_at"] = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
+        c["announce_at"] = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "당첨자 발표", "선정 발표", "결과 발표", "발표일", "선정일", "발표"])
+    # 발표일 빈칸 사유 구분: 상세에 발표 문구 자체가 없는지,
+    # 문구는 있는데 날짜 추출이 실패했는지 나눠 기록한다.
+    c["announce_missing_reason"] = (
+        "" if c.get("announce_at") else
+        "발표일 추출 실패(상세에 발표 문구 있음)"
+        if "발표" in (text or "") or "선정일" in (text or "")
+        else "발표일 미표시(상세에 없음)")
     c["contact"] = c.get("contact") or extract_contact_detail(text)
     c["guide"] = c.get("guide") or extract_guide_detail(text)
     c["keywords"] = c.get("keywords") or extract_keywords_detail(text)
@@ -2109,7 +2116,16 @@ def main():
         if not clean_offer_value(c.get("offer", "")):
             c["offer"] = extract_offer_v2(c.get("text", ""),
                                           c.get("offer", ""))
-    detail_order = _detail_order(ordered, MAX_DETAIL_CALLS)
+    # 신청중인데 발표일이 빈 신청내역 행은 상세 슬롯 1건을 먼저
+    # 예약한다(스킬: 신청중 발표일 빈 행 우선 보완). 후보 상세가
+    # 상한을 전부 가져가면 enrich_applied_items가 매 회차 0슬롯이라
+    # 발표일이 영원히 빈칸으로 남는다(2026-12-24 진단). 총 상한
+    # MAX_DETAIL_CALLS와 간격·실패 시 중단 규칙은 그대로다.
+    _announce_reserve = 1 if any(
+        it.get("link") and str(it.get("status", "")) == "신청중"
+        and not it.get("announceAt") for it in applied_items) else 0
+    detail_order = _detail_order(ordered,
+                                 MAX_DETAIL_CALLS - _announce_reserve)
     detail_calls = 0
     candidate_detail_calls = 0
     for c in detail_order:
@@ -2173,6 +2189,13 @@ def main():
         f"후보 리뷰마감 빈칸 {len(_rev_reasons)}/{len(ordered)}건"
         f"(미표시 {_rev_absent}·추출실패 {_rev_extract_fail}"
         f"·상세미조회 {_rev_no_detail})")
+    _ann_reasons = [c.get("announce_missing_reason", "")
+                    for c in ordered if not c.get("announce_at")]
+    _rev_summary += (
+        f" / 후보 발표일 빈칸 {len(_ann_reasons)}/{len(ordered)}건"
+        f"(미표시 {sum(1 for r in _ann_reasons if '미표시' in r)}"
+        f"·추출실패 {sum(1 for r in _ann_reasons if '추출 실패' in r)}"
+        f"·상세미조회 {sum(1 for r in _ann_reasons if not r)})")
     send_webhook(session, applied_items, candidate_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,

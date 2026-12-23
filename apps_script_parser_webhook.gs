@@ -247,6 +247,15 @@ function handleParserPayload_(data) {
       runStage_('신청 표시', function () {
         result.appliedMarked = markParserApplied_(ss, data);
       });
+    }
+    if (hasApplied || (hasCandidates && data.candidateItems.length)) {
+      // 신청 목록 대조가 불가한 회차(appliedItems 빈 배열)에도 후보
+      // 상세에서 뽑은 발표일·마감일 등은 기존 신청내역 행의 빈칸을
+      // 채워야 한다(2026-12-24 체험인 크림빔·디너의여왕 잉디저트
+      // 신청중 발표일 사흘째 빈칸). fillParserAppliedBlanks_는
+      // ID·링크 키로 같은 캠페인 행만 찾아 빈칸·자리표시만 채우고
+      // 기존 값을 덮지 않으며, '신청함' 표시는 위 hasApplied
+      // 게이트 그대로라 후보만으로 신청 상태를 만들지 않는다.
       runStage_('신청내역 빈칸 채움', function () {
         result.appliedBlanksFilled = fillParserAppliedBlanks_(ss, data);
       });

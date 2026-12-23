@@ -1114,7 +1114,7 @@ def extract_deadline(text, keywords):
             cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
         elif "신청" in kw or "모집" in kw:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
-        elif "발표" in kw:
+        elif "발표" in kw or "선정일" in kw or "당첨" in kw:
             # 발표일은 단일 날짜다. 뒤 체험/리뷰 기간의 마지막 날짜를
             # 발표일로 오인하지 않게 그 구간 앞에서 끊는다
             # (예: '발표 12.23 체험 12.24~01.05' -> 12/23).
@@ -1144,7 +1144,7 @@ def extract_deadline(text, keywords):
             if not dates or dates[0].start() > 30:
                 continue
             pick = dates[0]
-            if "발표" not in kw and len(dates) >= 2 and re.search(
+            if "발표" not in kw and "선정일" not in kw and "당첨" not in kw and len(dates) >= 2 and re.search(
                     r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
                 pick = dates[-1]
             y = pick.group(1)
@@ -1884,7 +1884,15 @@ def main():
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
     ordered = sorted(candidates.values(), key=_main_detail_priority)
     detail_calls = 0
-    candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
+    # 신청중인데 발표일이 빈 신청내역 행은 상세 슬롯 1건을 먼저
+    # 예약한다(스킬: 신청중 발표일 빈 행 우선 보완). 후보 상세가
+    # 상한을 전부 가져가면 enrich_applied_items가 매 회차 0슬롯이라
+    # 발표일이 영원히 빈칸으로 남는다(2026-12-24 진단). 총 상한
+    # MAX_DETAIL_CALLS와 간격·실패 시 중단 규칙은 그대로다.
+    _announce_reserve = 1 if any(
+        it.get("link") and str(it.get("status", "")) == "신청중"
+        and not it.get("announceAt") for it in applied_items) else 0
+    candidate_detail_cap = MAX_DETAIL_CALLS - _announce_reserve
     for c in ordered:
         if detail_calls >= candidate_detail_cap or STOP:
             break
@@ -1919,9 +1927,19 @@ def main():
             or c.get("review_end")
             or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"]))
         c["announce_at"] = c.get("announce_at") or extract_json_deadline(
-            detail_obj, ("announce", "selectiondate", "resultdate",
-                         "winnerdate", "publishdate")) or extract_deadline(
-            text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
+            detail_obj, ("announce", "announcement", "selectiondate",
+                         "selecteddate", "resultdate", "winnerdate",
+                         "publishdate")) or extract_deadline(
+            text, ["리뷰어 발표", "선정자 발표", "당첨자 발표", "선정 발표",
+                   "결과 발표", "발표일", "선정일", "발표"])
+        c["_detail_checked"] = True
+        # 발표일 빈칸 사유 구분: 상세에 발표 문구 자체가 없는지,
+        # 문구는 있는데 날짜 추출이 실패했는지 나눠 기록한다.
+        c["announce_missing_reason"] = (
+            "" if c.get("announce_at") else
+            "발표일 추출 실패(상세에 발표 문구 있음)"
+            if "발표" in text or "선정일" in text
+            else "발표일 미표시(상세에 없음)")
         for _k, _v in sheet_fill_fields_from_obj(
                 detail_obj, c.get("name", "")).items():
             c[_k] = c.get(_k) or _v
@@ -1960,13 +1978,22 @@ def main():
             review_end=c.get("review_deadline", "") or c.get("review_end", ""),
             applied_checked=applied_verified)
         for c in ordered]
+    _ann_reasons = [c.get("announce_missing_reason", "")
+                    for c in ordered if not c.get("announce_at")]
+    _ann_summary = (
+        f"후보 발표일 빈칸 {len(_ann_reasons)}/{len(ordered)}건"
+        f"(미표시 {sum(1 for r in _ann_reasons if '미표시' in r)}"
+        f"·추출실패 {sum(1 for r in _ann_reasons if '추출 실패' in r)}"
+        f"·상세미조회 {sum(1 for r in _ann_reasons if not r)})")
     metric_items = fetch_profile_metric(session, now) if not STOP else []
     send_webhook(session, applied_items, candidate_items,
                  status=None if applied_verified else "applied_unverified",
-                 reason=_applied_status_reason(status_counts, applied_items) if applied_verified else
+                 reason=(_applied_status_reason(status_counts, applied_items)
+                         + " / " + _ann_summary) if applied_verified else
                  "신청 목록 근거 확인 불가: 실제 0건인지 렌더링 누락인지 "
                  "구분 불가, 신청목록 확인불가: " + "; ".join(applied_diag)
-                 + _applied_unverified_hint(applied_diag_info),
+                 + _applied_unverified_hint(applied_diag_info)
+                 + " / " + _ann_summary,
                  metric_items=metric_items,
                  removed_applied_ids=removed_applied_ids,
                  applied_checked=applied_checked,
