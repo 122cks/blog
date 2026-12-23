@@ -2113,11 +2113,13 @@ def main():
           flush=True)
     for c in ordered:
         if not c.get("apply_end"):
-            c["apply_end"] = extract_deadline(
+            c["apply_end"] = (extract_deadline(
                 c["text"], ["신청 마감", "모집 마감", "마감"])
+                or extract_dday_deadline(c["text"]))
         if not c.get("review_end"):
-            c["review_end"] = extract_deadline(
+            c["review_end"] = (extract_deadline(
                 c["text"], ["리뷰 마감", "후기 마감"])
+                or _relative_review_deadline(c["text"]))
         if c.get("review_end"):
             c["review_end_missing_reason"] = ""
         elif not c.get("review_end_missing_reason"):

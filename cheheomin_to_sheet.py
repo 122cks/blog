@@ -1944,6 +1944,15 @@ def main():
             session, applied_items, detail_calls, fetch, clean,
             MAX_DETAIL_CALLS)
     applied_verified = applied_checked
+    # 상세 상한으로 못 연 후보도 카드 텍스트에서 마감 보완(추가 요청 없음)
+    for c in ordered:
+        _card_text = c.get("text", "")
+        if not c.get("apply_end"):
+            c["apply_end"] = extract_deadline(
+                _card_text, ["신청 마감", "모집 마감", "마감"])
+        if not (c.get("review_deadline") or c.get("review_end")):
+            c["review_deadline"] = extract_deadline(
+                _card_text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("experience_time", ""),

@@ -1704,6 +1704,16 @@ def main():
         detail_calls = enrich_applied_items(
             session, applied_items, detail_calls, fetch, clean,
             MAX_DETAIL_CALLS)
+    # 상세 상한으로 못 연 후보도 카드 텍스트에서 마감·시간 보완
+    # (추가 요청 없음, 2026-12-23: 신청마감 빈칸 54/149·리뷰마감 83/149)
+    for c in ordered:
+        _card_text = c.get("text", "")
+        if not c.get("apply_end"):
+            c["apply_end"] = (extract_deadline(_card_text, ["신청 마감", "모집 마감", "마감"]))
+        if not c.get("review_end"):
+            c["review_end"] = (extract_deadline(_card_text, ["리뷰 마감", "후기 마감"]))
+        if not c.get("experience_time"):
+            c["experience_time"] = extract_experience_time(_card_text)
     candidate_items = [
         candidate_item(c, possible_time=c.get("experience_time", ""),
                        apply_end=c.get("apply_end", ""),

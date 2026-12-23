@@ -1804,12 +1804,17 @@ def main():
             extract_period_end(text, ["신청기간", "모집 및 선정 기간",
                                       "모집기간", "신청 기간",
                                       "리뷰어 신청기간", "캠페인 신청기간"])
-            or extract_deadline(text, ["신청 마감", "모집 마감", "마감"]))
+            or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
+            or extract_dday_deadline(text)
+            or extract_deadline(c.get("text", ""),
+                                ["신청 마감", "모집 마감", "마감"])
+            or extract_dday_deadline(c.get("text", "")))
         c["review_end"] = (
             extract_period_end(text, ["리뷰 등록기간", "리뷰등록 기간",
                                       "콘텐츠 등록기간", "리뷰 기간",
                                       "리뷰 등록", "리뷰 마감"])
-            or extract_deadline(text, ["리뷰 마감", "후기 마감"]))
+            or extract_deadline(text, ["리뷰 마감", "후기 마감"])
+            or _relative_review_deadline(text))
         _a, _r = c["applicants"] or 0, c["recruit"] or 0
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {_a}명·모집 {_r}명 "
@@ -1824,6 +1829,18 @@ def main():
         detail_calls = enrich_applied_items(
             session, applied_items, detail_calls, fetch, clean,
             MAX_DETAIL_CALLS)
+    # 상세 상한으로 못 연 후보도 카드 텍스트에서 마감·시간 보완
+    # (추가 요청 없음, 2026-12-23: 신청마감 빈칸 54/149·리뷰마감 83/149)
+    for c in ordered:
+        _card_text = c.get("text", "")
+        if not c.get("apply_end"):
+            c["apply_end"] = (extract_deadline(_card_text, ["신청 마감", "모집 마감", "마감"])
+                or extract_dday_deadline(_card_text))
+        if not c.get("review_end"):
+            c["review_end"] = (extract_deadline(_card_text, ["리뷰 마감", "후기 마감"])
+                or _relative_review_deadline(_card_text))
+        if not c.get("experience_time"):
+            c["experience_time"] = extract_experience_time(_card_text)
     candidate_items = [
         candidate_item(c, possible_time=c.get("experience_time", ""),
                        apply_end=c.get("apply_end", ""),
