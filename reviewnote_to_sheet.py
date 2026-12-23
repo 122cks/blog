@@ -127,6 +127,60 @@ try:
 except ValueError:
     DEFAULT_MAX_DETAIL_CALLS = 5
 DETAIL_REQUEST_DELAY = 10.0
+# 상세 슬롯 배분(2026-12-24 사용자 승인): 총 상한 5건 불변,
+# 선정·신청 보완 3건 + 후보 상세 2건 예약. 선정·신청 보완이
+# 3건 미만이면 남은 슬롯은 후보가 쓴다(후보 상한은 총 상한까지).
+# 후보 리뷰마감이 17/17 빈칸인데 선정·신청이 슬롯을 다 써 후보
+# 상세 보완이 매 회차 0건이던 문제의 대책이다.
+CANDIDATE_DETAIL_RESERVED = 2
+
+
+def detail_slot_budgets(cap):
+    """(선정·신청 예산, 후보 예약) 반환. 총 상한 cap은 늘리지 않는다."""
+    cap = max(0, int(cap or 0))
+    reserved = min(CANDIDATE_DETAIL_RESERVED, cap)
+    return max(0, cap - reserved), reserved
+
+
+class DetailSlotBudget:
+    """상세 슬롯 배분 판정(합성 테스트 대상).
+
+    phase='applied'(선정·신청)는 applied_budget까지만 새 상세를
+    열고, phase='candidate'는 총 상한 cap까지 연다. 캐시 히트는
+    슬롯을 쓰지 않는다. 예산 초과로 못 연 선정·신청 건은
+    deferred에 모아 조회 기록에 남긴다.
+    """
+
+    def __init__(self, cap):
+        self.cap = max(0, int(cap or 0))
+        self.applied_budget, self.candidate_reserved = \
+            detail_slot_budgets(self.cap)
+        self.used = 0
+        self.applied_used = 0
+        self.candidate_used = 0
+        self.deferred_applied = []
+
+    def allow(self, phase, cid, cached=False):
+        if cached:
+            return True
+        if self.used >= self.cap:
+            if phase != "candidate" and cid not in self.deferred_applied:
+                self.deferred_applied.append(cid)
+            return False
+        if phase != "candidate" and self.used >= self.applied_budget:
+            if cid not in self.deferred_applied:
+                self.deferred_applied.append(cid)
+            return False
+        return True
+
+    def record_use(self, phase):
+        self.used += 1
+        if phase == "candidate":
+            self.candidate_used += 1
+        else:
+            self.applied_used += 1
+
+
 # 실패하면 그 회차의 리뷰노트 요청을 전부 멈춘다. 실패한 요청을 반복하지 않는다.
 STOP_REQUESTS = False
 
@@ -2426,17 +2480,24 @@ def main():
     detail_cache = {}
     detail_calls = 0
     rate_limited = False
+    # 선정·신청 3건 + 후보 예약 2건(총 5건 불변). 선정·신청이
+    # 3건 미만이면 후보가 남은 슬롯을 전부 쓸 수 있다.
+    detail_budget = DetailSlotBudget(DEFAULT_MAX_DETAIL_CALLS)
 
-    def get_detail(cid):
+    def get_detail(cid, phase="applied"):
         nonlocal detail_calls, rate_limited
         if not cid or DEFAULT_MAX_DETAIL_CALLS <= 0:
             return {}
         if cid in detail_cache:
             return detail_cache[cid]
-        if rate_limited or detail_calls >= DEFAULT_MAX_DETAIL_CALLS:
+        if rate_limited:
+            return {}
+        if not detail_budget.allow(phase, cid):
+            # 후보 예약 슬롯을 선정·신청 보완이 가져가지 않는다.
             return {}
 
         detail_calls += 1
+        detail_budget.record_use(phase)
         detail_obj, st = fetch_campaign_detail_once(session, cid)
         if st != "200":
             rate_limited = True
@@ -2677,11 +2738,10 @@ def main():
         applied_id_set = {str(c.get("id")) for c in merged_campaigns if c.get("id")}
         candidate_items = fetch_candidates(session, applied_id_set)
 
-    # 남은 상세 슬롯(상한 DEFAULT_MAX_DETAIL_CALLS 그대로, 추가 상한
-    # 없음)으로 후보 빈칸을 보완한다. 리뷰마감 빈칸 가중치를 올린
-    # _main_detail_priority 순이라 리뷰마감 빈칸 본 후보부터 연다.
-    # 선정·신청 보완이 슬롯을 다 쓴 회차는 후보 상세를 열지 않고
-    # 빈칸 건수만 조회 기록에 남긴다(재시도 없음).
+    # 후보 예약 슬롯 2건(선정·신청 보완이 3건 미만이면 그만큼
+    # 더, 총 상한 DEFAULT_MAX_DETAIL_CALLS 그대로)으로 후보 빈칸을
+    # 보완한다. 리뷰마감 빈칸 가중치를 올린 _main_detail_priority
+    # 순이라 리뷰마감 빈칸 본 후보부터 연다.
     if candidate_items and not STOP_REQUESTS and not rate_limited:
         for it in sorted(candidate_items, key=_main_detail_priority):
             if detail_calls >= DEFAULT_MAX_DETAIL_CALLS or rate_limited:
@@ -2693,7 +2753,7 @@ def main():
                     and it.get("businessGuide")):
                 continue
             _before = detail_calls
-            detail = get_detail(it.get("campaignId"))
+            detail = get_detail(it.get("campaignId"), phase="candidate")
             if detail_calls > _before:
                 candidate_detail_calls += 1
             if not detail:
@@ -2776,7 +2836,12 @@ def main():
         reason="; ".join(warning_reasons + [
             f"후보 리뷰마감 빈칸 {candidate_review_missing}/"
             f"{len(candidate_items)}건"
-            f"(후보 상세 보완 {candidate_detail_calls}건)",
+            f"(후보 상세 보완 {candidate_detail_calls}건, "
+            f"상세 배분 선정·신청 {detail_budget.applied_used}/"
+            f"{detail_budget.applied_budget}·후보 "
+            f"{detail_budget.candidate_used}건"
+            f"(예약 {detail_budget.candidate_reserved}건)·"
+            f"선정·신청 보완 연기 {len(detail_budget.deferred_applied)}건)",
             "후보 두 번째 페이지 page="
             f"{CANDIDATE_COVERAGE.get('candidateSecondPage', 6)}",
             _applied_status_reason(status_counts, applied_items)]),
@@ -2784,6 +2849,12 @@ def main():
         applied_checked=applied_checked,
         counts={"detailCalls": detail_calls,
                 "candidateDetailCalls": candidate_detail_calls,
+                "appliedDetailCalls": detail_budget.applied_used,
+                "appliedDetailBudget": detail_budget.applied_budget,
+                "candidateDetailReserved":
+                    detail_budget.candidate_reserved,
+                "appliedDetailDeferred":
+                    len(detail_budget.deferred_applied),
                 "candidateReviewEndMissing": candidate_review_missing,
                 "selected": len(items),
                 "removed": len(removed_applied_ids),

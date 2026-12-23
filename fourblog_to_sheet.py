@@ -19,6 +19,19 @@ Cookie 헤더로만 사용한다. 값은 코드·로그에 남기지 않는다.
   수동 검증은 FOURBLOG_FORCE_RUN=1. 후보는 candidateItems, 실행 상태는
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함).
 - 인증 만료·실패·제한 신호 시 그 회차 중단, 재시도 없음.
+- 403 쿨다운(2026-12-24 사용자 승인): 파서는 시트를 직접 읽을 수
+  없어, 포블로그 접속 전에 웹훅에 stateQuery를 보내 '조회 기록'의
+  최근 포블로그 행으로 판정한 쿨다운 결정을 받아온다. 본문분류
+  진단(34129f4) 이후 403이 처음이면 다음 1회차 접속 없이 건너뛰고
+  그다음 회차 1회 확인한다. 확인에서도 403이면(연속 2회 징조)
+  제외 검토 대상으로 기록하고 3회차 건너뛴 뒤 1회 확인, 그래도
+  403이면(연속 3회 이상) 7회차 건너뛴 뒤 1회 확인을 반복한다.
+  확인에서 정상 응답이면 쿨다운이 풀려 다음 회차부터 정상 복귀한다.
+  건너뛴 회차는 parseStatus status=cooldown_skip으로 조회 기록에
+  남긴다. 수동 강제 실행(FOURBLOG_FORCE_RUN=1)은 쿨다운을 건너뛰고
+  1회 확인한다(사용자 검증용). 웹훅이 아직 쿨다운 판정을 모르면
+  (앱스크립트 미재배포) 결정 없음으로 보고 이번 회차 1회만 확인하며
+  그 사실을 로그와 중단 사유에 남긴다.
 """
 import html
 import json as _json
@@ -81,6 +94,10 @@ PLATFORM_NAME = "포블로그"
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
+# 쿨다운 상태 조회 결과: 지금까지의 연속 403(본문분류 진단 이후)
+# 횟수와 판정 출처. 이번 회차 확인이 또 403이면 streak+1이 된다.
+COOLDOWN_STREAK = 0
+COOLDOWN_STATE_KNOWN = False
 
 
 # --- improve5 공통 견고성 헬퍼 (2026-12-20) ---
@@ -484,6 +501,118 @@ def _merge_cards(old, new):
 
 
 
+def cooldown_skip_rounds(streak):
+    """연속 403 징조 횟수별 쿨다운 스킵 회차 수.
+
+    1회: 다음 1회차 스킵 후 1회 확인(기존 규칙).
+    2회: 제외 검토 대상, 3회차 스킵 후 1회 확인.
+    3회 이상: 제외 검토 대상, 7회차 스킵 후 1회 확인 반복.
+    웹훅(apps_script_parser_webhook.gs)의 같은 규칙과 맞춘다.
+    """
+    streak = int(streak or 0)
+    if streak <= 1:
+        return 1
+    if streak == 2:
+        return 3
+    return 7
+
+
+_COOLDOWN_MARKER_RE = re.compile(
+    r"FOURBLOG_COOLDOWN:(run|skip)"
+    r"(?::streak=(\d+))?(?::skip=(\d+)/(\d+))?")
+
+
+def parse_cooldown_decision(payload):
+    """웹훅 응답에서 쿨다운 결정을 뽑는다(없으면 None).
+
+    앱스크립트 doPost가 parserResult 필드를 골라 복사하는 구조라
+    결정은 metricChanges 문자열 마커와 cooldownDecision 객체 두
+    곳에 실려 온다. 응답 JSON 전체를 문자열로 훑어 마커를 찾으면
+    어느 쪽이 복사돼도 판정할 수 있다.
+    """
+    if payload is None:
+        return None
+    text = payload if isinstance(payload, str) else _json.dumps(
+        payload, ensure_ascii=False)
+    m = _COOLDOWN_MARKER_RE.search(text)
+    if not m:
+        return None
+    return {
+        "action": m.group(1),
+        "streak": int(m.group(2) or 0),
+        "skipIndex": int(m.group(3) or 0),
+        "skipTotal": int(m.group(4) or 0),
+    }
+
+
+def query_cooldown_decision():
+    """포블로그 접속 전에 웹훅으로 쿨다운 결정을 조회한다.
+
+    시트 '조회 기록'은 웹훅(앱스크립트)만 읽을 수 있어 stateQuery
+    payload를 보내고 결정 마커를 받아온다. 조회 자체는 포블로그
+    접속이 아니며 조회 기록 행도 만들지 않는다. 실패·미반영이면
+    None을 돌려 이번 회차 1회 확인으로 진행한다(기존 동작 유지).
+    """
+    if not WEBHOOK_URL.lower().startswith("https://"):
+        return None
+    try:
+        res = requests.post(
+            WEBHOOK_URL,
+            json={"stateQuery": {"platform": PLATFORM_NAME,
+                                 "kind": "cooldown403"}},
+            timeout=30)
+        res.raise_for_status()
+        return parse_cooldown_decision(res.text)
+    except Exception as exc:
+        print(f"쿨다운 상태 조회 실패({type(exc).__name__}) -> "
+              "이번 회차 1회 확인으로 진행", flush=True)
+        return None
+
+
+def cooldown_gate():
+    """쿨다운 스킵 회차면 기록을 남기고 True, 확인 회차면 False.
+
+    강제 실행은 사용자 검증이므로 쿨다운을 건너뛰고 확인한다.
+    """
+    global COOLDOWN_STREAK, COOLDOWN_STATE_KNOWN
+    COOLDOWN_STREAK, COOLDOWN_STATE_KNOWN = 0, False
+    if os.environ.get("FOURBLOG_FORCE_RUN", "").strip() == "1":
+        print("강제 실행 -> 쿨다운 건너뛰고 1회 확인", flush=True)
+        return False
+    decision = query_cooldown_decision()
+    if decision is None:
+        print("쿨다운 결정 없음(웹훅 미반영 추정) -> 이번 회차 "
+              "1회 확인(본문분류 진단)", flush=True)
+        return False
+    COOLDOWN_STATE_KNOWN = True
+    COOLDOWN_STREAK = decision["streak"]
+    if decision["action"] != "skip":
+        if COOLDOWN_STREAK:
+            print(f"쿨다운 후 1회 확인 회차(연속 403 "
+                  f"{COOLDOWN_STREAK}회, 정상 응답이면 쿨다운 해제)",
+                  flush=True)
+        return False
+    skip_index = decision["skipIndex"] or 1
+    skip_total = decision["skipTotal"] or cooldown_skip_rounds(
+        COOLDOWN_STREAK)
+    remaining = max(0, skip_total - skip_index)
+    reason = (
+        f"포블로그 403 쿨다운 스킵 {skip_index}/{skip_total}회차"
+        f"(연속 403 {COOLDOWN_STREAK}회"
+        + (", 제외 검토 대상" if COOLDOWN_STREAK >= 2 else "")
+        + f", 포블로그 접속 없음, 다음 확인까지 "
+          f"{remaining + 1}회차 뒤 1회 확인)")
+    print(reason, flush=True)
+    send_webhook(requests.Session(), [], [],
+                 status="cooldown_skip", reason=reason,
+                 counts={"detailCalls": 0,
+                         "cooldownStreak": COOLDOWN_STREAK,
+                         "cooldownSkipIndex": skip_index,
+                         "cooldownSkipTotal": skip_total,
+                         "appliedChecked": 0})
+    return True
+
+
 def mark_stop(kind, reason):
     """첫 중단 사유만 parseStatus용으로 남긴다(비밀값 금지)."""
     global STOP, STOP_KIND, STOP_REASON
@@ -501,10 +630,22 @@ def parse_status_payload(status=None, reason="", counts=None):
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
     _reason = reason or STOP_REASON
-    if status in ("restricted", "timeout") and "다음" not in _reason:
-        # 403·타임아웃은 재시도하지 않고 다음 정기 회차에 1회만
-        # 확인한다(쿨다운). 조회 기록만 봐도 알 수 있게 사유에 남긴다.
-        _reason = f"{_reason} (재시도 없음, 다음 정기 회차 1회 확인)"
+    if status in ("restricted", "timeout") and "쿨다운" not in _reason:
+        # 403·타임아웃은 재시도하지 않는다. 쿨다운 규칙(다음 회차
+        # 스킵 후 1회 확인, 연속 징조 시 스킵 연장·제외 검토)을
+        # 조회 기록만 봐도 알 수 있게 사유에 남긴다.
+        if COOLDOWN_STATE_KNOWN:
+            _streak = COOLDOWN_STREAK + 1
+            _skip = cooldown_skip_rounds(_streak)
+            _review = ", 제외 검토 대상" if _streak >= 2 else ""
+            _reason = (f"{_reason} (재시도 없음, 연속 징조 {_streak}회"
+                       f"{_review}, 다음 {_skip}회차 쿨다운 스킵 후 "
+                       f"그다음 회차 1회 확인)")
+        else:
+            # 웹훅 미재배포·강제 실행이라 연속 횟수를 단정하지 않는다.
+            _reason = (f"{_reason} (재시도 없음, 쿨다운 상태 미확인"
+                       f"(웹훅 미반영 또는 강제 실행), 다음 회차 "
+                       f"쿨다운 판정 후 스킵/1회 확인)")
     return {
         "platform": PLATFORM_NAME,
         "status": status,
@@ -2040,6 +2181,10 @@ def main():
         return
     if not WEBHOOK_URL:
         print("APPS_SCRIPT_WEBHOOK_URL이 설정되지 않아 건너뜁니다.", flush=True)
+        return
+    # 403 쿨다운: 포블로그에 접속하기 전에 조회 기록 기반 판정을
+    # 받아 스킵 회차면 접속 없이 기록만 남긴다.
+    if cooldown_gate():
         return
     if not AUTH_RAW:
         print("FOURBLOG_AUTH가 설정되지 않아 건너뜁니다.", flush=True)

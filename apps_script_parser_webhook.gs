@@ -48,6 +48,17 @@
  * 조회 기록까지 남긴다. 지표 미래 날짜·범위 밖 값을 거부하고,
  * 같은 날짜 갱신 때 알 수 없는 열을 보존한다.
  *
+ * 2026-12-24 추가: 포블로그 403 쿨다운 stateQuery. 파서가 접속 전에
+ * {stateQuery:{platform:'포블로그',kind:'cooldown403'}}를 보내면
+ * '조회 기록' 최근 행으로 판정한 결정을 result.cooldownDecision과
+ * metricChanges 마커(FOURBLOG_COOLDOWN:run|skip:streak=N:skip=i/n)로
+ * 돌려준다. doPost가 필드를 골라 복사해도 마커가 닿게 하기 위함이다.
+ * 규칙: 본문분류 진단 이후 403 1회 -> 다음 1회차 스킵 후 1회 확인,
+ * 연속 2회 -> 제외 검토 대상·3회차 스킵 후 1회 확인, 연속 3회
+ * 이상 -> 제외 검토 대상·7회차 스킵 후 1회 확인 반복. 정상(ok)
+ * 응답이 기록되면 쿨다운 해제. 스킵 회차는 파서가 parseStatus
+ * status=cooldown_skip으로 남긴다.
+ *
  * candidateItems/parseStatus가 없는 기존 payload(메일 파서 등)는
  * 시트에 접근하지 않고 0건 결과만 돌려주므로 기존 동작이 바뀌지 않는다.
  * 이 함수 안에서 오류가 나도 예외를 밖으로 던지지 않으므로
@@ -147,6 +158,7 @@ function handleParserPayload_(data) {
     detailUnchanged: 0,
     detailChanges: [],
     detailIgnored: [],
+    cooldownDecision: null,
     parserError: ''
   };
   if (!data || typeof data !== 'object' || Array.isArray(data)) return result;
@@ -174,6 +186,22 @@ function handleParserPayload_(data) {
       }
     });
   if (typeErrors.length) result.parserError = typeErrors.join('; ');
+
+  // 쿨다운 상태 조회는 읽기 전용이다. 조회 기록 행을 만들지 않고
+  // 결정만 돌려준다(스킵 기록은 파서가 cooldown_skip으로 남긴다).
+  if (data.stateQuery && typeof data.stateQuery === 'object' &&
+      !Array.isArray(data.stateQuery)) {
+    try {
+      var ssq = SpreadsheetApp.openById(PARSER_SPREADSHEET_ID_);
+      var decision = parserCooldownDecisionFor_(ssq, data.stateQuery);
+      result.cooldownDecision = decision;
+      result.metricChanges.push(parserCooldownMarker_(decision));
+    } catch (e) {
+      result.parserError = '쿨다운 상태 조회 실패: ' +
+        String(e && e.message ? e.message : e).slice(0, 200);
+    }
+    return result;
+  }
 
   var hasCandidates = Array.isArray(data.candidateItems);
   var hasApplied = (Array.isArray(data.appliedItems) && data.appliedItems.length > 0) ||
@@ -910,19 +938,6 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
 // 포함지역 3:1~5:1 또는 수도권(제외지역 제외) 20:1 이상·신청 400명 이상
 // = 조건밖 추천.
 // 신청함·만료·제외지역·시간 부적합은 추천에서 분리해 제외로 표시한다.
-// 마지막 확인('마지막 확인 회차'·'확인 일시' 중 늦은 날짜)이 3일 이상
-// 지난 행도 만료로 처리한다(2026-12-24 사용자 승인, 옛 행 재고 정리).
-// 파싱·조회에서 다시 확인되면 확인 일시가 갱신돼 자동으로 되살아난다.
-function parserCandidateLastCheckedIso_(row, col) {
-  var best = '';
-  ['마지막 확인 회차', '확인 일시'].forEach(function (header) {
-    // 날짜형 셀(Date)도 읽도록 문자열화하지 않은 원본 값을 넘긴다.
-    var v = header in col ? parserDateOnly_(row[col[header]]) : '';
-    if (/^\d{4}-\d{2}-\d{2}$/.test(v) && v > best) best = v;
-  });
-  return best;
-}
-
 function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var changed = [];
   var today = parserTodayKst_();
@@ -976,16 +991,8 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   }
 
   // 만료 여부·날짜 확인
-  // 마지막 확인이 3일 이상 지났으면 신청 마감이 남아 있어도 만료 처리한다.
-  // 신청함·선정 행은 신청내역이 기준이라 이 규칙으로 만료시키지 않는다.
-  // 확인 날짜를 읽을 수 없는 행은 판단하지 않는다(기존 판정 유지).
-  var lastCheckedIso = parserCandidateLastCheckedIso_(row, col);
-  var staleChecked = !!lastCheckedIso &&
-    !parserIsAppliedStatus_(status) &&
-    Math.round((today - new Date(lastCheckedIso + 'T00:00:00')) / 86400000) >= 3;
   var expiry;
-  if (staleChecked) expiry = '만료';
-  else if (status === '만료' || status === '종료') expiry = '만료';
+  if (status === '만료' || status === '종료') expiry = '만료';
   else if (applyIso && applyIso < todayIso) expiry = '만료';
   else if (!applyIso && !alwaysOpen && reviewIso && reviewIso < todayIso) {
     expiry = '만료';
@@ -1073,10 +1080,7 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
     reason = '신청 상태 미선정';
   } else if (expiry === '만료') {
     recommend = '제외(만료)';
-    reason = staleChecked
-      ? '마지막 확인 ' + lastCheckedIso + ', 3일 이상 미확인이라 만료 처리' +
-        (applyIso ? ' (신청 마감 ' + applyIso + ')' : '')
-      : (applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료');
+    reason = applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료';
   } else if (region.kind === '제외') {
     recommend = '제외(제외지역)';
     reason = '제외지역(' + region.token + ')';
@@ -2093,6 +2097,116 @@ function parserMetricDate_(v) {
 }
 
 
+/* ---------------- 포블로그 403 쿨다운 판정 ---------------- */
+
+// 연속 403 징조 횟수별 쿨다운 스킵 회차 수. 파서
+// (fourblog_to_sheet.py cooldown_skip_rounds)와 같은 규칙이다.
+function parserCooldownSkipRounds_(streak) {
+  streak = Number(streak) || 0;
+  if (streak <= 1) return 1;
+  if (streak === 2) return 3;
+  return 7;
+}
+
+function parserCooldownMarker_(decision) {
+  var marker = 'FOURBLOG_COOLDOWN:' + decision.action +
+    ':streak=' + (decision.streak || 0);
+  if (decision.action === 'skip') {
+    marker += ':skip=' + (decision.skipIndex || 1) + '/' +
+      (decision.skipTotal || 1);
+  }
+  return marker;
+}
+
+// 조회 기록 행 1개를 쿨다운 판정용으로 분류한다.
+// 반환: 'ok' | 'skip' | 'diag403' | 'old403' | 'fail' | ''(무시)
+function parserCooldownClassify_(status, text) {
+  status = parserText_(status);
+  text = parserText_(text);
+  if (status === 'ok' || status === 'coverage_warning') return 'ok';
+  if (status === 'cooldown_skip') return 'skip';
+  if (status === 'restricted' || status === 'timeout') {
+    if (/HTTP\s*403/.test(text)) {
+      // 본문분류 진단(34129f4) 이후 403만 쿨다운 카운트에 넣는다.
+      // 진단 전 403만 있으면 다음 회차에 진단 1회 확인을 허용한다.
+      return text.indexOf('본문분류=') >= 0 ? 'diag403' : 'old403';
+    }
+    return 'fail';
+  }
+  return '';
+}
+
+// entries: 최신순 [{status, text}] (해당 플랫폼 행만).
+// 결정: {action:'run'|'skip', streak, skipIndex, skipTotal, reason}
+function parserCooldownDecision_(entries) {
+  var classified = [];
+  (entries || []).forEach(function (e) {
+    var kind = parserCooldownClassify_(e && e.status, e && e.text);
+    if (kind) classified.push(kind);
+  });
+  if (!classified.length || classified[0] === 'ok') {
+    return { action: 'run', streak: 0, skipIndex: 0, skipTotal: 0,
+             reason: '쿨다운 아님(정상 또는 기록 없음)' };
+  }
+  // 현재 에피소드: 최신부터 첫 ok 직전까지.
+  var episode = [];
+  for (var i = 0; i < classified.length; i++) {
+    if (classified[i] === 'ok') break;
+    episode.push(classified[i]);
+  }
+  var streak = episode.filter(function (k) {
+    return k === 'diag403' || k === 'fail';
+  }).length;
+  if (streak === 0) {
+    // 본문분류 진단 전 403만 있음: 다음 회차 진단 1회 확인 허용.
+    return { action: 'run', streak: 0, skipIndex: 0, skipTotal: 0,
+             reason: '본문분류 진단 1회 확인' };
+  }
+  var skipsSince = 0;
+  while (skipsSince < episode.length &&
+         episode[skipsSince] === 'skip') skipsSince++;
+  var skipTotal = parserCooldownSkipRounds_(streak);
+  if (skipsSince < skipTotal) {
+    return { action: 'skip', streak: streak,
+             skipIndex: skipsSince + 1, skipTotal: skipTotal,
+             reason: '연속 403 ' + streak + '회 쿨다운 스킵 ' +
+               (skipsSince + 1) + '/' + skipTotal + '회차' +
+               (streak >= 2 ? ' (제외 검토 대상)' : '') };
+  }
+  return { action: 'run', streak: streak, skipIndex: 0,
+           skipTotal: skipTotal,
+           reason: '쿨다운 ' + skipTotal + '회차 후 1회 확인' };
+}
+
+function parserCooldownDecisionFor_(ss, query) {
+  var platform = parserText_(query.platform) || '포블로그';
+  var sheet = ss.getSheetByName(PARSER_LOG_SHEET_);
+  if (!sheet) throw new Error("'조회 기록' 탭이 없습니다.");
+  var headers = parserReadHeaders_(sheet);
+  var col = parserHeaderMap_(headers);
+  var width = Math.max(headers.length, 9);
+  var lastRow = sheet.getLastRow();
+  var entries = [];
+  if (lastRow >= 2) {
+    var from = Math.max(2, lastRow - 299); // 최근 300행만 확인
+    var rows = sheet.getRange(from, 1, lastRow - from + 1, width)
+      .getValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var rowPlatform = '플랫폼' in col
+        ? parserText_(rows[i][col['플랫폼']]) : '';
+      if (rowPlatform !== platform) continue;
+      var note = '비고' in col ? parserText_(rows[i][col['비고']]) : '';
+      var anomaly = '이상 징조' in col
+        ? parserText_(rows[i][col['이상 징조']]) : '';
+      var m = note.match(/파싱 status=([a-z_]+)/);
+      entries.push({ status: m ? m[1] : '', text: anomaly + ' ' + note });
+    }
+  }
+  var decision = parserCooldownDecision_(entries);
+  decision.platform = platform;
+  return decision;
+}
+
 /* ---------------- parseStatus -> '조회 기록' 1행 append ---------------- */
 
 function appendParserStatus_(ss, st, candidateResult) {
@@ -2145,6 +2259,7 @@ function appendParserStatus_(ss, st, candidateResult) {
     not_found: '신청 목록 주소 확인 불가',
     config_missing: '설정 누락(비밀값 미설정/빈값)',
     skipped_window: '예약 실행 창 벗어나 스킵',
+    cooldown_skip: '403 쿨다운 스킵(접속 없음)',
     coverage_warning: '수집 범위 경고',
     stopped: '중단',
     error: '오류'
@@ -2215,6 +2330,8 @@ function appendParserStatus_(ss, st, candidateResult) {
     loginResult = '대조 불가(설정 누락)';
   } else if (status === 'skipped_window') {
     loginResult = '대조 불가(실행 창 스킵)';
+  } else if (status === 'cooldown_skip') {
+    loginResult = '대조 불가(403 쿨다운 스킵, 접속 없음)';
   } else if (status === 'restricted') {
     loginResult = '대조 불가(제한·캡차 신호로 중단)';
   } else if (status === 'timeout') {
@@ -2228,6 +2345,23 @@ function appendParserStatus_(ss, st, candidateResult) {
   var noteParts = ['파싱 status=' + status];
   if (reason) noteParts.push(reason);
   if (counts.detailCalls != null) noteParts.push('상세 ' + counts.detailCalls + '회');
+  if (counts.cooldownStreak != null) {
+    noteParts.push('쿨다운 연속403 ' + counts.cooldownStreak + '회' +
+      (counts.cooldownSkipIndex != null
+        ? ' 스킵 ' + counts.cooldownSkipIndex + '/' +
+          (counts.cooldownSkipTotal != null ? counts.cooldownSkipTotal : '?') + '회차'
+        : ''));
+  }
+  if (counts.appliedDetailBudget != null) {
+    noteParts.push('상세 배분 선정·신청 ' +
+      (counts.appliedDetailCalls != null ? counts.appliedDetailCalls : '?') +
+      '/' + counts.appliedDetailBudget + '·후보 ' +
+      (counts.candidateDetailCalls != null ? counts.candidateDetailCalls : '?') +
+      '건(예약 ' +
+      (counts.candidateDetailReserved != null ? counts.candidateDetailReserved : '?') +
+      '건)·선정·신청 보완 연기 ' +
+      (counts.appliedDetailDeferred != null ? counts.appliedDetailDeferred : '?') + '건');
+  }
   if (counts.searchCalls != null) noteParts.push('검색 ' + counts.searchCalls + '회');
   if (counts.selected != null) noteParts.push('선정 ' + counts.selected + '건');
   if (counts.selectedScanned != null || counts.appliedScanned != null) {
