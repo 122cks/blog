@@ -1105,6 +1105,47 @@ def _fmt_deadline_date(y, m, d):
     return f"{m}/{d}"
 
 
+
+# 카드 폴백 확장(2026-12-24): D-day 신청마감·상대표기 리뷰마감을
+# 카드/상세 텍스트에서 보완한다(추가 요청 없음, 상한 불변).
+def extract_dday_deadline(text):
+    """상대 마감 표기를 ISO 날짜로. 리뷰 마감 D-day는 신청 마감으로 안 본다."""
+    text = text or ""
+    today = kst_now().date()
+    if re.search(r"오늘\s*마감|D\s*-\s*day\b", text, re.I):
+        return today.isoformat()
+    m = re.search(r"(?:신청\s*)?마감까지\s*(\d{1,3})\s*일", text)
+    if m:
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    for m in re.finditer(r"D\s*-\s*(\d{1,3})\b", text):
+        before = text[max(0, m.start() - 14):m.start()]
+        if re.search(r"리뷰|후기|체험\s*종료", before):
+            continue
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    for m in re.finditer(r"(\d{1,3})\s*일\s*(?:남음|남았)", text):
+        before = text[max(0, m.start() - 14):m.start()]
+        if re.search(r"리뷰|후기|체험", before):
+            continue
+        return (today + timedelta(days=int(m.group(1)))).isoformat()
+    return ""
+
+
+def _relative_review_deadline(text):
+    """상대 표기 리뷰 마감 원문 추출(날짜로 바꾸지 않음).
+
+    '선정 후 7일 이내'·'체험 후 7일 이내'·'상시등록'은 리뷰/후기/
+    등록 라벨 근처(120자 안)에 있을 때만 인정한다(보고 규칙:
+    상대 표기는 원문 그대로, 확인불가로 뭉개지 않음).
+    """
+    rel_re = re.compile(
+        r"((?:선정|발표|체험|방문)(?:일)?\s*(?:후|로부터|이후)\s*\d{1,3}\s*일\s*이내"
+        r"|상시\s*등록)")
+    for km in re.finditer(r"리뷰|후기|콘텐츠\s*등록|포스팅", text or ""):
+        m = rel_re.search((text or "")[km.start():km.start() + 120])
+        if m:
+            return re.sub(r"\s+", " ", m.group(1)).strip()
+    return ""
+
 def extract_deadline(text, keywords):
     """키워드 뒤 구간에서 마감 날짜 추출.
 
@@ -1826,8 +1867,10 @@ def main():
             "possibleDays": "",
             "possibleTime": "",
             "impossibleDays": "",
-            "applyEndAt": extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"]),
-            "reviewEndAt": extract_deadline(c["text"], ["리뷰 마감", "후기 마감"]),
+            "applyEndAt": (extract_deadline(c["text"], ["신청 마감", "모집 마감", "마감"])
+                           or extract_dday_deadline(c["text"])),
+            "reviewEndAt": (extract_deadline(c["text"], ["리뷰 마감", "후기 마감"])
+                            or _relative_review_deadline(c["text"])),
             "announceAt": c.get("announce_at") or extract_deadline(c["text"], ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
             "contact": "",
             "link": c["link"],
@@ -1939,13 +1982,15 @@ def main():
             print(f"상세 시간 미확인 id={c['campaignId']} "
                   f"상세키={','.join(sorted(detail_obj.keys())[:30])}",
                   flush=True)
-        c["apply_end"] = c.get("apply_end") or extract_json_deadline(
-            detail_obj, ("applyend", "recruitend", "applicationend", "enddate")) \
+        c["apply_end"] = (c.get("apply_end") or extract_json_deadline(
+            detail_obj, ("applyend", "recruitend", "applicationend", "enddate"))
             or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
+            or extract_dday_deadline(text))
         c["review_deadline"] = (
             extract_json_deadline(detail_obj, ("reviewend", "reviewdeadline"))
             or c.get("review_end")
-            or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"]))
+            or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+            or _relative_review_deadline(text))
         c["announce_at"] = c.get("announce_at") or extract_json_deadline(
             detail_obj, ("announce", "announcement", "selectiondate",
                          "selecteddate", "resultdate", "winnerdate",
@@ -1986,11 +2031,13 @@ def main():
     for c in ordered:
         _card_text = c.get("text", "")
         if not c.get("apply_end"):
-            c["apply_end"] = extract_deadline(
+            c["apply_end"] = (extract_deadline(
                 _card_text, ["신청 마감", "모집 마감", "마감"])
+                or extract_dday_deadline(_card_text))
         if not (c.get("review_deadline") or c.get("review_end")):
-            c["review_deadline"] = extract_deadline(
+            c["review_deadline"] = (extract_deadline(
                 _card_text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
+                or _relative_review_deadline(_card_text))
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("experience_time", ""),
