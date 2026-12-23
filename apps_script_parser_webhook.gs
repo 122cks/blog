@@ -1660,8 +1660,44 @@ function fillParserAppliedBlanks_(ss, data) {
         ? parserCleanOffer_(item[pair[1]])
         : (pair[0] === '티맵 링크' ? parserTmapUrl_(item)
           : parserText_(item[pair[1]]));
-      if (pair[0] === '마감일' && val) {
-        val = parserNormalizeDatePair_(item.applyEndAt, val)[1] || val;
+      if (pair[0] === '마감일') {
+        // 마감일 의미 통일(2026-12-24): 선정·리뷰완료=리뷰 마감,
+        // 신청중·만료=신청 마감. 상태에 맞는 날짜만 채우고, 선정
+        // 전환으로 옛 신청 마감이 남아 있으면 리뷰 마감으로 교체해
+        // 원래 값을 상태 메모에 보존한다.
+        var statusText = '상태' in col
+          ? parserText_(rows[rowIdx][col['상태']]) : '';
+        var isReviewDeadline = /선정|리뷰완료/.test(statusText);
+        var datePair = parserNormalizeDatePair_(
+          item.applyEndAt, item.reviewEndAt);
+        var wantDeadline = isReviewDeadline
+          ? (datePair[1] || parserText_(item.reviewEndAt))
+          : (datePair[0] || parserText_(item.applyEndAt));
+        if (wantDeadline && !parserIsPlaceholder_(wantDeadline)) {
+          // 날짜형 셀은 parserText_로 읽으면 JS 날짜 문자열이 되므로
+          // 원본 값으로 ISO를 뽑는다.
+          var curIso = parserDateOnly_(rows[rowIdx][col['마감일']]);
+          var isStaleApplyDeadline = isReviewDeadline && datePair[0] &&
+            curIso === datePair[0] && wantDeadline !== curIso;
+          if (parserIsPlaceholder_(cur) || isStaleApplyDeadline) {
+            if (isStaleApplyDeadline && '상태 메모' in col) {
+              var memoCol = col['상태 메모'];
+              var memo = parserText_(rows[rowIdx][memoCol]);
+              var note = '마감일=리뷰 마감으로 교체(원래 신청 마감 ' +
+                curIso + ' 보존)';
+              if (memo.indexOf(note) < 0) {
+                memo = memo ? memo + ' / ' + note : note;
+                sheet.getRange(rowIdx + 2, memoCol + 1).setValue(memo);
+                rows[rowIdx][memoCol] = memo;
+              }
+            }
+            sheet.getRange(rowIdx + 2, col['마감일'] + 1)
+              .setValue(wantDeadline);
+            rows[rowIdx][col['마감일']] = wantDeadline;
+            filled++;
+          }
+        }
+        return;
       } else if (pair[0] === '발표일' && val) {
         // 발표일은 과거일 수 있다(선정 후). 마감일처럼 30일 넘게
         // 과거면 내년으로 미는 보정을 적용하지 않는다.
