@@ -2640,8 +2640,13 @@ def main():
         page = None
         if applied_auth_signal in ("js_login", "alert_login",
                                    "login_form"):
-            print("로그인 요구 신호 -> 인증 만료로 보고 다른 경로를 "
-                  "더 시도하지 않습니다", flush=True)
+            # 어디야와 같은 표기 통일(2026-12-24): js_login 등 로그인
+            # 요구 신호는 not_found가 아니라 auth_expired로 기록한다.
+            mark_stop("auth_expired",
+                      "신청 목록 후보가 로그인 화면 -> 인증 만료 추정 "
+                      + applied_diag[-1])
+            print("로그인 요구 신호 -> 인증 만료(auth_expired)로 "
+                  "기록하고 중단합니다(재시도 없음)", flush=True)
             break
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",

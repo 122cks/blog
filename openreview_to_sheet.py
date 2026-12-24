@@ -61,6 +61,7 @@ LOGIN_MARKERS = ["/login"]
 STOP = False
 LAST_REQUEST_AT = 0.0
 LAST_FINAL_URL = ""
+LAST_HTTP_STATUS = None
 PARSE_STARTED_AT = ""
 STOP_KIND = ""
 STOP_REASON = ""
@@ -653,6 +654,69 @@ def _clean_cookie_header(raw):
     return v.rstrip(";").strip()
 
 
+# --- 인증 진단 기록 (2026-12-24, 츄블·어디야 방식) ---
+# 쿠키 값은 절대 남기지 않고 이름만 남긴다. 분석·광고 쿠키만 있으면
+# 다른 요청의 Cookie를 복사한 것으로 본다(_fwb/fwb는 세션이 아니다).
+_ANALYTICS_COOKIE_PREFIXES = ("_fwb", "fwb", "_ga", "_gid", "_gat",
+                              "_gcl", "_fbp", "_fbc", "_scid", "wcs_bt",
+                              "nwb", "na_", "kk_", "_clck", "_clsk")
+
+
+def _analytics_only_cookie(names):
+    return bool(names) and all(
+        n.strip().lower().startswith(_ANALYTICS_COOKIE_PREFIXES)
+        for n in names)
+
+
+def _cookie_names(session):
+    try:
+        header = session.headers.get("Cookie") or ""
+    except Exception:
+        header = ""
+    return [p.split("=", 1)[0].strip() for p in header.split(";")
+            if "=" in p and p.split("=", 1)[0].strip()]
+
+
+def _safe_url(url):
+    """호스트+경로+mode류 파라미터만 남긴다(토큰성 쿼리 기록 방지)."""
+    from urllib.parse import parse_qsl, urlsplit
+    try:
+        u = urlsplit(url or "")
+    except Exception:
+        return "?"
+    keep = [(k, v) for k, v in parse_qsl(u.query)
+            if k.lower() in ("mode", "type", "page", "act", "action",
+                             "cmd", "sub", "category")
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", v or "")]
+    qs = ("?" + "&".join(f"{k}={v}" for k, v in keep)) if keep else ""
+    return f"{u.hostname or ''}{u.path or '/'}{qs}"
+
+
+def _auth_diag(session, page, cards, discovered=None):
+    """신청 목록 대조 실패 진단 한 줄(추가 접속 없음, 값 미기록).
+
+    최종 경로·응답 상태·로그인 신호 종류·쿠키 이름만으로 세션
+    만료/경로 문제/판정 오탐을 다음 회차 기록에서 가른다.
+    """
+    text = clean(page or "") if "clean" in globals() else (page or "")
+    names = _cookie_names(session)
+    links = [_safe_url(p) if p.startswith("http") else p.split("?")[0]
+             + (("?mode=" + re.search(r"mode=([A-Za-z0-9_-]+)", p).group(1))
+                if "mode=" in p else "")
+             for p in (discovered or [])[:3]]
+    signal = _login_required_signal(page) or (
+        "login_page" if _looks_like_login_page(page) else "-")
+    return (f"최종={_safe_url(globals().get('LAST_FINAL_URL') or '')} "
+            f"HTTP={globals().get('LAST_HTTP_STATUS') or '-'} "
+            f"카드={len(cards or [])} "
+            f"로그아웃={'있음' if '로그아웃' in text else '없음'} "
+            f"신호={signal} "
+            f"html={len(page or '')}자 "
+            f"쿠키이름={','.join(names[:12]) or '없음'}"
+            f"{'(분석쿠키만)' if _analytics_only_cookie(names) else ''} "
+            f"발견링크={','.join(links) or '없음'}")
+
+
 def _card_dday_days(text):
     m = re.search(r"D\s*-\s*(\d{1,3})\b", text or "")
     if m:
@@ -1132,7 +1196,7 @@ def clean(raw):
 
 def fetch(session, url, label, allow_404=False):
     """실패·인증 만료 시 STOP. 타임아웃 포함 재시도 없이 즉시 중단·기록."""
-    global LAST_REQUEST_AT, LAST_FINAL_URL
+    global LAST_REQUEST_AT, LAST_FINAL_URL, LAST_HTTP_STATUS
     if STOP:
         print("이전 실패로 이번 회차 요청을 중단합니다.", flush=True)
         return ""
@@ -1149,11 +1213,13 @@ def fetch(session, url, label, allow_404=False):
             res = session.get(url, timeout=(15, 90), allow_redirects=False)
             break
         except requests.Timeout as exc:
-            mark_stop("timeout", f"{label} 타임아웃({type(exc).__name__})")
+            mark_stop("timeout", f"{label} 타임아웃({type(exc).__name__}) "
+                      + _auth_diag(session, "", []))
             print(f"{label} 타임아웃 -> 중단, 재시도 없음", flush=True)
             return ""
         except Exception as exc:
-            mark_stop("error", f"{label} 요청 실패({type(exc).__name__})")
+            mark_stop("error", f"{label} 요청 실패({type(exc).__name__}) "
+                      + _auth_diag(session, "", []))
             print(f"{label} 요청 실패({type(exc).__name__}) -> 중단", flush=True)
             return ""
     LAST_REQUEST_AT = time.time()
@@ -1163,17 +1229,19 @@ def fetch(session, url, label, allow_404=False):
     _fix_encoding(res)
     final = res.url or ""
     LAST_FINAL_URL = final
+    LAST_HTTP_STATUS = res.status_code
     if res.status_code in (404, 410) and allow_404:
         print(f"{label} 404 -> 다음 후보 시도", flush=True)
         return None
     if res.status_code != 200:
         mark_stop("restricted" if res.status_code in (403, 429) else "auth_expired" if res.status_code == 401 else "error",
-                  f"{label} HTTP {res.status_code}")
+                  f"{label} HTTP {res.status_code} "
+                  + _auth_diag(session, res.text, []))
         print(f"{label} HTTP {res.status_code} -> 중단, 재시도 없음", flush=True)
         return ""
     if _is_login_url(final):
         mark_stop("auth_expired", f"{label} 로그인 페이지로 이동 -> 인증 만료 추정 "
-                  f"최종={final.split('?')[0][-80:]}")
+                  + _auth_diag(session, res.text, []))
         print(f"{label} 로그인 페이지로 이동 -> 인증 만료 추정, 중단. "
               f"{AUTH_ENV_NAME} 값을 갱신해 주세요.", flush=True)
         return ""
@@ -2420,7 +2488,9 @@ def main():
             # 200 로그인 폼: 구조 문제가 아니라 인증 문제로 분류해
             # 중단한다. 쿠키 재복사를 자동 요청하지 않고 기록만 남긴다.
             mark_stop("auth_expired",
-                      "신청 목록 후보가 로그인 화면 -> 인증 만료 추정")
+                      "신청 목록 후보가 로그인 화면 -> 인증 만료 추정 "
+                      + _auth_diag(session, page, cards,
+                                   discover_applied_path(session, page)))
             print("신청 목록 후보가 로그인 화면입니다 -> 인증 만료 추정, "
                   "중단(재시도 없음)", flush=True)
             break
