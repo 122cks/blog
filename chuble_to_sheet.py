@@ -2527,39 +2527,62 @@ def _login_required_signal(page):
 
 
 def _main_detail_priority(c):
-    """상세 슬롯 배분: 본 리스트 상위·체험시간 빈칸 후보부터 연다.
+    """상세 슬롯 배분: 본 리스트 상위·리뷰마감/체험시간 빈칸부터 연다.
 
     총 상세 상한(8건, 리뷰노트·강남 5건)은 그대로 두고 신청내역
     빈칸 보완이 후보 슬롯을 먼저 가져가지 않게 한다(2026-12-22
     시간 확보율 53% 개선). 신청자수 미상(상세에서 확인) 후보는
     본 후보 가능성으로 보고 모집 인원이 적은 순으로 뒤에 둔다.
+    2026-12-24 결산에서 활성 후보 116건 중 리뷰 마감 미충전
+    57건(49.1%)·체험시간 미충전 41건(35.3%)으로 가장 높아,
+    본 후보 안에서는 이 둘의 빈칸 수(0~2)를 빈칸 점수보다 앞선
+    티어로 두고 가중치도 각 5로 올렸다(제공·신청마감 2, 신청자수
+    1은 그대로). 마감 임박(dday<=2) 티어는 기존대로 그 앞에 둔다.
+    상한·간격·실패 시 중단·슬롯 예약은 바꾸지 않는다.
     """
     a = c.get("applicants") or 0
     r = c.get("recruit") or 0
     ratio = a / r if a and r else 0
     main = c.get("cand_status") in (None, "", "후보") and (
         ratio >= 5 or a >= 300 or not a)
+    text = c.get("text") or c.get("cardText") or ""
+
+    def _missing(v):
+        s = str(v or "").strip()
+        return (not s or s in ("-", "#", "없음", "없음(미확인)")
+                or s.startswith(("확인 불가", "확인불가", "미표시",
+                                 "미확인", "확인 필요", "추출 실패")))
+
     t = c.get("experience_time") or c.get("possibleTime") or ""
-    if not t or t == "확인 불가":
+    if _missing(t):
         try:
-            t = extract_experience_time(c.get("text") or "")
+            t = extract_experience_time(text)
         except Exception:
             t = ""
+    time_missing = _missing(t)
+    review = c.get("review_end") or c.get("reviewEndAt") or ""
+    if _missing(review):
+        # 카드 텍스트에 이미 리뷰 마감이 있으면 상세 없이 카드
+        # 폴백으로 채워지므로 빈칸으로 세지 않는다(추가 요청 없음).
+        # 필드가 비어 있다는 이유만으로 슬롯을 쓰지 않게 한다.
+        try:
+            review = (extract_deadline(text, ["리뷰 마감", "후기 마감"])
+                      or _relative_review_deadline(text))
+        except Exception:
+            review = ""
+    review_missing = _missing(review)
     try:
-        dday = _card_dday_days(
-            str(c.get("dday", "")) + " " + str(c.get("text") or ""))
+        dday = _card_dday_days(str(c.get("dday", "")) + " " + str(text))
     except Exception:
         dday = 999
-    # 빈칸 점수: 체험시간만이 아니라 제공·신청마감·리뷰마감 빈칸도
-    # 상세 1회로 함께 채워지므로 빈칸 많은 후보를 먼저 연다.
-    # 마감 임박(dday<=2) 본 후보는 경쟁률보다 먼저 확인한다.
-    blank = ((3 if not t else 0)
-             + (2 if not (c.get("offer") or c.get("benefit")) else 0)
-             + (2 if not (c.get("apply_end") or c.get("applyEndAt")) else 0)
-             + (1 if not (c.get("review_end") or c.get("reviewEndAt")) else 0)
+    core = int(time_missing) + int(review_missing)
+    blank = ((5 if time_missing else 0)
+             + (5 if review_missing else 0)
+             + (2 if _missing(c.get("offer") or c.get("benefit")) else 0)
+             + (2 if _missing(c.get("apply_end") or c.get("applyEndAt")) else 0)
              + (1 if not a or not r else 0))
     urgent = 0 if dday <= 2 else 1
-    return (0 if main else 1, urgent, -blank, -ratio, -a,
+    return (0 if main else 1, urgent, -core, -blank, -ratio, -a,
             r or 9999, dday)
 
 

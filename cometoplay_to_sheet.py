@@ -1758,10 +1758,29 @@ def main():
                   f"신규 후보 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (인원·체험시간 확인 후 최종 판정)
+    # 2026-12-24 결산(리뷰 마감 미충전 49.1%·체험시간 35.3%) 뒤
+    # 다른 파서와 같이 본 후보 안에서 리뷰마감·체험시간 빈칸 수
+    # (0~2)를 티어로 두고 가중치를 각 5로 올렸다(제공·신청마감 2,
+    # 신청자수 1은 그대로). 마감 임박(<=3일) 티어와 신청내역 빈칸
+    # 슬롯 예약(candidate_detail_cap)·상한·간격은 그대로다.
     def sort_key(c):
         a, r = c["applicants"], c["recruit"]
-        return (0 if _card_dday_days(c["text"]) <= 3 else 1,
-                -(a / r) if a and r else 0)
+        ratio = a / r if a and r else 0
+        main = ratio >= 5 or (a or 0) >= 300 or not a
+        text = c.get("text") or ""
+        time_missing = not (
+            c.get("experience_time")
+            or re.search(r"체험\s*가능\s*시간[^\n]*\n?\s*\S", text))
+        review_missing = not c.get("review_end")
+        core = int(time_missing) + int(review_missing)
+        blank = ((5 if time_missing else 0)
+                 + (5 if review_missing else 0)
+                 + (2 if not c.get("offer") else 0)
+                 + (2 if not c.get("apply_end") else 0)
+                 + (1 if not a or not r else 0))
+        return (0 if main else 1,
+                0 if _card_dday_days(text) <= 3 else 1,
+                -core, -blank, -ratio, -(a or 0))
     ordered = sorted(candidates.values(), key=sort_key)
     final, detail_calls = [], 0
     candidate_detail_cap = MAX_DETAIL_CALLS - min(
