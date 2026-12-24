@@ -422,6 +422,237 @@ def _is_closed_text(head):
         r"모집\s*완료(?!\s*(?:후|되면|시))", head or ""))
 
 
+# --- 제공·신청마감 빈칸 사유·마감 경과 제외·제공 추출 보강 (2026-12-24) ---
+# 양문숯불갈비(디너의여왕) 사례: 제공·신청마감이 빈칸인 채 마감 지난
+# 후보가 리스트에 실렸다. 빈칸 사유를 5종으로 구분해 payload에 싣고,
+# 날짜 기준 마감 경과 후보는 판정 앞단과 상세 enrich 뒤에 제외한다.
+# 접속 횟수·상한·간격은 바꾸지 않는다.
+_OFFER_MONEY_RE = re.compile(
+    r"(?:₩|￦)\s*[\d,]+"
+    r"|\d[\d,]*\s*(?:만\s*\d\s*천|천|만)?\s*원"
+    r"|\d+\s*만\s*(?:상당|원어치)")
+_OFFER_GOOD_TEXT_RE = re.compile(
+    _OFFER_MONEY_RE.pattern
+    + r"|식사권|이용권|체험권|세트|인분|코스|무료|상품권|금액권|자유이용")
+_OFFER_LABEL_RE = re.compile(
+    r"제공\s*(?:내역|내용|혜택|상품)|협찬\s*상품|진행\s*옵션|리뷰\s*정보|"
+    r"체험\s*(?:상품|내역|내용)|지원\s*내역|단독\s*제공|혜택")
+_APPLY_DEADLINE_KEYWORDS = [
+    "신청 기간", "신청기간", "모집 기간", "모집기간", "접수 기간",
+    "접수기간", "신청 마감", "모집 마감", "접수 마감", "마감"]
+
+
+def _today_kst():
+    fn = globals().get("kst_now") or globals().get("get_kst_now")
+    if fn:
+        return fn().date()
+    return datetime.now(timezone(timedelta(hours=9))).date()
+
+
+def _deadline_date_value(v, today=None):
+    """ISO/M/D/M월 D일 표기를 date로. 연도 없으면 오늘과 가장 가까운 연도.
+
+    '12/23'은 12/24에 어제(경과), '1/5'는 12/24에 내년 1/5(유효)로
+    읽는다. 날짜로 읽을 수 없으면 None(미확인 후보는 제외하지 않음).
+    """
+    s = str(v or "").strip()
+    if not s:
+        return None
+    today = today or _today_kst()
+    m = re.search(r"(20\d{2})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})", s)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)),
+                            int(m.group(3))).date()
+        except ValueError:
+            return None
+    m = re.fullmatch(r"(\d{1,2})[-./월]\s*(\d{1,2})일?", s)
+    if not m:
+        return None
+    best = None
+    for y in (today.year - 1, today.year, today.year + 1):
+        try:
+            d = datetime(y, int(m.group(1)), int(m.group(2))).date()
+        except ValueError:
+            continue
+        if best is None or abs((d - today).days) < abs((best - today).days):
+            best = d
+    return best
+
+
+def _loose_apply_deadline(text):
+    """'12.23 마감'·'신청 ~12/23' 같은 느슨한 신청 마감 표기 -> M/D."""
+    for line in str(text or "").splitlines():
+        if re.search(r"리뷰|후기", line) and not re.search(
+                r"신청|모집|접수", line):
+            continue
+        m = re.search(r"(?<!\d)(\d{1,2})[./](\d{1,2})\s*(?:일)?\s*마감",
+                      line)
+        if not m and re.search(r"신청|모집|접수|마감", line):
+            m = re.search(r"[~\-–—]\s*(\d{1,2})[./](\d{1,2})(?!\d)", line)
+        if m:
+            try:
+                datetime(2028, int(m.group(1)), int(m.group(2)))
+            except ValueError:
+                continue
+            return f"{int(m.group(1))}/{int(m.group(2))}"
+    return ""
+
+
+def _apply_deadline_passed(value, text=""):
+    """신청 마감일이 오늘보다 앞이거나 D+ 표기면 True.
+
+    날짜 미확인(value 빈칸·해석 불가)은 False로 기존대로 포함한다.
+    """
+    if re.search(r"D\s*\+\s*\d|마감까지\s*-\s*\d", text or ""):
+        return True
+    d = _deadline_date_value(value)
+    return bool(d and d < _today_kst())
+
+
+def _card_apply_end_value(c):
+    for k in ("apply_end", "applyEndAt", "apply_deadline"):
+        if c.get(k):
+            return c[k]
+    text = str(c.get("text") or c.get("cardText") or "")[:1500]
+    fn = globals().get("extract_deadline")
+    if fn:
+        v = fn(text, list(_APPLY_DEADLINE_KEYWORDS))
+        if v:
+            return v
+    return _loose_apply_deadline(text)
+
+
+def _candidate_deadline_passed(c):
+    """후보 판정 앞단·상세 enrich 뒤 공통 마감 경과 검사."""
+    if not isinstance(c, dict):
+        return False
+    text = str(c.get("text") or c.get("cardText") or "")[:600]
+    if re.search(r"D\s*\+\s*\d", str(c.get("dday") or "") + " " + text):
+        return True
+    return _apply_deadline_passed(_card_apply_end_value(c))
+
+
+def _mark_detail_result(c, text):
+    """상세 조회 결과를 후보에 표시한다(빈 응답이면 checked를 세우지 않음).
+
+    제공·신청마감·리뷰마감 문구가 상세에 있었는지(hint)를 함께 남겨
+    빈칸 사유를 '추출 실패'와 '미표시'로 구분한다.
+    """
+    if not isinstance(c, dict):
+        return False
+    if not str(text or "").strip():
+        c["_detail_empty"] = True
+        c.pop("_detail_checked", None)
+        c["_detail_offer_hint"] = c["_detail_apply_hint"] = False
+        c["_detail_review_hint"] = False
+        return False
+    text = str(text)
+    c["_detail_checked"] = True
+    c["_detail_empty"] = False
+    c["_detail_offer_hint"] = bool(
+        _OFFER_LABEL_RE.search(text)
+        or re.search(_OFFER_MONEY_RE.pattern
+                     + r"|식사권|이용권|체험권|상품권|금액권", text))
+    c["_detail_apply_hint"] = bool(re.search(
+        r"신청\s*(?:기간|마감)|모집\s*(?:기간|마감)|접수\s*(?:기간|마감)"
+        r"|마감까지|D\s*[-+]\s*\d|\d{1,2}[./]\d{1,2}\s*(?:일)?\s*마감",
+        text))
+    c["_detail_review_hint"] = bool(re.search(
+        r"리뷰\s*(?:기간|등록|마감)|후기\s*마감|콘텐츠\s*등록"
+        r"|포스팅\s*(?:기간|마감|등록)", text))
+    return True
+
+
+def _missing_reason(c, value, hint_key):
+    """빈칸 사유 5종 구분. 값이 있으면 빈 문자열."""
+    if value:
+        return ""
+    c = c if isinstance(c, dict) else {}
+    if c.get("_detail_empty"):
+        return "상세 빈 응답"
+    if c.get("_detail_checked"):
+        return ("추출 실패(상세에 문구 있음)" if c.get(hint_key)
+                else "미표시(상세에 없음)")
+    stopped = globals().get("STOP") or globals().get("STOP_REQUESTS")
+    return "상세 미조회(중단)" if stopped else "상세 미조회(상한)"
+
+
+def _benefit_value(c):
+    raw = c.get("offer") or c.get("benefit", "")
+    fn = globals().get("clean_offer_value")
+    if fn:
+        return fn(raw)
+    return str(raw or "").split("\n")[0].strip()
+
+
+def _offer_candidate_value(cand):
+    """제공 후보 한 줄 정리. 신청/마감 동행 줄은 제공 부분만 분리한다."""
+    v = re.sub(r"\s+", " ", str(cand or "")).strip(" :/-·|")
+    if not v:
+        return ""
+    # '8만원 체험권 · 신청 마감 12/23' -> 앞부분, '신청 마감 12/23 ·
+    # 8만원 체험권' -> 뒷부분만 제공으로 본다.
+    v = re.sub(r"^(?:신청|모집|접수|마감)[^·|,]*[·|,]\s*", "", v).strip()
+    v = re.sub(r"[·|/,]?\s*(?:신청|모집|접수)\s*(?:기간|마감)?\b.*$",
+               "", v).strip(" :/-·|")
+    v = re.sub(r"[·|/,]?\s*마감(?:까지)?\b.*$", "", v).strip(" :/-·|")
+    if not v or re.fullmatch(r"[\d,./:~\- ]+", v) or re.fullmatch(
+            r"(?:제공\s*(?:내역|내용|혜택|상품)|리뷰\s*정보|"
+            r"체험\s*(?:상품|내역|내용)|협찬\s*상품|진행\s*옵션|"
+            r"지원\s*내역|단독\s*제공|혜택)", v):
+        return ""
+    if re.search(r"키워드|가이드|필수\s*확인", v) or re.match(
+            r"(?:체험\s*시간|가능\s*시간|방문\s*시간|운영\s*시간|연락처|"
+            r"주소|위치|예약|리뷰\s*(?:기간|마감)|신청\s*기간|모집\s*기간)\b",
+            v) or re.fullmatch(
+            r"(?:월|화|수|목|금|토|일|평일|주말|매일)?"
+            r"[\s~\-·,/월화수목금토일]*\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2}",
+            v):
+        return ""
+    fn = globals().get("clean_offer_value")
+    val = fn(v) if fn else v[:200]
+    return val if len(val) >= 3 else ""
+
+
+def _offer_from_text(text, fallback=""):
+    """상세·카드 텍스트에서 제공 추출(라벨 변형·금액 표기·동행 줄 분리).
+
+    라벨: 제공 내역/내용/혜택/상품, 리뷰 정보, 체험 내용, 지원내역,
+    단독 제공, 혜택(짧은 라벨 줄만). 금액: 5천원·3만5천원·₩80,000·
+    8만 상당. 라벨이 없으면 신청/마감 동행 줄과 '제공'으로 끝나는
+    줄에서 찾는다.
+    """
+    lines = [l.strip() for l in str(text or "").splitlines() if l.strip()]
+    for i, line in enumerate(lines):
+        m = _OFFER_LABEL_RE.search(line)
+        if not m:
+            continue
+        if m.group(0).replace(" ", "") == "혜택" and len(line) > 14 \
+                and ":" not in line and "：" not in line:
+            continue  # 가이드 문장 속 '혜택'은 제공 라벨이 아니다
+        rest = line[m.end():].strip(" :/-")
+        for cand in ([rest] if rest else []) + lines[i + 1:i + 4]:
+            val = _offer_candidate_value(cand)
+            if val:
+                return val
+    for line in lines:
+        if re.search(r"신청|모집|접수|마감", line) \
+                and _OFFER_GOOD_TEXT_RE.search(line):
+            val = _offer_candidate_value(line)
+            if val and len(val) <= 50 and not val.startswith("[") \
+                    and _OFFER_GOOD_TEXT_RE.search(val):
+                return val
+    for line in lines:
+        if re.search(r"제공\s*$", line) and _OFFER_GOOD_TEXT_RE.search(line):
+            val = _offer_candidate_value(line)
+            if val:
+                return val
+    fn = globals().get("clean_offer_value")
+    return fn(fallback) if fn else str(fallback or "").split("\n")[0].strip()
+
+
+
 def _clean_cookie_header(raw):
     """Cookie: 접두사(대소문자 무관)·감싼 따옴표·개행을 제거한다."""
     v = (raw or "").strip().strip("'\"").strip()
@@ -854,6 +1085,13 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "impossibleDays": impossible_days,
         "applyEndAt": apply_end,
         "reviewEndAt": review_end,
+        "benefitMissingReason": _missing_reason(
+            c, _benefit_value(c), "_detail_offer_hint"),
+        "applyEndMissingReason": _missing_reason(
+            c, apply_end, "_detail_apply_hint"),
+        "detailChecked": bool(c.get("_detail_checked")),
+        "reviewEndMissingReason": _missing_reason(
+            c, review_end, "_detail_review_hint"),
         "contact": c.get("contact", ""),
         "link": c.get("link", ""),
         "campaignId": str(c.get("campaignId", "")),
@@ -1061,7 +1299,7 @@ def card_dict(cid, inner):
         "link": f"{BASE_URL}/item.php?it_id={cid}",
         "region": region,
         "name": name,
-        "offer": grab_after(text, r"제공\s*내역"),
+        "offer": _offer_from_text(text),
         "applicants": a,
         "recruit": r,
         "apply_end": parse_period(text, r"리뷰어\s*신청|신청\s*기간"),
@@ -1339,7 +1577,7 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         if ("선정" in str(it.get("status", ""))
                 and not it.get("postingGuide")):
             it["postingGuide"] = _posting_guide_from_detail(text)
-        it["benefit"] = it.get("benefit") or grab_after(text, r"제공\s*내역")
+        it["benefit"] = it.get("benefit") or _offer_from_text(text)
         _m = re.search(r"체험\s*가능\s*시간[^\n]*\n?\s*([^\n]{1,60})", text)
         it["possibleTime"] = it.get("possibleTime") or (_m.group(1).strip() if _m else "")
         it["applyEndAt"] = it.get("applyEndAt") or parse_period(text, r"리뷰어\s*신청|신청\s*기간") or _label_value(text, ["신청 마감", "모집 마감"])
@@ -1507,6 +1745,8 @@ def main():
                     continue
                 if type_excluded(c["text"]):
                     continue
+                if _candidate_deadline_passed(c):
+                    continue  # 신청 마감 경과(날짜/D+ 기준)
                 if not region_ok(f"{c['region']} {c['name']} {c['text'][:200]}"):
                     continue
                 a, r = c["applicants"], c["recruit"]
@@ -1534,12 +1774,14 @@ def main():
         if STOP:
             break
         text = clean(detail)
+        _mark_detail_result(c, text)
         a, r = parse_counts(text)
         if a:
             c["applicants"], c["recruit"] = a, r
-        c["offer"] = c["offer"] or grab_after(text, r"제공\s*내역")
+        c["offer"] = c["offer"] or _offer_from_text(text)
         c["apply_end"] = c["apply_end"] or parse_period(
-            text, r"리뷰어\s*신청|신청\s*기간")
+            text, r"리뷰어\s*신청|신청\s*기간|모집\s*기간|접수\s*마감")
+        c["apply_end"] = c["apply_end"] or _loose_apply_deadline(text)
         c["review_end"] = c["review_end"] or parse_period(
             text, r"리뷰\s*등록|리뷰등록")
         c["address"] = grab_after(text, r"업체\s*주소")
@@ -1574,6 +1816,12 @@ def main():
         detail_calls = enrich_applied_items(
             session, applied_items, detail_calls, fetch, clean,
             MAX_DETAIL_CALLS)
+    # 상세 enrich 뒤 신청 마감 경과 재검사(날짜/D+ 기준, 미확인 포함)
+    _passed = [c for c in final if _candidate_deadline_passed(c)]
+    if _passed:
+        print(f"신청 마감 경과 후보 {len(_passed)}건 제외(상세·카드 날짜 기준)", flush=True)
+    final = [c for c in final if c not in _passed]
+
     candidate_items = [
         candidate_item(
             c, possible_time=c.get("experience_time", ""),

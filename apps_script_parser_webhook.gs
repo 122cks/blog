@@ -586,7 +586,13 @@ function parserMergeCandidateRow_(row, col, item) {
   }
 
   // 파생 열 재계산(날짜 정규화 포함). 바뀐 열을 합친다.
-  parserRecomputeCandidateDerived_(row, col, parserHint).forEach(function (i) {
+  // 제공·신청마감·리뷰마감 빈칸 사유(상세 미조회/빈 응답/추출 실패/
+  // 미표시)를 함께 넘겨 보완 필요·실패 원인에 사유까지 표시한다.
+  parserRecomputeCandidateDerived_(row, col, parserHint, {
+    benefit: parserText_(item.benefitMissingReason),
+    applyEnd: parserText_(item.applyEndMissingReason),
+    reviewEnd: parserText_(item.reviewEndMissingReason)
+  }).forEach(function (i) {
     if (changed.indexOf(i) < 0) changed.push(i);
   });
   return changed;
@@ -993,11 +999,31 @@ function parserCandidateLastCheckedIso_(row, col) {
   return best;
 }
 
-function parserRecomputeCandidateDerived_(row, col, parserHint) {
+function parserRecomputeCandidateDerived_(row, col, parserHint,
+    missingReasons) {
   var changed = [];
   var today = parserTodayKst_();
   var todayIso = parserIsoDate_(today.getFullYear(), today.getMonth() + 1,
     today.getDate());
+
+  // 빈칸 사유: payload로 온 사유를 우선하고, 사유가 안 온 전체 행
+  // 재계산에서는 기존 '보완 필요' 셀의 '제공: 사유' 표기를 이어받아
+  // 사유가 사라지지 않게 한다(값이 채워지면 항목 자체가 빠진다).
+  missingReasons = missingReasons || {};
+  function missingReasonFor_(label, incoming) {
+    if (incoming) return incoming;
+    var parts = parserRowText_(row, col, '보완 필요').split(', ');
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].indexOf(label + ': ') === 0) {
+        return parts[i].slice(label.length + 2);
+      }
+    }
+    return '';
+  }
+  var benefitReason = missingReasonFor_('제공', missingReasons.benefit);
+  var applyReason = missingReasonFor_('신청 마감', missingReasons.applyEnd);
+  var reviewReason = missingReasonFor_('리뷰 마감',
+    missingReasons.reviewEnd);
 
   // 날짜 정규화: 기존 행의 M/D 표기도 ISO로 바꾼다.
   // 진짜 만료 행(신청 마감이 30일 넘게 지남)은 연도를 올려 되살리지 않는다.
@@ -1066,8 +1092,14 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var reviewRelative = !reviewIso &&
     /(상시|선정|발표|체험|방문).{0,12}(이내|등록)|일주일|\d+\s*주일?\s*(이내|내)/.test(reviewDate);
   var dateMissing = [];
-  if (!applyIso && !alwaysOpen) dateMissing.push('신청 마감 확인 불가');
-  if (!reviewIso && !reviewRelative) dateMissing.push('리뷰 마감 확인 불가');
+  if (!applyIso && !alwaysOpen) {
+    dateMissing.push('신청 마감 확인 불가' +
+      (applyReason ? '(' + applyReason + ')' : ''));
+  }
+  if (!reviewIso && !reviewRelative) {
+    dateMissing.push('리뷰 마감 확인 불가' +
+      (reviewReason ? '(' + reviewReason + ')' : ''));
+  }
   if (applyIso && reviewIso && reviewIso < applyIso) {
     dateMissing.push('리뷰 마감이 신청 마감보다 빠름(확인 필요)');
   }
@@ -1089,6 +1121,13 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   var failures = [];
   if (!hasLink) failures.push('링크 미확보');
   if (!hasTime) failures.push('시간 미확인');
+  if (parserIsPlaceholder_(parserRowText_(row, col, '제공')) &&
+      benefitReason) {
+    failures.push('제공: ' + benefitReason);
+  }
+  if (!applyIso && !alwaysOpen && applyReason) {
+    failures.push('신청 마감: ' + applyReason);
+  }
   parserForceSet_(row, col, changed, '실패 원인', failures.join(', '));
 
   // 지역·경쟁률·시간 판정
@@ -1113,10 +1152,17 @@ function parserRecomputeCandidateDerived_(row, col, parserHint) {
   if (parserIsPlaceholder_(parserRowText_(row, col, '업체명'))) needs.push('업체명');
   if (parserIsPlaceholder_(parserRowText_(row, col, '지역'))) needs.push('지역');
   // '확인 불가'로 적힌 제공도 보완 필요로 센다(채워진 값으로 보지 않음).
-  if (parserIsPlaceholder_(parserRowText_(row, col, '제공'))) needs.push('제공');
+  // 빈칸 사유가 오면 '제공: 상세 미조회(상한)'처럼 사유까지 표시한다.
+  if (parserIsPlaceholder_(parserRowText_(row, col, '제공'))) {
+    needs.push(benefitReason ? '제공: ' + benefitReason : '제공');
+  }
   if (!hasTime) needs.push('체험시간');
-  if (!applyIso && !alwaysOpen) needs.push('신청 마감');
-  if (!reviewIso && !reviewRelative) needs.push('리뷰 마감');
+  if (!applyIso && !alwaysOpen) {
+    needs.push(applyReason ? '신청 마감: ' + applyReason : '신청 마감');
+  }
+  if (!reviewIso && !reviewRelative) {
+    needs.push(reviewReason ? '리뷰 마감: ' + reviewReason : '리뷰 마감');
+  }
   if (!hasLink) needs.push('링크');
   if (cr.ratio === '' && cr.applicants === '') needs.push('경쟁률');
   if (check.indexOf('대조 완료') !== 0) needs.push('신청목록 대조');
