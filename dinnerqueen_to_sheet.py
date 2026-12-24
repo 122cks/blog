@@ -1702,6 +1702,19 @@ def _fmt_deadline_date(y, m, d):
     return f"{m}/{d}"
 
 
+# 발표일 라벨 단일 출처(2026-12-24 결산 개선 2 후속): 후보 상세만
+# 선정일·당첨자 발표를 보고 신청 카드·신청 상세 보완·카드 폴백은
+# 좁은 목록을 써서, 같은 문구가 경로에 따라 잡히거나 빠졌다.
+# 모든 발표일 추출 경로가 이 목록을 쓴다. '선정 안내'처럼 날짜가
+# 체험 마감일 수 있는 표현은 안내일·공지일 형태만 인정한다.
+_ANNOUNCE_KEYWORDS = ["리뷰어 발표", "선정자 발표", "당첨자 발표",
+                      "선정 발표", "결과 발표", "발표 예정일",
+                      "선정 예정일", "발표일", "선정일", "당첨일",
+                      "선정 공지일", "선정 안내일", "당첨 안내일",
+                      "결과 안내일", "발표"]
+_ANNOUNCE_HINT_RE = re.compile(
+    r"발표|선정일|당첨일|선정\s*예정|공지일|안내일")
+
 def extract_deadline(text, keywords):
     """키워드 뒤 구간에서 마감 날짜 추출.
 
@@ -1726,18 +1739,13 @@ def extract_deadline(text, keywords):
             cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
         elif "신청" in kw or "모집" in kw:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
-        elif "발표" in kw or "선정일" in kw or "당첨" in kw:
+        elif _ANNOUNCE_HINT_RE.search(kw):
             # 발표일은 단일 날짜다. 뒤 체험/리뷰 기간의 마지막 날짜를
             # 발표일로 오인하지 않게 그 구간 앞에서 끊는다
             # (예: '발표 12.23 체험 12.24~01.05' -> 12/23).
             cut_re = (r"체험\s*(기간|가능)|방문\s*(기간|가능)|"
                       r"리뷰\s*(마감|등록|기간)|후기\s*마감|"
                       r"신청\s*(마감|기간)|모집\s*(마감|기간)")
-        elif "발표" in kw:
-            # 발표일 뒤 체험기간(A~B)이 같은 줄에 붙으면 끝 날짜를
-            # 발표일로 오인하므로 체험/신청/모집/리뷰 구간 앞에서 끊는다.
-            cut_re = (r"체험\s*(기간|가능)|신청\s*(마감|기간)|"
-                      r"모집\s*(마감|기간)|리뷰\s*(마감|등록|기간)|후기\s*마감")
         else:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감"
         for km in re.finditer(r"\s*".join(map(re.escape, kw.replace(" ", ""))), text):
@@ -1747,7 +1755,8 @@ def extract_deadline(text, keywords):
             dates = [d for d in date_re.finditer(seg)
                      if _fmt_deadline_date(d.group(1), d.group(2), d.group(3))]
             if not dates and len(lines) > 1:
-                nxt = lines[1]
+                # 라벨 줄과 날짜 줄 사이에 빈 줄이 낀 표 구조도 본다.
+                nxt = next((ln for ln in lines[1:3] if ln.strip()), "")
                 if not re.search(r"리뷰|신청|모집|체험|방문|키워드|가이드", nxt):
                     seg = nxt
                     dates = [d for d in date_re.finditer(seg)
@@ -1756,7 +1765,7 @@ def extract_deadline(text, keywords):
             if not dates or dates[0].start() > 30:
                 continue
             pick = dates[0]
-            if "발표" not in kw and "선정일" not in kw and "당첨" not in kw and len(dates) >= 2 and re.search(
+            if not _ANNOUNCE_HINT_RE.search(kw) and len(dates) >= 2 and re.search(
                     r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
                 pick = dates[-1]
             y = pick.group(1)
@@ -2124,13 +2133,13 @@ def enrich_card_from_detail(c, text):
         "" if c.get("review_end")
         else _review_end_missing_reason(text))
     if not c.get("announce_at"):
-        c["announce_at"] = extract_deadline(text, ["리뷰어 발표", "선정자 발표", "당첨자 발표", "선정 발표", "결과 발표", "발표일", "선정일", "발표"])
+        c["announce_at"] = extract_deadline(text, _ANNOUNCE_KEYWORDS)
     # 발표일 빈칸 사유 구분: 상세에 발표 문구 자체가 없는지,
     # 문구는 있는데 날짜 추출이 실패했는지 나눠 기록한다.
     c["announce_missing_reason"] = (
         "" if c.get("announce_at") else
         "발표일 추출 실패(상세에 발표 문구 있음)"
-        if "발표" in (text or "") or "선정일" in (text or "")
+        if _ANNOUNCE_HINT_RE.search(text or "")
         else "발표일 미표시(상세에 없음)")
     c["contact"] = c.get("contact") or extract_contact_detail(text)
     c["guide"] = c.get("guide") or extract_guide_detail(text)
@@ -2778,7 +2787,7 @@ def main():
                 or extract_dday_deadline(c["text"])),
             "reviewEndAt": extract_deadline(
                 c["text"], ["리뷰 마감", "후기 마감"]),
-            "announceAt": c.get("announce_at") or extract_deadline(c["text"], ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
+            "announceAt": c.get("announce_at") or extract_deadline(c["text"], _ANNOUNCE_KEYWORDS),
             "contact": extract_contact_detail(c["text"]),
             "link": c["link"],
             "campaignId": c["campaignId"],
@@ -2888,6 +2897,13 @@ def main():
             # 구분했다. 남은 건 상세 상한으로 못 연 후보뿐이다.
             c["review_end_missing_reason"] = (
                 "리뷰마감 미확인(상세 미조회·상한)")
+        if not c.get("announce_at"):
+            # 상세 상한으로 못 연 후보도 카드 텍스트의 발표일은 뽑는다
+            # (신청/리뷰 마감 카드 폴백과 같은 자리, 추가 요청 없음).
+            c["announce_at"] = extract_deadline(
+                c["text"], _ANNOUNCE_KEYWORDS)
+            if c["announce_at"]:
+                c["announce_missing_reason"] = ""
         if not c.get("experience_time"):
             c["experience_time"] = extract_experience_time(c["text"])
     # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.

@@ -1776,6 +1776,27 @@ def _relative_review_deadline(text):
             return re.sub(r"\s+", " ", m.group(1)).strip()
     return ""
 
+# 발표일 라벨 단일 출처(2026-12-24 결산 개선 2 후속): 후보 상세만
+# 선정일·당첨자 발표를 보고 신청 카드·신청 상세 보완·카드 폴백은
+# 좁은 목록을 써서, 같은 문구가 경로에 따라 잡히거나 빠졌다.
+# 모든 발표일 추출 경로가 이 목록을 쓴다. '선정 안내'처럼 날짜가
+# 체험 마감일 수 있는 표현은 안내일·공지일 형태만 인정한다.
+_ANNOUNCE_KEYWORDS = ["리뷰어 발표", "선정자 발표", "당첨자 발표",
+                      "선정 발표", "결과 발표", "발표 예정일",
+                      "선정 예정일", "발표일", "선정일", "당첨일",
+                      "선정 공지일", "선정 안내일", "당첨 안내일",
+                      "결과 안내일", "발표"]
+_ANNOUNCE_HINT_RE = re.compile(
+    r"발표|선정일|당첨일|선정\s*예정|공지일|안내일")
+
+# 상세/목록 JSON 발표일 키 힌트 단일 출처. 후보 상세만 announcement·
+# selecteddate를 보고 신청 상세 보완은 좁은 힌트를 쓰던 불일치를 없앤다.
+_ANNOUNCE_JSON_HINTS = ("announce", "selectiondate", "selecteddate",
+                        "selectedat", "selectionat", "resultdate",
+                        "resultat", "winnerdate", "winnerat",
+                        "noticedate", "notificationdate", "publishdate",
+                        "발표", "선정일", "당첨일")
+
 def extract_deadline(text, keywords):
     """키워드 뒤 구간에서 마감 날짜 추출.
 
@@ -1800,18 +1821,13 @@ def extract_deadline(text, keywords):
             cut_re = r"신청\s*(마감|기간)|모집\s*(마감|기간)|체험\s*(기간|가능)"
         elif "신청" in kw or "모집" in kw:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감|체험\s*(기간|가능)"
-        elif "발표" in kw or "선정일" in kw or "당첨" in kw:
+        elif _ANNOUNCE_HINT_RE.search(kw):
             # 발표일은 단일 날짜다. 뒤 체험/리뷰 기간의 마지막 날짜를
             # 발표일로 오인하지 않게 그 구간 앞에서 끊는다
             # (예: '발표 12.23 체험 12.24~01.05' -> 12/23).
             cut_re = (r"체험\s*(기간|가능)|방문\s*(기간|가능)|"
                       r"리뷰\s*(마감|등록|기간)|후기\s*마감|"
                       r"신청\s*(마감|기간)|모집\s*(마감|기간)")
-        elif "발표" in kw:
-            # 발표일 뒤 체험기간(A~B)이 같은 줄에 붙으면 끝 날짜를
-            # 발표일로 오인하므로 체험/신청/모집/리뷰 구간 앞에서 끊는다.
-            cut_re = (r"체험\s*(기간|가능)|신청\s*(마감|기간)|"
-                      r"모집\s*(마감|기간)|리뷰\s*(마감|등록|기간)|후기\s*마감")
         else:
             cut_re = r"리뷰\s*(마감|등록|기간)|후기\s*마감"
         for km in re.finditer(r"\s*".join(map(re.escape, kw.replace(" ", ""))), text):
@@ -1821,7 +1837,8 @@ def extract_deadline(text, keywords):
             dates = [d for d in date_re.finditer(seg)
                      if _fmt_deadline_date(d.group(1), d.group(2), d.group(3))]
             if not dates and len(lines) > 1:
-                nxt = lines[1]
+                # 라벨 줄과 날짜 줄 사이에 빈 줄이 낀 표 구조도 본다.
+                nxt = next((ln for ln in lines[1:3] if ln.strip()), "")
                 if not re.search(r"리뷰|신청|모집|체험|방문|키워드|가이드", nxt):
                     seg = nxt
                     dates = [d for d in date_re.finditer(seg)
@@ -1830,7 +1847,7 @@ def extract_deadline(text, keywords):
             if not dates or dates[0].start() > 30:
                 continue
             pick = dates[0]
-            if "발표" not in kw and "선정일" not in kw and "당첨" not in kw and len(dates) >= 2 and re.search(
+            if not _ANNOUNCE_HINT_RE.search(kw) and len(dates) >= 2 and re.search(
                     r"[~\-–—]|부터", seg[dates[0].end():dates[-1].start()]):
                 pick = dates[-1]
             y = pick.group(1)
@@ -2195,9 +2212,8 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
         it["reviewEndAt"] = it.get("reviewEndAt") or extract_json_deadline(
             detail_obj, ("reviewend", "reviewdeadline")) or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
         it["announceAt"] = it.get("announceAt") or extract_json_deadline(
-            detail_obj, ("announce", "selectiondate", "resultdate",
-                         "winnerdate", "publishdate")) or extract_deadline(
-            text, ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"])
+            detail_obj, _ANNOUNCE_JSON_HINTS) or extract_deadline(
+            text, _ANNOUNCE_KEYWORDS)
         it["contact"] = it.get("contact") or _contact_value(text)
         it["businessGuide"] = it.get("businessGuide") or _label_value(text, ["체험 가이드", "방문 가이드", "이용 안내"], 300)
         it["keywords"] = it.get("keywords") or _label_value(text, ["키워드"])
@@ -2308,13 +2324,28 @@ def extract_experience_time(obj, raw_text=""):
 
 
 def extract_json_deadline(obj, key_hints):
-    """상세/목록 JSON의 날짜 계열 키에서 M/D 추출."""
+    """상세/목록 JSON의 날짜 계열 키에서 날짜 추출.
+
+    YYYY-MM-DD 외에 구분자 없는 YYYYMMDD와 연도 없는 M/D·M월 D일도
+    본다(키 힌트가 맞는 값만이라 오인 위험이 낮다). 존재하지 않는
+    날짜면 그 값을 버리고 다음 후보 키를 계속 본다.
+    """
     for key, val in _walk_values(obj or {}):
         lk = key.lower().replace("_", "").replace("-", "")
-        if any(h in lk for h in key_hints):
-            m = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", val)
-            if m:
-                return _fmt_deadline_date(m.group(1), m.group(2), m.group(3))
+        if not any(h in lk for h in key_hints):
+            continue
+        m = (re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", val)
+             or re.search(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)", val))
+        if m:
+            got = _fmt_deadline_date(m.group(1), m.group(2), m.group(3))
+            if got:
+                return got
+            continue
+        m = re.search(r"(?<!\d)(\d{1,2})[-./월]\s*(\d{1,2})일?(?!\d)", val)
+        if m:
+            got = _fmt_deadline_date(None, m.group(1), m.group(2))
+            if got:
+                return got
     return ""
 
 
@@ -2560,7 +2591,7 @@ def main():
                            or extract_dday_deadline(c["text"])),
             "reviewEndAt": (extract_deadline(c["text"], ["리뷰 마감", "후기 마감"])
                             or _relative_review_deadline(c["text"])),
-            "announceAt": c.get("announce_at") or extract_deadline(c["text"], ["리뷰어 발표", "선정자 발표", "선정 발표", "결과 발표", "발표일", "발표"]),
+            "announceAt": c.get("announce_at") or extract_deadline(c["text"], _ANNOUNCE_KEYWORDS),
             "contact": "",
             "link": c["link"],
             "campaignId": c["campaignId"],
@@ -2626,6 +2657,11 @@ def main():
                     x, ("applyend", "recruitend", "applicationend", "enddate")),
                 "review_end": extract_json_deadline(
                     x, ("reviewend", "reviewdeadline")),
+                # 목록 JSON에 발표일이 있으면 상세 상한에 걸려도
+                # 후보 발표일이 빈칸으로 남지 않게 여기서 뽑는다
+                # (추가 요청 없음).
+                "announce_at": extract_json_deadline(
+                    x, _ANNOUNCE_JSON_HINTS),
             }
             if candidate_ok(c, applied_ids, candidates):
                 candidates[c["campaignId"]] = c
@@ -2684,17 +2720,14 @@ def main():
             or extract_deadline(text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
             or _relative_review_deadline(text))
         c["announce_at"] = c.get("announce_at") or extract_json_deadline(
-            detail_obj, ("announce", "announcement", "selectiondate",
-                         "selecteddate", "resultdate", "winnerdate",
-                         "publishdate")) or extract_deadline(
-            text, ["리뷰어 발표", "선정자 발표", "당첨자 발표", "선정 발표",
-                   "결과 발표", "발표일", "선정일", "발표"])
+            detail_obj, _ANNOUNCE_JSON_HINTS) or extract_deadline(
+            text, _ANNOUNCE_KEYWORDS)
         # 발표일 빈칸 사유 구분: 상세에 발표 문구 자체가 없는지,
         # 문구는 있는데 날짜 추출이 실패했는지 나눠 기록한다.
         c["announce_missing_reason"] = (
             "" if c.get("announce_at") else
             "발표일 추출 실패(상세에 발표 문구 있음)"
-            if "발표" in text or "선정일" in text
+            if _ANNOUNCE_HINT_RE.search(text)
             else "발표일 미표시(상세에 없음)")
         for _k, _v in sheet_fill_fields_from_obj(
                 detail_obj, c.get("name", "")).items():
@@ -2729,6 +2762,12 @@ def main():
             c["review_deadline"] = (extract_deadline(
                 _card_text, ["리뷰 마감", "후기 마감", "리뷰 등록"])
                 or _relative_review_deadline(_card_text))
+        if not c.get("announce_at"):
+            # 상세 상한으로 못 연 후보도 카드 텍스트의 발표일은 뽑는다.
+            c["announce_at"] = extract_deadline(
+                _card_text, _ANNOUNCE_KEYWORDS)
+            if c["announce_at"]:
+                c["announce_missing_reason"] = ""
     # 상세 enrich 뒤 신청 마감 경과 재검사(날짜/D+ 기준, 미확인 포함)
     _passed = [c for c in ordered if _candidate_deadline_passed(c)]
     if _passed:
