@@ -2105,6 +2105,29 @@ def _review_end_missing_reason(text):
     return "리뷰마감 미표시(상세에 없음)"
 
 
+def extract_schedule_table(text):
+    """라벨 3개가 먼저, 날짜 3개가 뒤에 오는 일정표를 순서대로 짝짓는다.
+
+    디너의여왕 상세는 '신청 기간 / 발표 날짜 / 리뷰 기간' 다음에
+    '26.12.24 – 26.12.30 / 26.12.31 / 27.01.01 – 27.01.15'가 온다.
+    라벨 바로 뒤 날짜를 읽으면 신청 마감이 리뷰 마감으로 들어간다
+    (2026-12-26 수정). 반환: (신청 마감, 발표일, 리뷰 마감). 표가
+    없거나 순서가 맞지 않으면 세 값 모두 빈칸.
+    """
+    d = r"(\d{2,4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\.?"
+    dash = r"\s*[~\-–—]\s*"
+    m = re.search(
+        r"신청\s*기간\s*발표\s*(?:날짜|일)\s*리뷰\s*기간\s*"
+        + d + dash + d + r"\s+" + d + r"\s+" + d + dash + d, text or "")
+    if not m:
+        return "", "", ""
+    g = m.groups()
+    dates = [_fmt_deadline_date(*g[i:i + 3]) for i in range(0, 15, 3)]
+    if not all(dates) or dates != sorted(dates):
+        return "", "", ""
+    return dates[1], dates[2], dates[4]
+
+
 def enrich_card_from_detail(c, text):
     """상세 텍스트로 카드 빈칸(제공·시간·마감·연락처·가이드·키워드) 채움."""
     if not _mark_detail_result(c, text):
@@ -2121,6 +2144,10 @@ def enrich_card_from_detail(c, text):
     if not c.get("experience_time"):
         c["experience_time"] = (extract_experience_time(text)
                                 or extract_experience_time(c["text"]))
+    _apply, _announce, _review = extract_schedule_table(text)
+    if _review:
+        c["apply_end"], c["announce_at"], c["review_end"] = (
+            _apply, _announce, _review)
     if not c.get("apply_end"):
         c["apply_end"] = (extract_deadline(
             text, ["신청기간", "신청 마감", "모집 마감", "마감"])
