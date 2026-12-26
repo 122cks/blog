@@ -2607,6 +2607,47 @@ def _main_detail_priority(c):
             r or 9999, dday)
 
 
+def detail_schedule(text):
+    """상세 일정표의 신청 마감·리뷰 마감. 못 읽으면 빈칸(2026-12-26).
+
+    일정표는 '신청 시작 ~ 끝 / D-12 / 발표일 / D-13 / 리뷰 시작 ~ 끝'
+    순서다. 날짜가 없으면 '리뷰어신청 D-9'를 신청 마감으로 쓴다.
+    """
+    t = text or ""
+    d = r"(20\d{2}-\d{2}-\d{2})"
+    m = re.search(d + r"\s*~\s*" + d + r"\s+(?:D\S*\s+)?" + d
+                  + r"\s+(?:D\S*\s+)?" + d + r"\s*~\s*" + d, t)
+    if m and list(m.groups()) == sorted(m.groups()):
+        return m.group(2), m.group(5)
+    m = re.search(r"리뷰어\s*신청\s*D\s*-\s*(\d{1,3})(?!\d)", t)
+    if m:
+        return ((kst_now().date() + timedelta(days=int(m.group(1))))
+                .isoformat(), "")
+    return "", ""
+
+
+_parse_cards_base = parse_cards
+
+
+def parse_cards(page):
+    """업체명 자리에 주소가 들어가고 '0 / 5'를 못 읽던 카드 보정."""
+    cards = _parse_cards_base(page)
+    for c in cards:
+        t = c.get("text") or ""
+        cnt = re.search(r"(?<![\d/])([\d,]+)\s*/\s*([\d,]+)\s*\n\s*\d+\s*%", t)
+        if cnt and c.get("applicants") is None:
+            c["applicants"] = int(cnt.group(1).replace(",", ""))
+            c["recruit"] = int(cnt.group(2).replace(",", ""))
+        name = re.search(r"(?m)^\s*\[[^\]\n]+\]\s*([^<\n]{2,60})$", t)
+        if name and _sanitize_name(name.group(1)):
+            c["name"] = _sanitize_name(name.group(1))
+            c["nameBroken"] = False
+        offer = re.search(r"체험상품\s*:\s*([^<\n]+)", t)
+        if offer:
+            c["offer"] = offer.group(1).strip()
+    return cards
+
+
 def main():
     global PARSE_STARTED_AT
     now = kst_now()
@@ -2801,13 +2842,16 @@ def main():
         detail = fetch(session, c["link"], "상세", allow_404=True) or ""
         if STOP:
             break
-        text = clean(detail)
+        # 하단 고객센터 운영시간을 체험시간으로 읽지 않는다.
+        text = re.sub(r"평일\s*09:30\s*~\s*18:30", " ", clean(detail))
         _mark_detail_result(c, text)
         c["offer"] = extract_offer_v2(text, c.get("offer", ""))
         c["experience_time"] = (extract_experience_time(text)
                                 or extract_experience_time(c["text"]))
+        _sched_apply, _sched_review = detail_schedule(text)
         c["apply_end"] = (
-            extract_period_end(text, ["신청기간", "모집 및 선정 기간",
+            _sched_apply
+            or extract_period_end(text, ["신청기간", "모집 및 선정 기간",
                                       "모집기간", "신청 기간",
                                       "리뷰어 신청기간", "캠페인 신청기간"])
             or extract_deadline(text, ["신청 마감", "모집 마감", "마감"])
@@ -2816,7 +2860,8 @@ def main():
                                 ["신청 마감", "모집 마감", "마감"])
             or extract_dday_deadline(c.get("text", "")))
         c["review_end"] = (
-            extract_period_end(text, ["리뷰 등록기간", "리뷰등록 기간",
+            _sched_review
+            or extract_period_end(text, ["리뷰 등록기간", "리뷰등록 기간",
                                       "콘텐츠 등록기간", "리뷰 기간",
                                       "리뷰 등록", "리뷰 마감"])
             or extract_deadline(text, ["리뷰 마감", "후기 마감"])
