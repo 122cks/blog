@@ -766,6 +766,25 @@ def mark_stop(kind, reason):
         STOP_KIND, STOP_REASON = kind, reason
 
 
+AUTH_NOTE = ""
+
+
+def resume_public_list(session):
+    """신청 목록이 로그인 만료로 막혀도 공개 목록 수집은 이어간다.
+
+    2026-12-26 사용자 결정: 깃허브 수집을 먼저 쓰고, 신청 대조만
+    브라우저 로그인으로 보완한다. 만료된 쿠키는 빼고 요청한다.
+    403·429·캡차·타임아웃·오류 중단은 풀지 않는다.
+    """
+    global STOP, STOP_KIND, STOP_REASON, AUTH_NOTE
+    if not STOP or STOP_KIND != "auth_expired":
+        return
+    AUTH_NOTE = "로그인 만료, 공개 목록만 수집(신청 대조 못 함): " + STOP_REASON
+    STOP, STOP_KIND, STOP_REASON = False, "", ""
+    session.headers.pop("Cookie", None)
+    print("로그인 만료 -> 신청 대조 없이 공개 목록만 수집", flush=True)
+
+
 # --- 2026-12-24 개선 1·5·6 공통 헬퍼 ---
 # 1) 타임아웃은 재시도 없이 즉시 중단·기록한다(스킬 무재시도 통일).
 # 5) 신청중 행 신청자수·경쟁률은 이미 연 상세/후보의 최신값으로
@@ -982,6 +1001,8 @@ def parse_status_payload(status=None, reason="", counts=None):
             and status in (None, "not_found"):
         status = STOP_KIND
         reason = STOP_REASON or reason
+    if AUTH_NOTE and not STOP_KIND and status in (None, "not_found"):
+        status, reason = "auth_expired", AUTH_NOTE
     if status is None:
         status = STOP_KIND or ("stopped" if STOP else "ok")
     _reason = reason or STOP_REASON
@@ -2538,6 +2559,7 @@ def main():
                 queue.append(sub)
                 paths.append(sub)
         page = None
+    resume_public_list(session)
     if STOP:
         print(f"{PLATFORM_NAME} 인증/접속 실패로 중단합니다. 재시도하지 않습니다.",
               flush=True)
