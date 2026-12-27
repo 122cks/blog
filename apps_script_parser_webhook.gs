@@ -71,9 +71,9 @@ var PARSER_LOG_SHEET_ = '조회 기록';
 var PARSER_METRIC_SHEET_ = '블로그 지표';
 // 기존 15열 뒤에 새 열을 append한다(기존 열 순서·데이터는 건드리지 않음).
 var PARSER_METRIC_HEADERS_ = ['날짜','플랫폼','등급','로컬 상위%','전체 상위%','노출점수','방문자','이웃수','총점','블지수','일방문자','변동','비고','확인 일시','출처 링크',
-  '지수','상위%','멤버십점수','총방문자','포스팅수','순위','지표기준'];
-var PARSER_METRIC_DETAIL_SHEET_ = '블로그 지표 상세';
-var PARSER_METRIC_DETAIL_HEADERS_ = ['날짜','플랫폼','항목명','값','단위','변동','비고','확인 일시','출처 링크'];
+  '지수','상위%','멤버십점수','총방문자','포스팅수','순위','지표기준','세부 항목'];
+// 2026-12-28: '블로그 지표 상세' 탭을 없애고 세부 항목을 이 열에 합쳤다. 형식: 항목명: 값단위 / 항목명: 값단위
+var PARSER_METRIC_DETAIL_COL_ = '세부 항목';
 var PARSER_TZ_ = 'Asia/Seoul';
 
 // 지표 필드: [시트 열 이름, payload 키, 낮을수록 좋아지는 지표인지]
@@ -1936,7 +1936,7 @@ function cleanParserGarbage_(ss) {
  *                   { itemName: '매너 지수', value: 88, unit: '점' }] }
  * detailItems는 metricItem 안(플랫폼·날짜·확인 일시·출처 링크 상속)이나
  * payload 최상위 detailItems([{ platform, itemName, value, unit, ... }])로 보낼 수 있고,
- * '블로그 지표 상세' 탭에 플랫폼+항목명 날짜 최대 행과 비교해 기록한다.
+ * '블로그 지표' 탭의 같은 플랫폼·날짜 행 '세부 항목' 열에 직전 값과 비교해 기록한다.
  * 상세 항목 방향을 알면 lowerIsBetter: true 또는 direction: 'lower'|'higher'를 함께 보낸다.
  *
  * 플랫폼은 표준명 화이트리스트(PARSER_METRIC_PLATFORMS_)만 받고 별칭은 표준명으로 바꾼다.
@@ -2066,7 +2066,7 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
 
     if (Object.keys(values).length === 0) {
       // 세부지수(detailItems)만 있는 플랫폼(예: 파블로체험단 매너·활동지수)은
-      // 메인 지표 값이 비어도 '블로그 지표' 행을 남긴다. detailItems는
+      // 메인 지표 값이 없으면 행 기록을 세부 항목 단계에 맡긴다. detailItems는
       // item 안뿐 아니라 payload 최상위로도 오므로 양쪽을 확인한다.
       var hasDetails = (Array.isArray(item.detailItems) && item.detailItems.length > 0) ||
         (topDetailItems || []).some(function (d) {
@@ -2076,9 +2076,8 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
         if (ignored.length === ignoredBefore) {
           ignored.push(platform + ': 지표 값 없음');
         }
-        return;
       }
-      diffs.push('세부지수 기록(블로그 지표 상세)');
+      return;
     }
     // 지표기준(periodLabel)만 바뀐 경우는 변동으로 치지 않는다.
     if (prev && diffs.length === 0) {
@@ -2150,10 +2149,22 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
   };
 }
 
-/* detailItems -> '블로그 지표 상세' 플랫폼+항목명별 기록.
- * 비교 기준은 같은 플랫폼+항목명의 날짜 최대 행이고, 같은 날짜면 그 행을 갱신한다.
- * 값이 같으면(숫자 정규화 후) unchanged로 두고 행을 늘리지 않는다.
+/* detailItems -> '블로그 지표' 탭의 '세부 항목' 열 기록.
+ * 비교 기준은 같은 플랫폼에서 그 항목이 적힌 가장 최근 행이다. 같은 날짜 행이 있으면 그 행에 쓰고,
+ * 없으면 값이 바뀌었거나 6일 넘게 기록이 없을 때만 새 행을 추가한다(다른 지표 값은 직전 행을 잇는다).
  */
+function parserDetailParse_(v) {
+  var out = [];
+  parserText_(v).split(' / ').forEach(function (p) {
+    var k = p.indexOf(': ');
+    if (k > 0) out.push([p.slice(0, k).trim(), p.slice(k + 2).trim()]);
+  });
+  return out;
+}
+function parserDetailGet_(list, name) {
+  for (var i = 0; i < list.length; i++) if (list[i][0] === name) return list[i][1];
+  return '';
+}
 function upsertParserMetricDetails_(ss, queue, ignored) {
   var result = { added: 0, updated: 0, unchanged: 0, changes: [], ignored: ignored };
   var entries = [];
@@ -2163,7 +2174,8 @@ function upsertParserMetricDetails_(ss, queue, ignored) {
       result.ignored.push(q.platform + ': 상세 항목 형식 오류(객체 아님) 거부');
       return;
     }
-    var name = parserText_(d.itemName || d.name || d.label || d.title);
+    var name = parserText_(d.itemName || d.name || d.label || d.title)
+      .replace(/ \/ /g, '/').replace(/: /g, ' ');
     if (!name || d.value === '' || d.value === null || d.value === undefined) {
       result.ignored.push(q.platform + ': 상세 항목명/값 없음 거부');
       return;
@@ -2203,78 +2215,96 @@ function upsertParserMetricDetails_(ss, queue, ignored) {
   });
   if (!entries.length) return result;
 
-  var sheet = ss.getSheetByName(PARSER_METRIC_DETAIL_SHEET_);
-  if (!sheet) {
-    sheet = ss.insertSheet(PARSER_METRIC_DETAIL_SHEET_);
-    sheet.getRange(1, 1, 1, PARSER_METRIC_DETAIL_HEADERS_.length)
-      .setValues([PARSER_METRIC_DETAIL_HEADERS_]);
-  }
-  var headers = parserEnsureHeaders_(sheet, PARSER_METRIC_DETAIL_HEADERS_);
+  var sheet = ss.getSheetByName(PARSER_METRIC_SHEET_);
+  var headers = parserEnsureHeaders_(sheet, PARSER_METRIC_HEADERS_);
   var col = parserHeaderMap_(headers);
-  var width = headers.length;
+  var width = headers.length, dc = col[PARSER_METRIC_DETAIL_COL_];
   var lastRow = sheet.getLastRow();
   var rows = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
 
+  var groups = {}, order = [];
   entries.forEach(function (e) {
-    var prevIdx = -1, prevDate = '';
+    var key = e.platform + '|' + e.date;
+    if (!groups[key]) { groups[key] = []; order.push(key); }
+    groups[key].push(e);
+  });
+
+  order.forEach(function (key) {
+    var list = groups[key], platform = list[0].platform, date = list[0].date;
+    var mine = [];   // 이 날짜 이하의 같은 플랫폼 행: 오래된 순
     rows.forEach(function (row, i) {
-      if (parserMetricPlatform_(row[col['플랫폼']]) !== e.platform) return;
-      if (parserText_(row[col['항목명']]) !== e.name) return;
-      var rowDate = parserMetricDate_(row[col['날짜']]);
-      if (!rowDate || rowDate > e.date) return;
-      if (prevIdx < 0 || rowDate >= prevDate) { prevIdx = i; prevDate = rowDate; }
+      if (parserMetricPlatform_(row[col['플랫폼']]) !== platform) return;
+      var rd = parserMetricDate_(row[col['날짜']]);
+      if (rd && rd <= date) mine.push({ i: i, d: rd });
     });
-    var prev = prevIdx >= 0 ? rows[prevIdx] : null;
-    var changeText = '';
-    if (!prev) {
-      changeText = '첫 기록';
-    } else {
-      var oldRaw = prev[col['값']];
-      if (oldRaw === '' || oldRaw === null || oldRaw === undefined) {
-        changeText = '값 ' + e.value + ' (신규)';
-      } else {
-        var oldVal = parserMetricNormalized_(oldRaw);
-        if (String(oldVal) === String(e.value)) { result.unchanged++; return; }
-        var arrow = '';
-        if (e.lowerIsBetter !== null &&
-            typeof oldVal === 'number' && typeof e.value === 'number') {
-          var better = e.lowerIsBetter ? e.value < oldVal : e.value > oldVal;
-          arrow = better ? ' ↑좋아짐' : ' ↓나빠짐';
-        }
-        changeText = '값 ' + oldVal + '→' + e.value + arrow;
+    mine.sort(function (a, b) { return a.d < b.d ? -1 : a.d > b.d ? 1 : a.i - b.i; });
+    var last = mine.length ? mine[mine.length - 1] : null;
+    var same = last && last.d === date ? last : null;
+    var cell = same ? parserDetailParse_(rows[same.i][dc]) : [];
+    var diffs = [];
+    list.forEach(function (e) {
+      var text = String(e.value) + e.unit, old = '';
+      for (var k = mine.length - 1; k >= 0 && !old; k--) {
+        old = parserDetailGet_(parserDetailParse_(rows[mine[k].i][dc]), e.name);
       }
-    }
-
-    var sameDate = !!(prev && prevDate === e.date);
-    var row = new Array(width).fill('');
-    function set(h, v) { if (h in col && v !== '' && v !== null && v !== undefined) row[col[h]] = v; }
-    set('날짜', e.date);
-    set('플랫폼', e.platform);
-    set('항목명', e.name);
-    set('값', e.value);
-    // 같은 날짜 갱신 때는 빈 단위·비고·확인 일시·출처 링크로 기존 값을 지우지 않는다.
-    set('단위', e.unit || (sameDate ? parserText_(prev[col['단위']]) : ''));
-    set('변동', changeText);
-    set('비고', e.note || (sameDate ? parserText_(prev[col['비고']]) : ''));
-    set('확인 일시', e.checkedAt || (sameDate ? parserText_(prev[col['확인 일시']]) : ''));
-    set('출처 링크', e.sourceUrl || (sameDate ? parserText_(prev[col['출처 링크']]) : ''));
-
-    if (sameDate) {
-      var detailChanged = [];
-      row.forEach(function (v, i) {
-        if (v !== '' && String(rows[prevIdx][i]) !== String(v)) {
-          rows[prevIdx][i] = v;
-          detailChanged.push(i);
+      if (!old) {
+        diffs.push(e.name + ' ' + text + ' (신규)');
+        result.added++;
+      } else if (old.replace(/점$/, '') !== text.replace(/점$/, '')) {
+        var a = parseFloat(old), b = parseFloat(text), arrow = '';
+        if (e.lowerIsBetter !== null && typeof e.value === 'number' && !isNaN(a) && a !== b) {
+          arrow = (e.lowerIsBetter ? b < a : b > a) ? ' ↑좋아짐' : ' ↓나빠짐';
         }
-      });
-      parserWriteChangedCells_(sheet, prevIdx + 2, rows[prevIdx], detailChanged);
-      result.updated++;
+        diffs.push(e.name + ' ' + old + '→' + text + arrow);
+        result.updated++;
+      } else {
+        result.unchanged++;
+      }
+      var hit = false;
+      cell.forEach(function (c) { if (c[0] === e.name) { c[1] = text; hit = true; } });
+      if (!hit) cell.push([e.name, text]);
+    });
+    var cellText = cell.map(function (c) { return c[0] + ': ' + c[1]; }).join(' / ');
+    var gap = last ? Math.round((new Date(date + 'T00:00:00') -
+      new Date(last.d + 'T00:00:00')) / 86400000) : 999;
+    if (!same && last && !diffs.length && gap < 6) return;
+
+    var pick = function (f) {
+      for (var i = 0; i < list.length; i++) if (list[i][f]) return list[i][f];
+      return '';
+    };
+    if (same) {
+      var cur = rows[same.i], changed = [];
+      var put = function (h, v) {
+        if (!(h in col) || v === '' || String(cur[col[h]]) === String(v)) return;
+        cur[col[h]] = v;
+        changed.push(col[h]);
+      };
+      put(PARSER_METRIC_DETAIL_COL_, cellText);
+      if (diffs.length) {
+        var was = parserText_(cur[col['변동']]);
+        if (was !== '첫 기록') {
+          put('변동', (was && was !== '변동 없음' ? was + ', ' : '') + diffs.join(', '));
+        }
+      }
+      parserWriteChangedCells_(sheet, same.i + 2, cur, changed);
     } else {
+      var row = new Array(width).fill('');
+      if (last) {
+        PARSER_METRIC_FIELDS_.forEach(function (f) { row[col[f[0]]] = rows[last.i][col[f[0]]]; });
+        row[col['지표기준']] = rows[last.i][col['지표기준']];
+      }
+      row[col['날짜']] = date;
+      row[col['플랫폼']] = platform;
+      row[dc] = cellText;
+      row[col['변동']] = !last ? '첫 기록' : (diffs.length ? diffs.join(', ') : '변동 없음');
+      row[col['비고']] = pick('note');
+      row[col['확인 일시']] = pick('checkedAt');
+      row[col['출처 링크']] = pick('sourceUrl');
       sheet.appendRow(row);
       rows.push(row);
-      result.added++;
     }
-    result.changes.push(e.platform + ' ' + e.name + ': ' + changeText);
+    if (diffs.length) result.changes.push(platform + ': ' + diffs.join(', '));
   });
   return result;
 }
