@@ -1550,6 +1550,7 @@ def parse_cards(page, applied=False):
     matches = list(CARD_LINK_RE.finditer(page))
     # 신청 목록에서는 카드 클래스 마커로 거르지 않는다. 하단 추천
     # 카드에만 마커가 있으면 실제 신청 카드가 탈락한다.
+    marked = []
     if CARD_CLASS_MARKER and not applied:
         marked = [m for m in matches
                   if CARD_CLASS_MARKER in page[max(0, m.start() - 80):m.start()]]
@@ -1560,7 +1561,16 @@ def parse_cards(page, applied=False):
         _href, cid = _match_href_id(m)
         end = matches[i + 1].start() if i + 1 < len(matches) else m.start() + 12000
         prev_end = matches[i - 1].end() if i > 0 else 0
-        start = m.start() if applied else max(prev_end, m.start() - 600)
+        # 카드 클래스 마커가 붙은 링크는 카드 맨 앞(<a class=... href=...>)이다.
+        # 앞 600자를 포함하면 앞 카드 끝의 '신청 n/m'을 이 카드의 숫자로
+        # 읽는다(2026-12-27 확인: 인현통닭 47/7을 앞 카드 9/1로 기록).
+        # 태그 시작(<a)부터 잘라 자기 카드만 본다.
+        if applied:
+            start = m.start()
+        elif marked:
+            start = max(prev_end, page.rfind("<", 0, m.start()))
+        else:
+            start = max(prev_end, m.start() - 600)
         inner = page[start:min(end, m.start() + 12000)]
         card = card_dict(urljoin(BASE_URL, html.unescape(_href)), cid, inner)
         # 같은 캠페인이 중복되면 필드 단위로 병합한다(제공 있는 쪽 채택).
