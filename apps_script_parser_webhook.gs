@@ -335,6 +335,7 @@ function handleParserPayload_(data) {
         result.parseStatusDuplicate = p.duplicate;
       });
     }
+    runStage_('오래된 행 보관', function () { parserArchiveDaily_(ss, false); });
   } catch (err) {
     // 기존 웹훅 응답을 깨지 않도록 오류는 응답 필드로만 알린다.
     stageErrors.push(String(err && err.message ? err.message : err).slice(0, 200));
@@ -999,6 +1000,33 @@ function parserCandidateLastCheckedIso_(row, col) {
   return best;
 }
 
+// 알짜 조건(지역·제공·경쟁률·시간)에 맞아 만료를 미룰 행인지 본다.
+// 부평·서구/서해구·청라·계양·부천·강서 4만원, 고양·김포 7만원, 그 밖의 포함
+// 지역 5만원 이상. 금액이 없으면 2인·세트처럼 메뉴가 구체적일 때만 남긴다.
+function parserStaleHold_(row, col, applyIso, todayIso, status) {
+  if (!applyIso || applyIso < todayIso) return false;
+  if (/^(미선정|종료|만료|취소)/.test(status)) return false;
+  var regionText = parserRowText_(row, col, '지역');
+  var name = parserRowText_(row, col, '업체명');
+  var region = parserRegionKind_(regionText, name);
+  if (region.kind !== '포함' && region.kind !== '김포') return false;
+  var offer = parserRowText_(row, col, '제공');
+  var amount = parserOfferAmount_(offer);
+  var place = regionText + ' ' + name;
+  var need = region.kind === '김포' || /고양|일산|덕양/.test(place) ? 70000
+    : (/부평|청라|서해|서구|계양|부천|소사|오정|송내|강서|마곡|화곡|발산|등촌|가양|방화|염창/
+        .test(place) ? 40000 : 50000);
+  if (amount !== '' && amount < need) return false;
+  if (amount === '' && !/2인|세트|코스|뷔페|무한리필|모둠|모듬|숙박/.test(offer)) return false;
+  var ratio = parserCandidateRatio_(row, col).ratio;
+  var limit = /리뷰노트/.test(parserRowText_(row, col, '플랫폼')) ? 40 : 20;
+  if (ratio !== '' && ratio > limit && !(amount !== '' && amount >= 80000)) return false;
+  var time = parserTimeClass_(parserRowText_(row, col, '체험시간'),
+    parserRowText_(row, col, '가능 요일'), parserRowText_(row, col, '불가 요일'));
+  if (time.kind === '부적합' && !(amount !== '' && amount >= 150000)) return false;
+  return true;
+}
+
 function parserRecomputeCandidateDerived_(row, col, parserHint,
     missingReasons) {
   var changed = [];
@@ -1079,6 +1107,11 @@ function parserRecomputeCandidateDerived_(row, col, parserHint,
   var staleChecked = !!lastCheckedIso &&
     !parserIsAppliedStatus_(status) &&
     Math.round((today - new Date(lastCheckedIso + 'T00:00:00')) / 86400000) >= 3;
+  // 알짜 조건에 맞고 신청 마감이 남은 행은 3일이 지나도 만료시키지 않고
+  // '마감 전 재확인'으로 남긴다(2026-12-28 사용자 승인).
+  var staleHold = staleChecked && parserStaleHold_(row, col, applyIso,
+    todayIso, status);
+  if (staleHold) staleChecked = false;
   var expiry;
   if (staleChecked) expiry = '만료';
   else if (status === '만료' || status === '종료') expiry = '만료';
@@ -1166,6 +1199,7 @@ function parserRecomputeCandidateDerived_(row, col, parserHint,
   if (!hasLink) needs.push('링크');
   if (cr.ratio === '' && cr.applicants === '') needs.push('경쟁률');
   if (check.indexOf('대조 완료') !== 0) needs.push('신청목록 대조');
+  if (staleHold) needs.push('마감 전 재확인');
   parserForceSet_(row, col, changed, '보완 필요',
     needs.length ? needs.join(', ') : '없음');
 
@@ -1181,6 +1215,7 @@ function parserRecomputeCandidateDerived_(row, col, parserHint,
       : '신청목록 대조 불가');
   if (!hasLink) caveats.push('링크 미확보');
   if (expiry === '확인 불가') caveats.push('만료 여부 확인 불가');
+  if (staleHold) caveats.push('마감 전 재확인(마지막 확인 ' + lastCheckedIso + ')');
 
   var recommend, reason;
   if (parserIsAppliedStatus_(status)) {
@@ -1420,6 +1455,7 @@ function parserCleanLink_(v) {
 function parserCleanOffer_(v) {
   var s = parserStripHtml_(v);
   if (!s || s.indexOf('href=') === 0 || parserIsPlaceholder_(s)) return '';
+  if (parserIsOfferGarbage_(s)) return '';
   // CSS 클래스 토큰 잔재('qz-collapse' 등)는 제공이 아니다.
   if (/^[a-z][a-z0-9_-]*$/.test(s)) return '';
   var good = /\d[\d,]*\s*(원|만원)|식사권|이용권|체험권|세트|인분|코스|무료|제공|상품권|\d+인/.test(s);
@@ -1434,7 +1470,8 @@ function parserCleanOffer_(v) {
 function parserIsOfferGarbage_(v) {
   var s = parserText_(v);
   return /^href=/.test(s) || /^[a-z][a-z0-9_-]*$/.test(s) ||
-    /확인하시어|환불해야|신청해주시기|유의사항을 확인/.test(s);
+    /확인하시어|환불해야|신청해주시기|유의사항을 확인/.test(s) ||
+    /^제공 ?내역$|type="?hidden|체험기간 연장이 불가능|^(서울|경기|인천)[^\[]{1,8}\]$/.test(s);
 }
 
 /* ---------------- '블로그 체험단' N~U열 빈칸 채움 ----------------
@@ -2044,7 +2081,12 @@ function upsertParserMetrics_(ss, items, topDetailItems) {
       diffs.push('세부지수 기록(블로그 지표 상세)');
     }
     // 지표기준(periodLabel)만 바뀐 경우는 변동으로 치지 않는다.
-    if (prev && diffs.length === 0) { unchanged++; return; }
+    if (prev && diffs.length === 0) {
+      // 값이 그대로여도 6일 넘게 기록이 없으면 '변동 없음' 행을 남긴다(주 1회 기록).
+      if (Math.round((new Date(date + 'T00:00:00') -
+          new Date(prevDate + 'T00:00:00')) / 86400000) < 6) { unchanged++; return; }
+      diffs.push('변동 없음');
+    }
 
     var changeText = !prev ? '첫 기록' : diffs.join(', ');
     var sameDate = !!(prev && prevDate === date);
@@ -2627,6 +2669,106 @@ function appendParserStatus_(ss, st, candidateResult) {
   });
   sheet.appendRow(row);
   return { appended: 1, duplicate: 0 };
+}
+
+/* ---------------- 오래된 행 보관 (2026-12-28 사용자 승인) ----------------
+ * 하루 한 번, '후보 상태'의 만료 행과 '조회 기록'의 14일 지난 행을 보관 탭으로 옮긴다.
+ * 신청내역에서 아직 진행 중인 캠페인은 옮기지 않는다. 보관 탭에 다 들어간 것을
+ * 확인한 뒤에만 원래 행을 지운다. 호출 쪽이 스크립트 락을 잡고 있어야 한다.
+ */
+var PARSER_CANDIDATE_ARCHIVE_ = '보관_후보 상태';
+var PARSER_LOG_ARCHIVE_ = '보관_조회 기록';
+var PARSER_LOG_KEEP_DAYS_ = 14;
+
+function parserArchiveDaily_(ss, force) {
+  var props = PropertiesService.getScriptProperties();
+  var today = parserTodayKst_();
+  var todayIso = parserIsoDate_(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  if (!force && props.getProperty('PARSER_ARCHIVE_DATE') === todayIso) return null;
+  props.setProperty('PARSER_ARCHIVE_DATE', todayIso);
+
+  var active = {};
+  var applied = ss.getSheetByName('신청내역');
+  if (applied && applied.getLastRow() > 1) {
+    var av = applied.getDataRange().getValues();
+    var ac = parserHeaderMap_(av[0]);
+    av.slice(1).forEach(function (r) {
+      var id = parserRowText_(r, ac, '캠페인ID');
+      if (id && /^(신청중|선정)/.test(parserRowText_(r, ac, '신청 상태') ||
+          parserRowText_(r, ac, '상태'))) active[id] = true;
+    });
+  }
+  var cand = parserArchiveRows_(ss, PARSER_CANDIDATE_SHEET_, PARSER_CANDIDATE_ARCHIVE_,
+    function (row, col) {
+      return parserRowText_(row, col, '만료 여부') === '만료' &&
+        !parserIsAppliedStatus_(parserRowText_(row, col, '신청 상태')) &&
+        !active[parserRowText_(row, col, '캠페인ID')];
+    });
+  var cut = new Date(today.getTime() - PARSER_LOG_KEEP_DAYS_ * 86400000);
+  var cutIso = parserIsoDate_(cut.getFullYear(), cut.getMonth() + 1, cut.getDate());
+  var logs = parserArchiveRows_(ss, PARSER_LOG_SHEET_, PARSER_LOG_ARCHIVE_,
+    function (row) {
+      var v = row[0];
+      var iso = v instanceof Date ? Utilities.formatDate(v, PARSER_TZ_, 'yyyy-MM-dd')
+        : parserText_(v).slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(iso) && iso < cutIso;
+    });
+  return { candidates: cand, logs: logs };
+}
+
+function parserArchiveRows_(ss, srcName, arcName, shouldMove) {
+  var src = ss.getSheetByName(srcName);
+  if (!src || src.getLastRow() < 3) return 0;
+  var width = src.getLastColumn();
+  var last = src.getLastRow();
+  var values = src.getRange(1, 1, last, width).getValues();
+  var col = parserHeaderMap_(values[0]);
+  var picks = [];
+  for (var i = 1; i < values.length; i++) if (shouldMove(values[i], col)) picks.push(i + 1);
+  // 데이터 행을 전부 지울 수는 없으므로 최소 한 행은 남긴다.
+  if (picks.length >= last - 1) picks.pop();
+  if (!picks.length) return 0;
+
+  var arc = ss.getSheetByName(arcName);
+  if (!arc) {
+    arc = ss.insertSheet(arcName, ss.getNumSheets());
+    src.getRange(1, 1, 1, width).copyTo(arc.getRange(1, 1));
+    arc.setFrozenRows(1);
+    arc.hideSheet();
+  } else if (String(arc.getRange(1, 1, 1, width).getValues()[0]) !== String(values[0])) {
+    throw new Error(arcName + ' 머리글이 달라 옮기지 않음');
+  }
+  if (arc.getMaxColumns() < width) {
+    arc.insertColumnsAfter(arc.getMaxColumns(), width - arc.getMaxColumns());
+  }
+  var start = arc.getLastRow() + 1;
+  var endRow = start + picks.length - 1;
+  if (arc.getMaxRows() < endRow) arc.insertRowsAfter(arc.getMaxRows(), endRow - arc.getMaxRows());
+
+  // 이어진 행끼리 묶어 서식까지 복사한다. 값만 복사하면 글자로 저장된
+  // 숫자·날짜와 '20:1' 같은 경쟁률이 다른 형식으로 바뀐다.
+  var groups = [];
+  picks.forEach(function (r) {
+    var g = groups[groups.length - 1];
+    if (g && g.row + g.count === r) g.count++; else groups.push({ row: r, count: 1 });
+  });
+  var at = start;
+  groups.forEach(function (g) {
+    src.getRange(g.row, 1, g.count, width).copyTo(arc.getRange(at, 1));
+    at += g.count;
+  });
+  arc.clearConditionalFormatRules();
+  SpreadsheetApp.flush();
+  var saved = arc.getRange(start, 1, picks.length, width).getValues();
+  picks.forEach(function (r, k) {
+    if (JSON.stringify(saved[k]) !== JSON.stringify(values[r - 1])) {
+      arc.getRange(start, 1, picks.length, width).clear();
+      throw new Error(arcName + ' 확인 실패(' + r + '행), 원래 행은 지우지 않음');
+    }
+  });
+  for (var d = groups.length - 1; d >= 0; d--) src.deleteRows(groups[d].row, groups[d].count);
+  src.insertRowsAfter(src.getMaxRows(), picks.length);
+  return picks.length;
 }
 
 /* ---------------- 공통 도우미 ---------------- */
