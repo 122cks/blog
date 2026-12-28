@@ -1027,6 +1027,24 @@ function parserStaleHold_(row, col, applyIso, todayIso, status) {
   return true;
 }
 
+// 음식점·카페가 아닌 캠페인(미용·안경·세차·강습 등)인지 본다(2026-12-29).
+// 저장소 candidate_filter_common.py의 is_non_food와 같은 기준이다.
+// 추천 여부는 실행 때마다 새로 계산되므로 여기서 걸러야 되돌아가지 않는다.
+var PARSER_NON_FOOD_RE_ = /헤어(?!질)|브로우|눈썹|반영구|필라테스|(?<!필)요가(?!든)|골프|왁싱|마사지|테라피|에스테틱|네일|학원|레슨|\bpt\b|안경|콘택트\s*렌즈|수강|강습|뷰티(?!풀)|(?<![가-힣])신점|보살|타로|(?<!회)사주|상담|테일러|셔츠|세차|문신|타투|염색|(?<!요거)커트(?!러리)|컷트|바버|미용|두피|각질|산소케어|웰니스|헬스|피트니스|점핑|스터디|스튜디오|사진관|액자|한의원|의원|치과|병원|클리닉|힐링센터|태닝|스파(?!게티|이시|이스|클|크)|(?<![가-힣])펌(?!킨|프)|수영장|스윔|클라이밍|볼링|방탈출|꽃집|플라워|꽃다발|세탁|인테리어|반려견\s*미용|스킨(?!십)|에스떼|메이크업|윤곽|체형|재활|바디\s*(?:관리|케어)|셀룰라이트|아크네|리프팅|매트리스|카페트|리셋\s*케어|속\s*눈썹|안마|도수|LDM|탈모|관리\s*1\s*회|1\s*회\s*관리|발레|복싱|주짓수|태권도|향수|조향|원데이\s*클래스|(?<!무)한복(?!어|집)|가발|가르마/i;
+var PARSER_FOOD_RE_ = /식사|국밥|고기|한우|갈비|삼겹|곱창|족발|보쌈|치킨|피자|파스타|초밥|(?<!\d)(?<!\d )회\b|횟집|짬뽕|탕수육|국수|냉면|찌개|전골|샤브|커피|음료|디저트|케이크|베이커리|브런치|돈까스|덮밥|김밥|떡볶이|메뉴|식당|오마카세|코스\s*요리/;
+var PARSER_SKIN_RE_ = /피부\s*(?:관리|과|샵|케어)/;
+var PARSER_STRONG_NON_FOOD_RE_ = /소개팅|웨딩\s*(?:홀|상담)|코어\s*체험|결혼\s*상담/;
+var PARSER_BODY_NAME_RE_ = /[가-힣]바디(?![가-힣])/;
+function parserIsNonFood_(name, offer) {
+  name = String(name || '');
+  offer = String(offer || '').slice(0, 200);
+  if (PARSER_NON_FOOD_RE_.test(name) || PARSER_SKIN_RE_.test(name) ||
+      PARSER_BODY_NAME_RE_.test(name) ||
+      PARSER_STRONG_NON_FOOD_RE_.test(name + '\n' + offer)) return true;
+  if (!PARSER_NON_FOOD_RE_.test(offer) && !PARSER_SKIN_RE_.test(offer)) return false;
+  return !PARSER_FOOD_RE_.test(name + '\n' + offer);
+}
+
 function parserRecomputeCandidateDerived_(row, col, parserHint,
     missingReasons) {
   var changed = [];
@@ -1230,6 +1248,10 @@ function parserRecomputeCandidateDerived_(row, col, parserHint,
       ? '마지막 확인 ' + lastCheckedIso + ', 3일 이상 미확인이라 만료 처리' +
         (applyIso ? ' (신청 마감 ' + applyIso + ')' : '')
       : (applyIso ? '신청 마감 ' + applyIso + ' 경과' : '마감 경과/종료');
+  } else if (parserIsNonFood_(parserRowText_(row, col, '업체명'),
+             parserRowText_(row, col, '제공'))) {
+    recommend = '제외(비음식)';
+    reason = '음식점·카페가 아닌 캠페인';
   } else if (region.kind === '제외') {
     recommend = '제외(제외지역)';
     reason = '제외지역(' + region.token + ')';
