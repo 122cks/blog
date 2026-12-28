@@ -198,7 +198,7 @@ PARSE_STARTED_AT = ""
 PROFILE_METRIC = {}
 STOP_KIND = ""
 STOP_REASON = ""
-# 로그인이 만료돼 공개 목록·상세만 읽는 회차(신청 대조 못 함).
+# 로그인이 만료돼 공개 목록만 읽는 회차(상세·신청 대조 못 함).
 PUBLIC_ONLY = False
 
 
@@ -3396,13 +3396,13 @@ def main():
     candidate_items = []
     candidate_detail_calls = 0
     # 로그인 만료(401 등)면 인증 헤더를 떼고 누구나 보는 공개 목록만
-    # 읽는다(2026-12-29 로그인 없이 200 확인). 접속 횟수 상한은 같다.
+    # 읽고 상세는 열지 않는다. 접속 횟수 상한은 같다.
     # 403·429·타임아웃은 제한 신호라 기존대로 전부 멈춘다.
     if STOP_REQUESTS and STOP_KIND == "auth_expired":
         PUBLIC_ONLY = True
         STOP_REQUESTS = False
         rate_limited = False
-        STOP_REASON += " -> 공개 목록만 수집(신청 대조 못 함)"
+        STOP_REASON += " -> 공개 목록만 수집(상세·신청 대조 못 함)"
         for _h in ("Cookie", "Authorization"):
             session.headers.pop(_h, None)
         session.cookies.clear()
@@ -3419,7 +3419,9 @@ def main():
     # 더, 총 상한 DEFAULT_MAX_DETAIL_CALLS 그대로)으로 후보 빈칸을
     # 보완한다. _main_detail_priority의 핵심 빈칸 티어(리뷰마감·
     # 체험시간) 순이라 그 빈칸이 있는 본 후보부터 연다.
-    if candidate_items and not STOP_REQUESTS and not rate_limited:
+    # 공개로 열리는 것은 목록뿐이고 상세는 401이다(2026-12-29 실행 확인).
+    if candidate_items and not STOP_REQUESTS and not rate_limited \
+            and not PUBLIC_ONLY:
         # 알짜(제공·경쟁률 기준)를 먼저, 회차마다 다른 후보를 연다.
         _ordered = sorted(candidate_items, key=_main_detail_priority)
         _turn = get_kst_now().date().toordinal() * 4 + candidate_slot()
