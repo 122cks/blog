@@ -1952,7 +1952,8 @@ def extract_dday_deadline(text):
     today = get_kst_now().date()
     if re.search(r"오늘\s*마감|D\s*-\s*day\b", text, re.I):
         return today.isoformat()
-    if re.search(r"내일\s*마감", text):
+    # 강남맛집 카드 표기 "마감임박(하루전)"은 내일 마감이다.
+    if re.search(r"내일\s*마감|마감\s*임박\s*\(?\s*하루\s*전", text):
         return (today + timedelta(days=1)).isoformat()
     if re.search(r"모레\s*마감", text):
         return (today + timedelta(days=2)).isoformat()
@@ -2420,7 +2421,7 @@ _OTHER_AREA_RE = re.compile(
 # 음식점·카페가 아닌 캠페인(업체명·제공 문구 기준).
 _NON_FOOD_RE = re.compile(
     r"헤어|브로우|눈썹|반영구|필라테스|요가|골프|왁싱|마사지|테라피|"
-    r"에스테틱|네일|학원|레슨|\bpt\b|안경|신점|보살|타로|사주|상담|"
+    r"에스테틱|네일|학원|레슨|\bpt\b|안경|수강|강습|뷰티|신점|보살|타로|사주|상담|"
     r"테일러|셔츠|세차|문신|타투|염색|커트(?!러리)|컷트|바버|미용|두피|"
     r"피부|각질|산소케어|웰니스|헬스|피트니스|점핑|스터디|스튜디오|사진관|"
     r"액자|한의원|의원|치과|병원|클리닉|힐링센터|"
