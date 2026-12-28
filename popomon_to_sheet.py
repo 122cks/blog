@@ -40,7 +40,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urljoin
 
+import json
 import requests
+
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
 
 BASE_URL = "https://popomon.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -56,7 +60,27 @@ MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
-SEARCH_URLS = [('메인', '/')]
+# 화면은 목록을 JSON 주소로 따로 불러온다(2026-12-29 화면 요청 확인).
+# pageNum은 쪽 번호가 아니라 시작 위치라 12씩 늘린다. 마감 임박순이라
+# 모든 캠페인이 마감 전에 한 번은 앞쪽에 온다.
+_LIST_API = ("/api_p/campaign/fetch_getcampaignlist?searchAlign=deadline"
+             "&bigRecruitType=Lvisiting&recruitType=visiting"
+             "&interestsFilter=RESTAURANT")
+
+
+def _list_api_url(regions, start):
+    return (_LIST_API + "".join(
+        "&regionFilter[]=" + quote(r) for r in regions)
+        + f"&pageNum={start}&snsSubFilter=")
+
+
+_REGION_GROUPS = regions_for_now(
+    [("강서·영등포", ("서울 > 강서구", "서울 > 영등포구")),
+     ("부천", ("경기 > 부천시",))],
+    [("부평·계양·서해", ("인천 > 부평구", "인천 > 계양구", "인천 > 서해구")),
+     ("김포·고양", ("경기 > 김포시", "경기 > 고양시"))])
+SEARCH_URLS = [(f"{name} {start + 1}번째부터", _list_api_url(regions, start))
+               for name, regions in _REGION_GROUPS for start in (0, 12)]
 # 포포몬은 Next.js(/next/mycampaign)라 메인 카드가 SSR <a>가 아니라
 # RSC 페이로드(\"href\":\"/next/campaign/123\")에만 있을 수 있다.
 # 평문 href만 보면 스캔 0건이 되므로(2026-12-21 강제 실행) www·
@@ -2221,6 +2245,40 @@ def applied_has_blanks(items):
         for it in items)
 
 
+def parse_list_api(page):
+    """목록 JSON(contentsData)을 카드로 바꾼다. 아니면 빈 목록."""
+    try:
+        rows = json.loads(page or "")["data"]["contentsData"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    cards = []
+    for x in rows:
+        cid = _s(x.get("C_idx"))
+        title = clean(_s(x.get("C_title")))
+        if not cid or not title or _s(x.get("C_state")) != "ONGOING":
+            continue
+        m = re.match(r"\[([^\]]{1,30})\]\s*(.+)", title)
+        channel = _s(x.get("CS_type")).upper()
+        if not channel.startswith("BLOG"):
+            continue  # 블로그가 아닌 채널(클립·릴스·샤오홍슈 등)
+        end = _s(x.get("C_regi_end_date"))[:10]
+        offer = clean(_s(x.get("C_provision")))
+        applicants = _to_int(x.get("C_volunteer_count"))
+        recruit = _to_int(x.get("C_choice_count"))
+        cards.append({
+            "campaignId": cid,
+            "link": f"{BASE_URL}/next/campaign/{cid}",
+            "region": m.group(1).replace("/", " ") if m else "",
+            "name": m.group(2).strip() if m else title,
+            "offer": offer, "applicants": applicants, "recruit": recruit,
+            "apply_end": end, "dday": "",
+            "text": f"{title}\n{offer}\n블로그 방문형\n"
+                    f"신청 {applicants} / 모집 {recruit}\n신청 마감 {end}",
+            "nameRecovered": False, "nameBroken": False,
+        })
+    return cards
+
+
 def candidate_evaluation(c, applied_ids, seen_ids):
     """(후보/추천 상태, 탈락 사유 키) 반환. 통과면 사유 키는 빈 문자열.
 
@@ -2236,6 +2294,8 @@ def candidate_evaluation(c, applied_ids, seen_ids):
     c["name"] = _sanitize_name(c.get("name") or "")
     if not c["link"] or not c["name"]:
         return "", "missing_link_name"
+    if is_non_food(c["name"], c.get("offer", "")):
+        return "", "channel"
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return "", "channel"
@@ -2809,7 +2869,7 @@ def main():
 
     def collect(label, page):
         diag = {}
-        cards = parse_json_cards(page)
+        cards = parse_list_api(page) or parse_json_cards(page)
         if cards:
             diag = {"source": "json", "linkMatches": len(cards),
                     "cards": len(cards), "pageChars": len(page or "")}
@@ -2880,7 +2940,8 @@ def main():
             scan_stats["candidateFallback"] = 1
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

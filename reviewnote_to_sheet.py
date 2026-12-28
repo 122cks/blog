@@ -6,17 +6,24 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
+from candidate_filter_common import cap_candidates, is_non_food, rotate
+
 # 리뷰노트 서버 접속 완전 차단 스위치 (제한 해제 후 False로 변경하면 재개)
 REVIEWNOTE_PAUSED = False
 
 REVIEWNOTE_API_URL = os.environ.get("REVIEWNOTE_API_URL", "").strip()
 DEFAULT_APPLIED_API_URL = (
     "https://www.reviewnote.co.kr/api/v2/applies/myCampaigns"
-    "?tab=all&page=1&limit=100"
+    "?tab=all&page=0&limit=100"
 )
 REVIEWNOTE_APPLIED_API_URL = (
     os.environ.get("REVIEWNOTE_APPLIED_API_URL", "").strip() or DEFAULT_APPLIED_API_URL
 )
+# 신청 목록의 쪽 번호는 0부터다. page=1로 시작하면 신청중·선정이 모인 첫
+# 28건을 건너뛴다(2026-12-29 화면 요청 주소로 확인). Secret에 옛 주소가
+# 남아 있어도 항상 첫 쪽부터 읽는다.
+REVIEWNOTE_APPLIED_API_URL = re.sub(
+    r"([?&]page=)\d+", r"\g<1>0", REVIEWNOTE_APPLIED_API_URL)
 REVIEWNOTE_PROFILE_URL = os.environ.get("REVIEWNOTE_PROFILE_URL", "").strip()
 REVIEWNOTE_AUTH = os.environ.get("REVIEWNOTE_AUTH", "").strip()
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -1917,6 +1924,12 @@ def fetch_campaigns_paginated(session, base_url, target_count=TARGET_COUNT,
             and page_sizes[0] > 0 and page_sizes[-1] >= page_sizes[0])
         or (len(page_sizes) > 1 and page_sizes[-1] > 0
             and duplicate_scanned >= page_sizes[-1]))
+    # 최신순 목록이라 마지막 쪽이 모두 끝난 건이면 뒤쪽도 지난 건이다.
+    if truncated and len(page_sizes) > 1 and page_sizes[-1]:
+        tail = collected[-page_sizes[-1]:]
+        if all(map_status_label(c) in EXCLUDED_APPLIED_STATUSES
+               for c in tail):
+            truncated = False
     if stats is not None:
         stats.update({
             "scanned": scanned_raw,
@@ -2384,7 +2397,11 @@ def raw_apply_statuses(campaign):
     values = []
     if not isinstance(campaign, dict):
         return values
-    for key in ("_applyStatus", "applyStatus", "status"):
+    # 신청 레코드에 상태가 따로 있으면 캠페인 자체의 status는 보지 않는다.
+    # 캠페인의 SELECT는 '선정 진행 단계'라 신청중 건이 선정으로 바뀐다.
+    own_status = campaign.get("_applyStatus") or campaign.get("applyStatus")
+    for key in (("_applyStatus", "applyStatus") if own_status
+                else ("_applyStatus", "applyStatus", "status")):
         value = str(campaign.get(key) or "").strip().upper()
         if value and value not in values:
             values.append(value)
@@ -2532,23 +2549,19 @@ def parse_region(c):
 
 
 CANDIDATE_LIST_API = "https://www.reviewnote.co.kr/api/v2/campaigns"
-CANDIDATE_MAX_PAGES = 2
-# 서버 페이지 단위는 16건이라 limit=96인 첫 요청이 0~95건을 받고,
-# page=1은 16~31건(전부 중복)을 돌려준다(2026-12-22 실측 96+16
-# 전부 중복). 두 번째 요청은 page=6(96건째부터)으로 보내야 새
-# 구간을 본다. 요청 횟수는 최대 2회 그대로다.
-CANDIDATE_PAGE_STEP = 6
-# 두 번째 요청 회전 탐색(2026-12-24): 실측 스캔이 매 회차 96+16=112건에서
-# 멈춰, 전체가 112건인지 page>0에서 limit이 16건으로 잘리는지 구분이
-# 안 됐다. 요청 횟수(최대 2회)·limit(96)은 그대로 두고, 보고 전 회차
-# (슬롯 0·2)는 기존 page=6(96~111건)을 유지해 보고 신선도를 지키고,
-# 나머지 회차(슬롯 1·3)만 page=7(112~127건)·page=8(128~143건)을
-# 탐색한다. 후보는 시트 '후보 상태'에 upsert로 누적되므로 탐색 회차에
-# 찾은 포함지역 후보가 다음 보고에 그대로 남는다. 탐색 페이지가
-# 0건이면 전체 112건 이하라는 근거가 조회 기록(page 표기+96+0)에
-# 남고, 새 카드가 오면 그만큼 포함지역 누락이 줄어든다.
-CANDIDATE_SECOND_PAGES_BY_SLOT = (6, 7, 6, 8)
-CANDIDATE_ALLOWED_PAGES = (0, 6, 7, 8)
+CANDIDATE_MAX_PAGES = 4  # 지역 묶음 4개, 묶음당 1쪽
+# 2026-12-29: 전국 목록 112건 중 우리 지역은 13건뿐이라 화면의 지역
+# 선택과 같은 city·gugunSelected로 받는다(구 번호는 /api/v2/sidos 기준).
+# 부평 184, 계양 174, 서해 307 / 강서 139, 영등포 149 /
+# 부천 115, 김포 109, 고양 84. 회차마다 묶음을 바꿔 양이 많은 곳을 나눈다.
+CANDIDATE_REGION_QUERIES = (
+    (("인천", "184|174|307"), ("서울", "139"), ("서울", "149"),
+     ("경기", "115|109|84")),
+    (("인천", "184|174|307"), ("서울", "139|149"), ("경기", "115"),
+     ("경기", "109|84")),
+)
+CANDIDATE_ORDER = "popular"
+CANDIDATE_MAX_RATIO = 40
 CANDIDATE_PAGE_SIZE = 96
 CANDIDATE_MIN_PAGE_SIZE = 96
 CANDIDATE_DEFAULT_PAGE_SIZE = 16
@@ -2568,7 +2581,8 @@ def _reset_candidate_coverage():
         "candidatePagesRequested": 0,
         "candidatePage0Size": 0,
         "candidatePage1Size": 0,
-        "candidateSecondPage": CANDIDATE_PAGE_STEP,
+        "candidateNonFoodExcluded": 0,
+        "candidatePassed": 0,
         "candidateScanned": 0,
         "candidateUniqueScanned": 0,
         "candidateDuplicateScanned": 0,
@@ -2615,23 +2629,27 @@ def validate_candidate_list_url(url):
         if key in params:
             return False, f"후보 목록 쿼리 중복({key})"
         params[key] = value
-    if set(params) != {"page", "channel", "sort", "limit"}:
-        return False, "후보 목록 쿼리 누락/추가(page·channel·sort·limit 필요)"
+    if set(params) != {"page", "channel", "city", "gugunSelected", "s",
+                       "sort", "coord", "limit"}:
+        return False, "후보 목록 쿼리 누락/추가"
+    if (params["city"], params["gugunSelected"]) not in {
+            q for group in CANDIDATE_REGION_QUERIES for q in group}:
+        return False, "후보 목록 지역 값 오류"
     if params["channel"] != CANDIDATE_CHANNEL:
         return False, "후보 목록 channel=BLOG 아님"
     if params["sort"] != CANDIDATE_SORT:
         return False, "후보 목록 sort=VISIT 아님"
     page = _to_int(params["page"])
     limit = _to_int(params["limit"])
-    if page is None or page not in CANDIDATE_ALLOWED_PAGES:
+    if page != 0:
         return False, "후보 목록 page 범위 오류"
     if limit is None or limit < CANDIDATE_MIN_PAGE_SIZE:
         return False, f"후보 목록 limit {limit} < {CANDIDATE_MIN_PAGE_SIZE}"
     return True, ""
 
 
-def candidate_second_page(kst_now=None):
-    """이번 회차 두 번째 요청의 서버 page. 실행 창 밖이면 기존 page=6."""
+def candidate_slot(kst_now=None):
+    """이번 회차 번호(0~3). 실행 창 밖이면 0."""
     now = kst_now or get_kst_now()
     times = (REVIEWNOTE_SCHEDULE_WEEKEND_KST if now.weekday() >= 5
              else REVIEWNOTE_SCHEDULE_WEEKDAY_KST)
@@ -2639,17 +2657,21 @@ def candidate_second_page(kst_now=None):
     for slot, (hour, minute) in enumerate(times):
         start = hour * 60 + minute
         if start <= now_minutes < start + REVIEWNOTE_SCHEDULE_WINDOW_MINUTES:
-            return CANDIDATE_SECOND_PAGES_BY_SLOT[slot]
-    return CANDIDATE_PAGE_STEP
+            return slot
+    return 0
 
 
-def build_candidate_list_url(page, second_page=CANDIDATE_PAGE_STEP):
+def build_candidate_list_url(city, guguns):
     """검증된 후보 목록 URL만 만든다. 상수가 바뀌어도 여기서 걸린다."""
     url = CANDIDATE_LIST_API + "?" + urlencode([
-        ("page", 0 if page == 0 else second_page),
         ("channel", CANDIDATE_CHANNEL),
+        ("city", city),
+        ("gugunSelected", guguns),
+        ("s", CANDIDATE_ORDER),
         ("sort", CANDIDATE_SORT),
+        ("coord", ""),
         ("limit", CANDIDATE_PAGE_SIZE),
+        ("page", 0),
     ])
     ok, reason = validate_candidate_list_url(url)
     if not ok:
@@ -2721,8 +2743,8 @@ def _candidate_status(kind, applicants, ratio):
     return ""
 
 
-def fetch_candidates(session, applied_ids, second_page=None):
-    """목록 API 최대 2페이지에서 후보를 뽑는다. 상세 접속 없음.
+def fetch_candidates(session, applied_ids, slot=None):
+    """지역별 목록 API 최대 4회에서 후보를 뽑는다. 상세 접속 없음.
 
     이미 신청·선정한 캠페인(applied_ids)은 제외한다. 실패하면
     fetch_json이 중단 표시를 세우고 빈 목록을 돌려준다(재시도 없음).
@@ -2730,9 +2752,9 @@ def fetch_candidates(session, applied_ids, second_page=None):
     """
     global CANDIDATE_COVERAGE_REASON
     stats = _reset_candidate_coverage()
-    if second_page not in CANDIDATE_SECOND_PAGES_BY_SLOT:
-        second_page = candidate_second_page()
-    stats["candidateSecondPage"] = second_page
+    if slot is None:
+        slot = candidate_slot()
+    queries = CANDIDATE_REGION_QUERIES[slot % len(CANDIDATE_REGION_QUERIES)]
     CANDIDATE_COVERAGE_REASON = ""
     candidates = []
     fallback = None
@@ -2740,13 +2762,14 @@ def fetch_candidates(session, applied_ids, second_page=None):
     seen = set()
     page_sizes = []
 
-    for page in range(CANDIDATE_MAX_PAGES):
+    non_food = 0
+    for page, (city, guguns) in enumerate(queries[:CANDIDATE_MAX_PAGES]):
         if STOP_REQUESTS:
             break
         if page:
             time.sleep(CANDIDATE_PAGE_DELAY)
         try:
-            url = build_candidate_list_url(page, second_page)
+            url = build_candidate_list_url(city, guguns)
         except ValueError as exc:
             stats["candidateCoverageWarning"] = 1
             CANDIDATE_COVERAGE_REASON = f"후보 수집 범위 경고: {exc}"
@@ -2766,7 +2789,7 @@ def fetch_candidates(session, applied_ids, second_page=None):
         if total_available:
             stats["candidateTotalAvailable"] = total_available
         if not batch:
-            break
+            continue
 
         for raw in batch:
             c = normalize_campaign_record(raw)
@@ -2814,6 +2837,11 @@ def fetch_candidates(session, applied_ids, second_page=None):
                 continue
             else:
                 stats["candidateOutsideRegionScanned"] += 1
+                continue
+
+            if is_non_food(_s(c.get("title")),
+                           _s(c.get("offer") or c.get("benefit"))):
+                non_food += 1
                 continue
 
             applicants = _to_int(c.get("applicantCount"))
@@ -2916,6 +2944,10 @@ def fetch_candidates(session, applied_ids, second_page=None):
                         and it.get("possibleTime") != "확인 불가",
                         -(it["competitionRatio"] or 0),
                         -(_to_int(it.get("applicants")) or 0)))
+    passed_total = len(candidates)
+    candidates = cap_candidates(candidates, max_ratio=CANDIDATE_MAX_RATIO)
+    stats["candidateNonFoodExcluded"] = non_food
+    stats["candidatePassed"] = passed_total
     stats["candidateMain"] = sum(
         1 for it in candidates if it.get("status") == "후보")
     stats["candidateRecommendation"] = len(candidates) - stats["candidateMain"]
@@ -2933,11 +2965,6 @@ def fetch_candidates(session, applied_ids, second_page=None):
             warnings.append(
                 f"후보 목록 페이지당 {page_sizes[0]}건만 반환"
                 f"(limit 미적용 기본값 {CANDIDATE_DEFAULT_PAGE_SIZE}건 의심)")
-        elif (len(page_sizes) > 1 and page_sizes[0] < CANDIDATE_PAGE_SIZE
-              and page_sizes[1] > 0):
-            warnings.append(
-                "후보 목록 첫 페이지가 limit보다 적은데 다음 페이지가 있음"
-                "(페이지네이션/limit 적용 확인 필요)")
         if (stats["candidateScanned"] <=
                 CANDIDATE_DEFAULT_PAGE_SIZE * CANDIDATE_MAX_PAGES
                 and stats["candidatePagesRequested"] >= CANDIDATE_MAX_PAGES):
@@ -2959,7 +2986,7 @@ def fetch_candidates(session, applied_ids, second_page=None):
                 "페이지 중복 의심")
         if (len(page_sizes) > 1 and page_sizes[1] > 0
                 and stats["candidatePage1DuplicateScanned"] >= page_sizes[1]):
-            warnings.append("후보 목록 두 번째 페이지가 전부 중복")
+            warnings.append("후보 목록 두 번째 지역이 전부 중복")
         wrong_kind = (stats["candidateChannelExcluded"]
                       + stats["candidateSortExcluded"])
         if stats["candidateScanned"] and wrong_kind * 2 > stats["candidateScanned"]:
@@ -2983,7 +3010,8 @@ def fetch_candidates(session, applied_ids, second_page=None):
 
     print(
         f"후보 수집: 목록 {stats['candidateScanned']}건 스캔"
-        f"(페이지 {page_sizes}, 두 번째 page={second_page}), 포함지역 "
+        f"(지역 묶음 {page_sizes}), 비음식 제외 {non_food}건, 기준 통과 "
+        f"{passed_total}건 중 {len(candidates)}건 전송, 포함지역 "
         f"{stats['candidateIncludedRegionScanned']}건, 본 후보 "
         f"{stats['candidateMain']}건, 추천 "
         f"{stats['candidateRecommendation']}건, 신청400+ "
@@ -3351,7 +3379,7 @@ def main():
         if cid not in selected_ids
     ]
 
-    # 후보 수집: 신청·선정 동기화가 끝난 뒤 목록 API 최대 2페이지.
+    # 후보 수집: 신청·선정 동기화가 끝난 뒤 지역별 목록 최대 4회.
     # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
     candidate_items = []
     candidate_detail_calls = 0
@@ -3365,7 +3393,14 @@ def main():
     # 보완한다. _main_detail_priority의 핵심 빈칸 티어(리뷰마감·
     # 체험시간) 순이라 그 빈칸이 있는 본 후보부터 연다.
     if candidate_items and not STOP_REQUESTS and not rate_limited:
-        for it in sorted(candidate_items, key=_main_detail_priority):
+        # 알짜(제공·경쟁률 기준)를 먼저, 회차마다 다른 후보를 연다.
+        _ordered = sorted(candidate_items, key=_main_detail_priority)
+        _turn = get_kst_now().date().toordinal() * 4 + candidate_slot()
+        _ordered = (
+            rotate([x for x in _ordered if x.get("_gem")],
+                   CANDIDATE_DETAIL_RESERVED, _turn)
+            + [x for x in _ordered if not x.get("_gem")])
+        for it in _ordered:
             if detail_calls >= DEFAULT_MAX_DETAIL_CALLS or rate_limited:
                 break
             if (it.get("reviewEndAt") and it.get("applyEndAt")
@@ -3487,8 +3522,11 @@ def main():
             f"{detail_budget.candidate_used}건"
             f"(예약 {detail_budget.candidate_reserved}건)·"
             f"선정·신청 보완 연기 {len(detail_budget.deferred_applied)}건)",
-            "후보 두 번째 페이지 page="
-            f"{CANDIDATE_COVERAGE.get('candidateSecondPage', 6)}",
+            "후보 지역별 목록 "
+            f"{CANDIDATE_COVERAGE.get('candidatePagesRequested', 0)}회·"
+            f"기준 통과 {CANDIDATE_COVERAGE.get('candidatePassed', 0)}건·"
+            f"비음식 제외 "
+            f"{CANDIDATE_COVERAGE.get('candidateNonFoodExcluded', 0)}건",
             _applied_status_reason(status_counts, applied_items)]),
         removed_applied_ids=removed_applied_ids,
         applied_checked=applied_checked,

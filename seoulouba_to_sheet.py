@@ -24,6 +24,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://seoulouba.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("SEOULOUBA_AUTH", "").strip()
@@ -39,7 +42,12 @@ MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ['/mypage/my_campaign.php']
-SEARCH_URLS = [('메인', '/')]
+# 방문형 맛집(cat=378)을 지역별로 읽는다. ar1·ar2는 화면 지역 메뉴 값.
+SEARCH_URLS = [
+    ('강서/목동', '/campaign/?cat=378&ar1=455&ar2=458'),
+    ('여의도/영등포', '/campaign/?cat=378&ar1=455&ar2=469'),
+    ('인천/부천', '/campaign/?cat=378&ar1=472&ar2=475'),
+    ('일산/파주/김포', '/campaign/?cat=378&ar1=472&ar2=473')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://(?:www\.)?seoulouba\.co\.kr)?/campaign/\?c=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
 
@@ -2013,6 +2021,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if not c["link"] or not c["name"]:
         return ""
+    if is_non_food(c["name"], c.get("offer", "")):
+        return ""
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
@@ -2022,13 +2032,15 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""  # 신청 마감 경과(날짜/D+ 기준)
     a, r = c["applicants"], c["recruit"]
     kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
-                       exclude_text=f"{c['region']} {head[:80]}")
+                       exclude_text=f"{c['region']} {c['name']}")
     if not a or (not r and a < 300):
         return ""
     if not r:
         return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(포함지역 3:1~5:1)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -2050,8 +2062,8 @@ def fallback_candidate(cards, applied_ids, seen_ids):
         if _candidate_deadline_passed(c):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
-                           exclude_text=f"{c['region']} {head[:80]}")
-        if kind not in ("포함", "추천"):
+                           exclude_text=f"{c['region']} {c['name']}")
+        if kind != "포함" or is_non_food(c["name"], c.get("offer", "")):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
         ratio = a / r if a and r else 0
@@ -2323,7 +2335,8 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

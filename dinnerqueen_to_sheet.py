@@ -30,6 +30,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://dinnerqueen.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("DINNERQUEEN_AUTH", "").strip()
@@ -1868,6 +1871,13 @@ def extract_experience_time(text):
                     if _min < 60:
                         return (f"{sm.group(1) or ''} "
                                 f"{_h:02d}:{_min:02d} 이후").strip()
+                # '매일 18:00 / 19:30 (2타임 중 1개)'처럼 시작 시각만 나열.
+                pm = re.search(
+                    r"(평일|주말|매일)?\s*((?:[01]?\d|2[0-3]):[0-5]\d"
+                    r"(?:\s*[/,·]\s*(?:[01]?\d|2[0-3]):[0-5]\d)+)", cand)
+                if pm:
+                    times = re.findall(r"\d{1,2}:\d{2}", pm.group(2))
+                    return f"{pm.group(1) or ''} {', '.join(times)}".strip()
                 continue
             (day1, day2, ampm1, h1, min1, half1,
              ampm2, h2, min2, half2) = m.groups()
@@ -2136,6 +2146,15 @@ def extract_schedule_table(text):
     if not all(dates) or dates != sorted(dates):
         return "", "", ""
     return dates[1], dates[2], dates[4]
+
+
+def _drop_name_offer(c):
+    """제공이 업체명과 같으면 제공이 아니다(삼계 마곡본점 등)."""
+    squash = lambda v: re.sub(r"[\s\[\]]|\d+차", "", str(v or ""))
+    offer = c.get("offer") or ""
+    name = squash(c.get("name"))
+    return "" if name and squash(offer) in (
+        name, squash(c.get("region")) + name) else offer
 
 
 def enrich_card_from_detail(c, text):
@@ -2505,6 +2524,8 @@ def applied_has_blanks(items):
 def candidate_ok(c, applied_ids, seen_ids):
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return False
+    if is_non_food(c["name"], c.get("offer", "")):
+        return False
     head = c["text"][:400]
     if _type_excluded_text(head, EXCLUDE_TYPES) or _is_closed_text(head):
         return False
@@ -2513,7 +2534,7 @@ def candidate_ok(c, applied_ids, seen_ids):
     if not region_ok(f"{c['region']} {c['name']}"):
         return False
     a, r = c["applicants"], c["recruit"]
-    if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+    if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
         return False
     return True
 
@@ -2586,7 +2607,11 @@ def fetch_pass_metric(session, now):
         print("디너패스 등급 확인 불가(페이지 없음/중단)", flush=True)
         return []
     text = clean(page)
-    grade_m = re.search(r"\b(Bronze|Silver|Gold|Platinum)\b", text)
+    # 등급 안내표에는 모든 등급이 나열된다. 서로 다른 등급이 둘 이상이면
+    # 내 등급이 아니므로 적지 않는다(로그인 안 된 화면의 Bronze 오기록).
+    _grades = set(re.findall(r"\b(Bronze|Silver|Gold|Platinum)\b", text))
+    grade_m = (re.search(r"\b(Bronze|Silver|Gold|Platinum)\b", text)
+               if len(_grades) == 1 else None)
     local_m = re.search(r"로컬 키워드 노출[^%]{0,40}상위\s*([\d.]+)\s*%", text)
     overall_m = re.search(r"전체 블로그 기준\s*상위\s*([\d.]+)\s*%", text)
     if not (grade_m or local_m or overall_m):
@@ -2897,6 +2922,9 @@ def main():
     # (상세 상한 8건·간격 8초는 그대로, 추가 요청 없음)
     ordered = sorted(candidates.values(),
                      key=lambda c: -(c["applicants"] / c["recruit"]))
+    ordered = cap_candidates(ordered)
+    for c in ordered:
+        c["offer"] = _drop_name_offer(c)
     # 추가 요청 없이 카드 텍스트에서 제공을 먼저 보완한다(상세 슬롯 절약).
     for c in ordered:
         if not clean_offer_value(c.get("offer", "")):
@@ -2913,9 +2941,13 @@ def main():
     # 상세 배분은 다른 파서와 같은 _main_detail_priority(마감 임박
     # 우선 + 빈칸 점수)로 한다(기존 _detail_order는 마감 임박을
     # 보지 않아 양문숯불갈비처럼 마감 지난 후보 확인이 늦었다).
-    detail_order = sorted(
-        ordered, key=_main_detail_priority)[:MAX_DETAIL_CALLS
-                                             - _announce_reserve]
+    # 알짜를 먼저, 회차마다 다른 후보를 열어 빈칸을 차례로 채운다
+    # (시트는 빈 값으로 기존 값을 지우지 않는다).
+    _slots = MAX_DETAIL_CALLS - _announce_reserve
+    _turn = now.date().toordinal() * 2 + (0 if now.hour < 12 else 1)
+    detail_order = rotate(
+        gem_first(sorted(ordered, key=_main_detail_priority)),
+        _slots, _turn)[:_slots]
     detail_calls = 0
     candidate_detail_calls = 0
     for c in detail_order:
@@ -2929,6 +2961,7 @@ def main():
         text = clean(detail)
         _mark_detail_result(c, text)
         enrich_card_from_detail(c, text)
+        c["offer"] = _drop_name_offer(c)
         if not c.get("apply_end"):
             c["apply_end"] = extract_dday_deadline(text)
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "

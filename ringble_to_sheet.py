@@ -26,6 +26,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://www.ringble.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("RINGBLE_AUTH", "").strip()
@@ -41,9 +44,9 @@ MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ["/my/campaigns", "/my", "/mypage/campaigns"]
-SEARCH_URLS = [("메인", "/"), ("인기", "/list/popular"),
-               ("마감임박", "/list/closing"),
-               ("경쟁적은", "/list/easy")]
+# 전국 인기·마감 목록에는 우리 지역이 거의 없어 지역 검색을 쓴다.
+SEARCH_URLS = [(q, "/search?q=" + quote(q)) for q in regions_for_now(
+    ["인천", "강서", "영등포", "부천"], ["인천", "김포", "고양", "일산"])]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://www\.ringble\.co\.kr)?/campaign/(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = "rn-k"
 
@@ -2035,6 +2038,8 @@ def applied_has_blanks(items):
 def candidate_ok(c, applied_ids, seen_ids):
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return False
+    if is_non_food(c["name"], c.get("offer", "")):
+        return False
     head = c["text"][:400]
     if _type_excluded_text(head, EXCLUDE_TYPES) or _is_closed_text(head):
         return False
@@ -2043,7 +2048,7 @@ def candidate_ok(c, applied_ids, seen_ids):
     if not region_ok(f"{c['region']} {c['name']}"):
         return False
     a, r = c["applicants"], c["recruit"]
-    if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+    if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
         return False
     return True
 
@@ -2314,7 +2319,8 @@ def main():
               f"기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간·마감 확인)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

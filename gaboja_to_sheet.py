@@ -29,6 +29,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://xn--o39a04kpnjo4k9hgflp.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("GABOJA_AUTH", "").strip()
@@ -46,7 +49,9 @@ REQUEST_DELAY = 8.0
 APPLIED_PATH_CANDIDATES = ["/main/mypage_1.html", "/main/my_campaign.html",
                          "/main/mypage.html", "/main/campaign.html",
                          "/main/apply.html", "/main/history.html"]
-SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]
+# 아침/오후 회차가 나눠 본다. 최대 4회(2026-12-29 강서·영등포 추가)
+SEARCH_KEYWORDS = regions_for_now(
+    ["인천", "강서", "영등포", "부천"], ["인천", "김포", "고양", "일산"])
 SEARCH_AJAX_URL = BASE_URL + "/main/ajax/_ajax.cmpSubList.php"
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://[^"/]+)?/cmp/\?id=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
@@ -1983,6 +1988,8 @@ def enrich_applied_items(session, applied_items, detail_calls, fetch_fn,
 def candidate_ok(c, applied_ids, seen_ids):
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return False
+    if is_non_food(c["name"], c.get("offer", "")):
+        return False
     head = c["text"][:400]
     if _type_excluded_text(head, EXCLUDE_TYPES) or _is_closed_text(head):
         return False
@@ -1991,7 +1998,7 @@ def candidate_ok(c, applied_ids, seen_ids):
     if not region_ok(f"{c['region']} {c['name']}"):
         return False
     a, r = c["applicants"], c["recruit"]
-    if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+    if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
         return False
     return True
 
@@ -2274,7 +2281,8 @@ def main():
               f"기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간·마감 확인)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

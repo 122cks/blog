@@ -35,6 +35,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://cheheomin.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("CHEHEOMIN_AUTH", "").strip()
@@ -2352,6 +2355,8 @@ def extract_json_deadline(obj, key_hints):
 def candidate_ok(c, applied_ids, seen_ids):
     if c["campaignId"] in applied_ids or c["campaignId"] in seen_ids:
         return False
+    if is_non_food(c["name"], c.get("offer", "")):
+        return False
     if c["type"] != "visit":  # 방문형만 (배송형 등 제외)
         return False
     if _type_excluded_text(c["text"][:600], EXCLUDE_TYPES) or \
@@ -2362,7 +2367,7 @@ def candidate_ok(c, applied_ids, seen_ids):
     if not region_ok(f"{c['region']} {c['name']}"):
         return False
     a, r = c["applicants"], c["recruit"]
-    if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+    if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
         return False
     return True
 
@@ -2693,7 +2698,8 @@ def main():
               f"기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     # 신청중인데 발표일이 빈 신청내역 행은 상세 슬롯 1건을 먼저
     # 예약한다(스킬: 신청중 발표일 빈 행 우선 보완). 후보 상세가

@@ -29,6 +29,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://www.reviewplace.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("REVIEWPLACE_AUTH", "").strip()
@@ -44,7 +47,15 @@ MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ['/my/']  # 추측 경로 축소(2026-12-22)
-SEARCH_URLS = [('지역 블로그', '/pr/?ct1=%EC%A7%80%EC%97%AD&s_ch=blog'), ('맛집', '/pr/?ct1=%EC%A7%80%EC%97%AD&s_ch=blog&ct2=%EB%A7%9B%EC%A7%91'), ('카페', '/pr/?ct1=%EC%A7%80%EC%97%AD&s_ch=blog&ct2=%EC%B9%B4%ED%8E%98/%EB%B2%A0%EC%9D%B4%EC%BB%A4%EB%A6%AC'), ('뷰티', '/pr/?ct1=%EC%A7%80%EC%97%AD&s_ch=blog&ct2=%EB%B7%B0%ED%8B%B0/%EA%B1%B4%EA%B0%95')]
+# 화면의 지역 선택 값(rp_region_filter). 전국 목록에는 우리 지역이 1~3건뿐이다.
+SEARCH_URLS = [
+    (label, "/pr/?ct1=" + quote("지역") + "&s_ch=blog&ct2=" + quote("맛집")
+     + "&rp_region_filter=" + quote(label))
+    for label in regions_for_now(
+        ["서울::강서|목동", "서울::여의도|영등포", "경기-인천::인천",
+         "경기-인천::부천|시흥"],
+        ["경기-인천::인천", "경기-인천::부천|시흥", "경기-인천::고양|일산",
+         "경기-인천::김포|파주"])]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://www\.reviewplace\.co\.kr)?/pr/\?id=(\d+)[^"']*)["']''')
 CARD_CLASS_MARKER = ""
 
@@ -2092,6 +2103,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if not c["link"] or not c["name"]:
         return ""
+    if is_non_food(c["name"], c.get("offer", "")):
+        return ""
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
@@ -2108,6 +2121,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(포함지역 3:1~5:1)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -2130,7 +2145,7 @@ def fallback_candidate(cards, applied_ids, seen_ids):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                            exclude_text=f"{c['region']} {head[:80]}")
-        if kind not in ("포함", "추천"):
+        if kind != "포함" or is_non_food(c["name"], c.get("offer", "")):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
         ratio = a / r if a and r else 0
@@ -2712,7 +2727,8 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

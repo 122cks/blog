@@ -61,6 +61,8 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
+from candidate_filter_common import is_non_food
+
 BASE_URL = "https://gangnam-review.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("GANGNAM_AUTH", "").strip()
@@ -2418,14 +2420,6 @@ def extract_detail_fields(detail_html, card=None):
 _OTHER_AREA_RE = re.compile(
     r"부산|대구|광주광역|대전|울산|세종|제주|강원|충북|충남|충청|전북|전남|"
     r"전라|경북|경남|경상")
-# 음식점·카페가 아닌 캠페인(업체명·제공 문구 기준).
-_NON_FOOD_RE = re.compile(
-    r"헤어|브로우|눈썹|반영구|필라테스|요가|골프|왁싱|마사지|테라피|"
-    r"에스테틱|네일|학원|레슨|\bpt\b|안경|수강|강습|뷰티|신점|보살|타로|사주|상담|"
-    r"테일러|셔츠|세차|문신|타투|염색|커트(?!러리)|컷트|바버|미용|두피|"
-    r"피부|각질|산소케어|웰니스|헬스|피트니스|점핑|스터디|스튜디오|사진관|"
-    r"액자|한의원|의원|치과|병원|클리닉|힐링센터|"
-    r"스파(?!게티|이시|이스|클링)|펌(?!킨|프)", re.I)
 MIN_RATIO = 3.0
 MIN_APPLICANTS = 300
 MIN_VALUE = 50000
@@ -2518,8 +2512,7 @@ def build_shortlist(candidates, applied_ids):
             skipped["지역"] += 1
             continue
         offer = item.get("cardBenefit") or ""
-        label = (item.get("cardTitle") or "") + "\n" + offer
-        if _NON_FOOD_RE.search(label) \
+        if is_non_food(item.get("cardTitle") or "", offer) \
                 or re.search(r"배송|포장\s*(?:만|전용)", offer):
             skipped["비음식"] += 1
             continue

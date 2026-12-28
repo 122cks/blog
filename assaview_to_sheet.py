@@ -24,6 +24,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://assaview.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("ASSAVIEW_AUTH", "").strip()
@@ -2287,6 +2290,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if not c["link"] or not c["name"]:
         return ""
+    if is_non_food(c["name"], c.get("offer", "")):
+        return ""
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
@@ -2303,6 +2308,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(포함지역 3:1~5:1)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -2325,7 +2332,7 @@ def fallback_candidate(cards, applied_ids, seen_ids):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                            exclude_text=f"{c['region']} {head[:80]}")
-        if kind not in ("포함", "추천"):
+        if kind != "포함" or is_non_food(c["name"], c.get("offer", "")):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
         ratio = a / r if a and r else 0
@@ -2482,11 +2489,13 @@ def main():
                       "Chrome/159.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml",
         "Referer": BASE_URL + "/",
-        "Cookie": cookie,
     })
+    # 로그인 쿠키를 보내면 메인이 자기 자신으로 계속 넘어가 중단된다
+    # (2026-12-26~28 6회 연속). 목록은 쿠키 없이 열리므로 목록만 읽고
+    # 신청 대조는 브라우저 회차에 맡긴다.
 
     # 1단계: 내 신청 목록 (메인에서 마이페이지 링크 발견 후 후보 순차 시도)
-    home = fetch(session, BASE_URL + "/", "메인", allow_404=True) or ""
+    home = ""
     globals()["HOME_LOGOUT"] = "로그아웃" in clean(home)
     if STOP:
         send_webhook(session, [], [], counts={"detailCalls": 0})
@@ -2496,11 +2505,11 @@ def main():
     for p in discover_applied_path(session, home):
         if p not in paths:
             paths.append(p)
-    print(f"신청 목록 후보 경로: {paths}", flush=True)
+    paths = []
     page = None
     applied_cards = []
     applied_checked = False
-    applied_diag = []
+    applied_diag = ["공개 목록만 수집(신청 대조는 브라우저 회차)"]
     auth_suspected = False
     for path in paths[:6]:
         page = fetch(session, urljoin(BASE_URL, path),
@@ -2637,7 +2646,8 @@ def main():
         if not clean_offer_value(c.get("offer", "")):
             c["offer"] = extract_offer_v2(c.get("text", ""),
                                           c.get("offer", ""))
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

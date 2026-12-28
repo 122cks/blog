@@ -24,6 +24,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://www.mrblog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("MRBLOG_AUTH", "").strip()
@@ -32,7 +35,9 @@ AUTH_RAW = os.environ.get("MRBLOG_AUTH", "").strip()
 SCHEDULE_WEEKDAY_KST = ((6, 0), (15, 0))
 SCHEDULE_WEEKEND_KST = ((9, 0), (16, 0))
 SCHEDULE_WINDOW_MINUTES = 75  # GitHub 스케줄 지연이 커서 45분 창을 넘겨 기록 없이 누락된 사례(2026-12-20) 대응
-SEARCH_KEYWORDS = ["인천", "부천", "김포", "고양"]  # 최대 4회
+# 아침/오후 회차가 나눠 본다. 최대 4회(2026-12-29 강서·영등포 추가)
+SEARCH_KEYWORDS = regions_for_now(
+    ["인천", "강서", "영등포", "부천"], ["인천", "김포", "고양", "일산"])
 MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0  # 서버 지연 배려: 요청 간격 여유 있게
 
@@ -2130,10 +2135,11 @@ def main():
             if c["type"] in EXCLUDE_TYPES or _is_closed_text(c["text"][:400]) \
                     or _candidate_deadline_passed(c):
                 continue
-            if not region_ok(f"{c['region']} {c['name']}"):
+            if is_non_food(c["name"], c.get("offer", "")) or not region_ok(
+                    f"{c['region']} {c['name']}"):
                 continue
             a, r = c["applicants"], c["recruit"]
-            if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+            if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
                 continue
             candidates[c["campaignId"]] = c
             kept += 1
@@ -2158,17 +2164,19 @@ def main():
             if c["type"] in EXCLUDE_TYPES or _is_closed_text(c["text"][:400]) \
                     or _candidate_deadline_passed(c):
                 continue
-            if not region_ok(f"{c['region']} {c['name']}"):
+            if is_non_food(c["name"], c.get("offer", "")) or not region_ok(
+                    f"{c['region']} {c['name']}"):
                 continue
             a, r = c["applicants"], c["recruit"]
-            if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+            if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
                 continue
             candidates[c["campaignId"]] = c
             kept += 1
         print(f"지역 검색 {kw}: 카드 {len(cards)}건, 기준 통과 신규 {kept}건", flush=True)
 
     # 3단계: 신규 후보 상세 최대 8건 (체험 시간 확인)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     # 후보 목록 순서(ordered)는 그대로 두고, 상세 배분만 빈칸 우선으로

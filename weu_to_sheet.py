@@ -24,6 +24,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://weu.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("WEU_AUTH", "").strip()
@@ -39,7 +42,7 @@ MAX_DETAIL_CALLS = 8
 REQUEST_DELAY = 8.0
 
 APPLIED_PATH_CANDIDATES = ['/ko-kr/mypage']
-SEARCH_URLS = [('강서마곡', '/ko-kr/campaignlist?area=1&areaSub=14'), ('여의도영등포', '/ko-kr/campaignlist?area=1&areaSub=7'), ('경기', '/ko-kr/campaignlist?area=20'), ('서울', '/ko-kr/campaignlist?area=1')]
+SEARCH_URLS = [('강서마곡', '/ko-kr/campaignlist?area=1&areaSub=14'), ('여의도영등포', '/ko-kr/campaignlist?area=1&areaSub=7'), ('인천/부천/부평', '/ko-kr/campaignlist?area=20&areaSub=24'), ('고양/김포', '/ko-kr/campaignlist?area=20&areaSub=21')]
 CARD_LINK_RE = re.compile(r'''href\s*=\s*["']((?:https://weu\.kr)?/ko-kr/detailPage/(\d+)(?:\?[^"']*)?)["']''')
 CARD_CLASS_MARKER = ""
 
@@ -2151,6 +2154,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if not c["link"] or not c["name"]:
         return ""
+    if is_non_food(c["name"], c.get("offer", "")):
+        return ""
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
@@ -2167,6 +2172,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(포함지역 3:1~5:1)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -2189,7 +2196,7 @@ def fallback_candidate(cards, applied_ids, seen_ids):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                            exclude_text=f"{c['region']} {head[:80]}")
-        if kind not in ("포함", "추천"):
+        if kind != "포함" or is_non_food(c["name"], c.get("offer", "")):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
         ratio = a / r if a and r else 0
@@ -2474,7 +2481,8 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:

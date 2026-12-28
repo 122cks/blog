@@ -24,6 +24,9 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+from candidate_filter_common import (
+    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+
 BASE_URL = "https://odiya.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("ODIYA_AUTH", "").strip()
@@ -1530,7 +1533,8 @@ def card_dict(link, cid, inner):
         if name and name[:20] in line:
             for nxt in lines[i + 1:i + 8]:
                 if not re.search(r"신청|마감|남음|Only|블로그|방문형|"
-                                 r"배송형|기자단", nxt) and len(nxt) >= 4 \
+                                 r"배송형|기자단|href=|detail\.php", nxt) \
+                        and len(nxt) >= 4 \
                         and nxt != region:
                     offer = nxt[:120]
                     break
@@ -2320,6 +2324,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if not c["link"] or not c["name"]:
         return ""
+    if is_non_food(c["name"], c.get("offer", "")):
+        return ""
     head = c["text"][:600]
     if _type_excluded_text(head, EXCLUDE_TYPES):
         return ""
@@ -2336,6 +2342,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return "후보" if kind == "포함" else ""
     if kind == "포함" and (a / r >= 5 or a >= 300):
         return "후보"
+    if kind == "포함" and a / r >= 3:
+        return "추천(포함지역 3:1~5:1)"
     if kind == "추천" and a / r >= 20:
         return "추천(지역 밖 고경쟁률)"
     return ""
@@ -2358,7 +2366,7 @@ def fallback_candidate(cards, applied_ids, seen_ids):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                            exclude_text=f"{c['region']} {head[:80]}")
-        if kind not in ("포함", "추천"):
+        if kind != "포함" or is_non_food(c["name"], c.get("offer", "")):
             continue
         a, r = c["applicants"] or 0, c["recruit"] or 0
         ratio = a / r if a and r else 0
@@ -2749,7 +2757,8 @@ def main():
             candidates[fb["campaignId"]] = fb
             print(f"기준 통과 후보 없음 -> 최소 1건 추천: {fb['name'][:40]}",
                   flush=True)
-    ordered = sorted(candidates.values(), key=_main_detail_priority)
+    ordered = gem_first(cap_candidates(
+        sorted(candidates.values(), key=_main_detail_priority)))
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for c in ordered:
