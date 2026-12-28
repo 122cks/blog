@@ -1,8 +1,7 @@
 name: Sync Bqueens Metric to Sheet
 
+# 2026-12-29: 제외 플랫폼이라 예약을 끔.
 on:
-  schedule:
-    - cron: "55 21 * * 0"
   workflow_dispatch:
     inputs:
       force_bqueens:

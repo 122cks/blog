@@ -1,8 +1,7 @@
 name: Sync Revu Metric to Sheet
 
+# 2026-12-29: 깃허브에는 빈 화면만 와서 끔. 지표는 월요일 브라우저 회차가 적음.
 on:
-  schedule:
-    - cron: "10 22 * * 0"
   workflow_dispatch:
     inputs:
       force_revu:

@@ -1,8 +1,7 @@
 name: Sync Ohmyblog Metric to Sheet
 
+# 2026-12-29: 지표 화면이 없어(본문 67자) 예약을 끔.
 on:
-  schedule:
-    - cron: "10 21 * * 0"
   workflow_dispatch:
     inputs:
       force_ohmyblog:
