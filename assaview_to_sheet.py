@@ -1866,7 +1866,15 @@ def extract_offer_v2(text, fallback=""):
     금액 표기(5천원·3만5천원·₩80,000·8만 상당)를 공통
     _offer_from_text로 본다(2026-12-24).
     """
-    return _offer_from_text(text, fallback)
+    # '진행옵션' 다음은 'N명 모집', 그다음 줄이 제공이다("10명" 오기록).
+    m = re.search(r"진행\s*옵션\s*\n+(?:[^\n]*\d+\s*명[^\n]*\n+)*\s*"
+                  r"([^\n]{3,150})", str(text or ""))
+    if m and "선택해주세요" not in m.group(1):
+        return m.group(1).strip()
+    value = _offer_from_text(text, fallback)
+    if re.fullmatch(r"\d+\s*명(?:\s*모집)?", value.strip()):
+        return str(fallback or "").split("\n")[0].strip()
+    return value
 
 
 def extract_dday_deadline(text):

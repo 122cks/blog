@@ -30,6 +30,9 @@ _FOOD_RE = re.compile(
     r"식사|국밥|고기|한우|갈비|삼겹|곱창|족발|보쌈|치킨|피자|파스타|초밥|(?<!\d)(?<!\d )회\b|"
     r"횟집|짬뽕|탕수육|국수|냉면|찌개|전골|샤브|커피|음료|디저트|케이크|"
     r"베이커리|브런치|돈까스|덮밥|김밥|떡볶이|메뉴|식당|오마카세|코스\s*요리")
+# 식사가 붙어 있어도 음식점 체험이 아닌 것.
+_STRONG_RE = re.compile(r"소개팅|웨딩\s*(?:홀|상담)|코어\s*체험|결혼\s*상담")
+_BODY_NAME_RE = re.compile(r"[가-힣]바디(?![가-힣])")
 # 피부는 '피부 관리'처럼 시술일 때만 뺀다(콜라겐 안내 문구 오탐 방지).
 _SKIN_RE = re.compile(r"피부\s*(?:관리|과|샵|케어)")
 
@@ -38,7 +41,9 @@ def is_non_food(name, offer=""):
     """업체명·제공 문구가 음식점·카페가 아닌 곳이면 True."""
     name = str(name or "")
     offer = str(offer or "")[:200]
-    if _NON_FOOD_RE.search(name) or _SKIN_RE.search(name):
+    if _NON_FOOD_RE.search(name) or _SKIN_RE.search(name) \
+            or _BODY_NAME_RE.search(name) \
+            or _STRONG_RE.search(name + "\n" + offer):
         return True
     if not (_NON_FOOD_RE.search(offer) or _SKIN_RE.search(offer)):
         return False

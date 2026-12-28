@@ -2294,8 +2294,8 @@ def main():
             break
         text = clean(detail)
         _mark_detail_result(c, text)
-        if not c.get("offer"):
-            c["offer"] = _offer_from_text(text)
+        # 카드 줄(방문형·남은 날짜)보다 상세의 '제공 내역'을 우선한다.
+        c["offer"] = _offer_from_text(text) or c.get("offer", "")
         c["experience_time"] = (extract_experience_time(text)
                                 or extract_experience_time(c["text"]))
         c["apply_end"] = (extract_deadline(
