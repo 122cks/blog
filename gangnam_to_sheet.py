@@ -28,16 +28,21 @@
   parseStatus로 웹훅에 실어 보낸다(중단 회차 포함). 신청 목록은
   신청중 탭만이 아니라 선정/체험중 탭 링크까지 같은 요청 상한 안에서
   대조한다.
-- 목록 페이지 최대 3회, 신청 목록 최대 6회(404 후보 탐색 포함),
+- 목록 페이지 최대 4회, 신청 목록 최대 6회(404 후보 탐색 포함),
   상세 조회 최대 5회, 간격 10초.
-- 목록은 지역 키워드 검색 3회(/cp/?stx=인천, /cp/?stx=부천,
-  /cp/?stx=김포)로 구성한다(2026-12-20 변경: 전국 목록 /cp/는
-  상세 상한 5건을 지역 밖 후보가 소진해 제외). 검색에서 나온
-  후보에는 검색 지역을 태그해 상세 확인 순서를 먼저 준다.
-- 목록 카드에는 지역명이 없어 경쟁률 5대1 이상 또는 신청 300명
-  이상 후보를 먼저 추리고, 상세 페이지 주소에서 지역을 확인한다.
-  상세 주소에서 확인이 안 돼도 제외 지역이 아니고 지역 검색에서
-  나온 후보면 검색 지역으로 포함한다(사유 로그에 남김).
+- 목록은 지역 검색 4회다(2026-12-28 변경). 검색어 하나당 최신 28건만
+  나와 '인천' 검색은 제외 지역으로 차고 강서·영등포·고양은 아예
+  빠졌다. 아침은 부평·서울 강서·영등포·부천, 오후는 계양·서해·
+  고양·김포로 나눠 8개 지역을 하루 한 번씩 본다.
+- 카드 제목의 [시도 구] 표기로 지역을 먼저 판정한다. 비수도권·제외
+  지역·음식점이 아닌 곳은 상세를 열지 않고 버린다. 부천(원미 제외)과
+  인천 중구(영종 제외)는 상세 주소로 확인된 것만 보낸다.
+- 경쟁률 3대1 이상, 신청 300명 이상, 제공 5만원 이상 중 하나면
+  후보로 보낸다. 상세 5회는 알짜 조건·마감 임박·제공 금액 순으로
+  쓰고, 상세를 못 연 후보도 카드 값으로 보낸다(detailChecked=False).
+- 체험시간은 가이드라인과 '방문 및 예약' 안에서만 읽는다. 페이지
+  하단 고객센터 운영시간(am 9:00~)을 매장 시간으로 읽던 문제를
+  고쳤다. 상세에 시간이 없으면 '체험시간 미표시(상세에 없음)'이다.
 - 상세에서는 업체명(p.tit)·제공(p.sub_tit)·체험 가능 요일/시간
   (가이드라인)·신청 마감(캠페인 신청기간 끝)·리뷰 마감(리뷰 등록기간
   끝)·연락처(가이드라인·방문 및 예약 안 전화번호만)·키워드를 추출한다.
@@ -52,7 +57,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
@@ -73,16 +78,26 @@ APPLIED_CANDIDATE_PATHS = [
 MAX_APPLIED_CALLS = 6
 OLD_DOMAIN_MARK = "xn--939au0g4vj8sq"
 
-# 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 3개만 사용)
-DEFAULT_LIST_URLS = [
-    BASE_URL + "/cp/?stx=" + "%EC%9D%B8%EC%B2%9C",  # 인천
-    BASE_URL + "/cp/?stx=" + "%EB%B6%80%EC%B2%9C",  # 부천
-    BASE_URL + "/cp/?stx=" + "%EA%B9%80%ED%8F%AC",  # 김포
-]
-# DEFAULT_LIST_URLS와 같은 순서의 검색 지역 태그.
-DEFAULT_SEARCH_REGIONS = ["인천", "부천", "김포"]
+# 목록 URL은 환경변수로 교체 가능(쉼표 구분, 최대 4개만 사용)
+MAX_LIST_CALLS = 4
+# 회차별 검색 지역. '강서'만 넣으면 부산 강서가 섞여 '서울 강서'로 찾는다.
+SEARCH_REGIONS_MORNING = ["부평", "서울 강서", "영등포", "부천"]
+SEARCH_REGIONS_EVENING = ["계양", "서해", "고양", "김포"]
+
+
+def default_search_regions(hour=None):
+    """KST 12시 전이면 아침 지역, 아니면 오후 지역(강제 실행도 시각 기준)."""
+    if hour is None:
+        hour = datetime.now(timezone(timedelta(hours=9))).hour
+    return list(SEARCH_REGIONS_MORNING if hour < 12
+                else SEARCH_REGIONS_EVENING)
+
+
+DEFAULT_SEARCH_REGIONS = default_search_regions()
+DEFAULT_LIST_URLS = [BASE_URL + "/cp/?stx=" + quote(r)
+                     for r in DEFAULT_SEARCH_REGIONS]
 _env_urls = [u.strip() for u in os.environ.get("GANGNAM_LIST_URLS", "").split(",") if u.strip()]
-LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:3]
+LIST_URLS = (_env_urls or DEFAULT_LIST_URLS)[:MAX_LIST_CALLS]
 SEARCH_REGIONS = ([""] * len(LIST_URLS) if _env_urls
                   else DEFAULT_SEARCH_REGIONS[:len(LIST_URLS)])
 
@@ -1309,7 +1324,7 @@ def candidate_item(c, status="후보", possible_time="", apply_end="",
         "applicants": a if a is not None else "",
         "recruit": r if r is not None else "",
         "competitionRatio": round(a / r, 1) if a is not None and r else "",
-        "timeConfirmed": bool(possible_time),
+        "timeConfirmed": bool(possible_time) and possible_time != TIME_NOT_SHOWN,
         "appliedChecked": applied_checked,
         "source": "parser",
         "checkedAt": get_kst_now().strftime("%Y-%m-%dT%H:%M:%S+09:00"),
@@ -2235,31 +2250,61 @@ def _period_end(period_text):
             y += 1
     return _fmt_deadline_date(y, m2, d2)
 
-def extract_possible_time(detail_text):
-    """상세 텍스트에서 체험 가능 요일/시간 한 줄 추출(없으면 빈 문자열).
+TIME_NOT_SHOWN = "체험시간 미표시(상세에 없음)"
+# 플랫폼 고객센터 안내 줄. 매장 시간으로 읽지 않는다.
+_PLATFORM_TIME_RE = re.compile(
+    r"고객\s*센터|점심\s*시간|1\s*:\s*1\s*문의|\b[ap]m\s*\d", re.I)
+_LINE_BULLET_RE = re.compile(
+    r"^(?:\d{1,2}\s*[.)]\s+|[★☆※*•·▶■\-]+\s*)+")
+_DETAIL_FOOTER_RE = re.compile(
+    r"^\s*(?:NOTICE|연관\s*리뷰|리뷰\s*시\s*주의\s*사항)\b", re.M)
 
-    '오후 5시~9시', '17시부터 21시까지', 영업시간 줄까지 본다
-    (2026-12-22 강남 후보 시간 빈칸 8/11). 브레이크타임·라스트오더
-    줄은 체험시간으로 오인하지 않는다.
+
+def detail_main_text(detail_text):
+    """상세 본문만 남긴다(연관 리뷰·NOTICE·고객센터 안내 앞까지)."""
+    text = detail_text or ""
+    m = _DETAIL_FOOTER_RE.search(text)
+    return text[:m.start()] if m else text
+
+
+def extract_possible_time(detail_text):
+    """가이드라인·방문 및 예약 텍스트에서 체험 가능 요일/시간을 뽑는다.
+
+    호출부는 이 두 섹션만 넘긴다(2026-12-28: 페이지 전체를 넘겨
+    고객센터 운영시간을 매장 시간으로 적던 문제). 브레이크타임·
+    라스트오더 줄과 '최대 2시간' 같은 이용 길이는 시간으로 보지 않는다.
     """
-    _clock = r"(?:오전|오후)?\s*\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}분|\s*반)?)"
-    for line in (detail_text or "").splitlines():
-        if any(t in line for t in ("브레이크", "라스트오더", "휴무")):
+    _clock = (r"(?:오전|오후|낮|저녁|밤)?\s*\d{1,2}"
+              r"(?::\d{2}|시(?!간)(?:\s*\d{1,2}분|\s*반)?)")
+    _range = _clock + r"\s*(?:[~\-–—]|부터)\s*" + _clock
+    found = []
+    for raw_line in (detail_text or "").splitlines():
+        line = _LINE_BULLET_RE.sub("", raw_line.strip()).strip()
+        if not line or _PLATFORM_TIME_RE.search(line):
             continue
-        if any(t in line for t in ("체험 가능", "방문 가능", "이용 시간",
-                                   "체험 시간", "예약 가능", "영업시간",
-                                   "운영시간", "방문 시간")) and \
-                re.search(_clock + r"|평일|주말|매일", line):
-            return line.strip()[:80]
-    m = re.search(r"((?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?"
-                  + _clock + r"\s*(?:[~\-–—]|부터)\s*" + _clock + r")",
-                  detail_text or "")
-    if m:
-        return m.group(1).strip()
-    m = re.search(r"(" + _clock + r"\s*(?:[~\-–—]|부터)\s*" + _clock
-                  + r"[^\n]{0,20}?(?:체험|방문|이용|예약))",
-                  detail_text or "")
-    return m.group(1).strip() if m else ""
+        if re.search(r"브레이크|라스트\s*오더", line) \
+                and not re.search(r"체험|방문|예약|영업|운영", line):
+            continue
+        # 휴무만 적힌 줄, '주말예약은 어려울 수 있음', '운영시간이 변동될
+        # 수 있음'은 가능 시간이 아니다.
+        if re.search(r"휴무|어려|변동", line) and not re.search(_range, line):
+            continue
+        labeled = re.search(
+            r"(?:체험|방문|예약|이용)\s*(?:은|는|이)?\s*(?:가능|불가)"
+            r"|(?:체험|방문|이용|예약|영업|운영)\s*시간", line)
+        when = re.search(_clock + r"|평일|주말|매일|점심|런치|저녁|디너", line)
+        after = re.search(
+            _clock + r"\s*(?:이후|이전|부터|까지)", line) and re.search(
+            r"체험|방문|예약|가능|불가", line)
+        if (labeled and when) or after or re.search(
+                r"(?:월|화|수|목|금|토|일|매일|평일|주말)[^\n]{0,30}?" + _range,
+                line) or re.search(
+                _range + r"[^\n]{0,20}?(?:체험|방문|이용|예약)", line):
+            if line[:80] not in found:
+                found.append(line[:80])
+        if len(found) >= 2:
+            break
+    return ", ".join(found)
 
 
 # 가이드라인에서 체험 가능 요일만 적힌 경우(예: "★ 월 - 목 체험 가능합니다",
@@ -2285,7 +2330,7 @@ def extract_detail_fields(detail_html, card=None):
     값이 페이지에 없으면 빈 문자열로 두고 지어내지 않는다.
     """
     card = card or {}
-    detail_text = clean_text(detail_html)
+    detail_text = detail_main_text(clean_text(detail_html))
     title = ""
     for cand in (_class_texts(detail_html, "tit")
                  + [card.get("cardTitle", "")]):
@@ -2307,9 +2352,9 @@ def extract_detail_fields(detail_html, card=None):
     keywords = _section_text(detail_html, "키워드").splitlines()
     keywords = keywords[0] if keywords else ""
 
+    # 페이지 전체에서는 찾지 않는다(하단 고객센터 운영시간 오인 방지).
     possible_time = (extract_possible_time(visit)
-                     or extract_possible_time(guide)
-                     or extract_possible_time(detail_text))
+                     or extract_possible_time(guide))
     possible_days = ""
     impossible_days = ""
     m = _DAY_RANGE_RE.search(guide)
@@ -2323,12 +2368,14 @@ def extract_detail_fields(detail_html, card=None):
         possible_days = "평일"
     if not possible_days and re.search(r"주말\s*(?:만\s*)?(?:체험|방문)", guide):
         possible_days = "주말"
-    m = re.search(r"([월화수목금토일](?:요일)?(?:[·,/ ]*[월화수목금토일](?:요일)?)*)"
+    m = re.search(r"(?<![당평휴매])([월화수목금토일](?:요일)?(?:[·,/ ]*[월화수목금토일](?:요일)?)*)"
                   r"\s*(?:은|는)?\s*(?:체험|방문)?\s*불가", guide)
     if m:
         impossible_days = re.sub(r"\s+", "", m.group(1)).strip("·,/")
     if not possible_time and possible_days:
         possible_time = f"{possible_days} 체험 가능"
+    if not possible_time and (guide or visit):
+        possible_time = TIME_NOT_SHOWN
 
     contact = ""
     m = _PHONE_RE.search(guide + "\n" + visit)
@@ -2367,55 +2414,142 @@ def extract_detail_fields(detail_html, card=None):
     }
 
 
-def build_shortlist(candidates, applied_ids):
-    """경쟁률 5대1 이상 또는 신청 300명 이상, 배송형·재택·기자단 제외.
+_OTHER_AREA_RE = re.compile(
+    r"부산|대구|광주광역|대전|울산|세종|제주|강원|충북|충남|충청|전북|전남|"
+    r"전라|경북|경남|경상")
+# 음식점·카페가 아닌 캠페인(업체명·제공 문구 기준).
+_NON_FOOD_RE = re.compile(
+    r"헤어|브로우|눈썹|반영구|필라테스|요가|골프|왁싱|마사지|테라피|"
+    r"에스테틱|네일|학원|레슨|\bpt\b|안경|신점|보살|타로|사주|상담|"
+    r"테일러|셔츠|세차|문신|타투|염색|커트(?!러리)|컷트|바버|미용|두피|"
+    r"피부|각질|산소케어|웰니스|헬스|피트니스|점핑|스터디|스튜디오|사진관|"
+    r"액자|한의원|의원|치과|병원|클리닉|힐링센터|"
+    r"스파(?!게티|이시|이스|클링)|펌(?!킨|프)", re.I)
+MIN_RATIO = 3.0
+MIN_APPLICANTS = 300
+MIN_VALUE = 50000
+MAX_CANDIDATES = 30
 
-    이미 신청한 캠페인은 후보에서 제외한다. (shortlist, 제외 건수) 반환.
+
+def offer_amount(text):
+    """제공 문구의 가장 큰 금액(원). 없으면 0.
+
+    '7만6천원', '16만 8천원', '5만 원', '18.5만 원', '4만 5000원',
+    '35,000원'을 읽는다.
+    """
+    text = text or ""
+    amounts = [0]
+    for m in re.finditer(
+            r"(\d+(?:\.\d+)?)\s*만(?:\s*(\d)\s*천|\s*(\d,?\d{3})(?=\s*원))?",
+            text):
+        amounts.append(int(round(float(m.group(1)) * 10000))
+                       + int(m.group(2) or 0) * 1000
+                       + int((m.group(3) or "0").replace(",", "")))
+    for m in re.finditer(r"(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d{4,7})\s*원", text):
+        amounts.append(int(m.group(1).replace(",", "")))
+    return max(amounts)
+
+
+def card_region(item):
+    """카드 제목 [시도 구]로 (지역, 상태)를 정한다.
+
+    상태: ok / verify(상세 주소로 확인돼야 전송) / skip(대상 아님).
+    """
+    title = item.get("cardTitle") or item.get("cardText") or ""
+    m = re.search(r"\[([^\]]{1,30})\]", title)
+    if not m:
+        return "", "verify"
+    region = re.sub(r"\s+", " ", m.group(1)).strip()
+    if _OTHER_AREA_RE.search(region) or is_excluded(region) \
+            or not region_of(region):
+        return region, "skip"
+    # 구 표기가 넓을 때 업체명 지점으로 제외 지역을 거른다.
+    if "인천" in region and re.search(r"검단|영종|송도", title):
+        return region, "skip"
+    if "부천" in region or re.search(r"인천\s*중구", region) \
+            or region == "인천":
+        return region, "verify"
+    return region, "ok"
+
+
+def _gem_need(region):
+    """지역별 알짜 최소 제공 금액(원)."""
+    if re.search(r"고양|김포|일산", region):
+        return 70000
+    if re.search(r"부평|청라|서해|서구|계양|부천|강서", region):
+        return 40000
+    return 50000
+
+
+def _rotate_daily(entries):
+    """상세 상한보다 많으면 날짜로 시작 위치를 돌려 매일 다른 곳을 연다."""
+    size = max(MAX_DETAIL_CALLS, 1)
+    if len(entries) <= size:
+        return entries
+    pages = -(-len(entries) // size)
+    start = (get_kst_now().date().toordinal() % pages) * size
+    return entries[start:] + entries[:start]
+
+
+def build_shortlist(candidates, applied_ids):
+    """3대1 이상·신청 300명 이상·제공 5만원 이상 중 하나면 후보로 둔다.
+
+    제외 지역·비수도권·음식점이 아닌 곳·배송형·재택·기자단·이미 신청한
+    캠페인은 상세를 열기 전에 뺀다. (shortlist, 신청해서 제외한 건수) 반환.
+    shortlist는 상세를 열 순서로 정렬돼 있다.
     """
     shortlist = []
     excluded_applied = 0
+    skipped = {"지역": 0, "비음식": 0, "유형": 0, "마감": 0, "기준미달": 0}
     for item in candidates.values():
         if item["campaignId"] in applied_ids:
             excluded_applied += 1
             continue
         text = item["cardText"]
         if is_excluded_type(text):
+            skipped["유형"] += 1
             continue
         if _candidate_deadline_passed(item):
+            skipped["마감"] += 1
             continue  # 신청 마감 경과(날짜/D+ 기준)
+        region, state = card_region(item)
+        if state == "skip":
+            skipped["지역"] += 1
+            continue
+        offer = item.get("cardBenefit") or ""
+        label = (item.get("cardTitle") or "") + "\n" + offer
+        if _NON_FOOD_RE.search(label) \
+                or re.search(r"배송|포장\s*(?:만|전용)", offer):
+            skipped["비음식"] += 1
+            continue
         applicants, recruit = extract_counts(text)
-        if not applicants or not recruit:
+        if applicants is None or not recruit:
+            skipped["기준미달"] += 1
             continue
-        ratio = round(applicants / recruit, 1)
-        if applicants / recruit < 5 and applicants < 300:
+        value = offer_amount(offer)
+        if applicants / recruit < MIN_RATIO and applicants < MIN_APPLICANTS \
+                and value < MIN_VALUE:
+            skipped["기준미달"] += 1
             continue
-        shortlist.append((ratio, applicants, recruit, item))
-    # 지역 검색에서 나온 후보를 먼저 상세 확인한다(상한 5건 소진 방지).
-    # 그 안에서는 카드에 리뷰 마감·체험시간이 없는 후보부터 연다
-    # (2026-12-24 결산 리뷰 마감 미충전 49.1%·체험시간 35.3% 개선,
-    # 다른 파서의 핵심 빈칸 티어와 같은 기준). 카드 텍스트만으로
-    # 판정하므로 추가 요청은 없고 상한 5건·간격은 그대로다.
-    def _core_missing(item):
-        text = item.get("cardText") or ""
-        try:
-            time_missing = not extract_possible_time(text)
-        except Exception:
-            time_missing = True
-        try:
-            review_missing = not (
-                extract_deadline(text, ["리뷰 마감", "후기 마감"])
-                or _relative_review_deadline(text))
-        except Exception:
-            review_missing = True
-        return int(time_missing) + int(review_missing)
+        item["_region"], item["_regionState"] = region, state
+        item["_value"] = value
+        item["_gem"] = (value >= _gem_need(region)
+                        and applicants / recruit <= 20)
+        shortlist.append((round(applicants / recruit, 1), applicants,
+                          recruit, item))
+    print("상세 전 제외: " + ", ".join(
+        f"{k} {v}건" for k, v in skipped.items()), flush=True)
 
-    shortlist.sort(
-        key=lambda entry: (bool(entry[3].get("searchRegion")),
-                           _core_missing(entry[3]),
-                           entry[0], entry[1]),
-        reverse=True)
-    return shortlist, excluded_applied
+    def _order(entry):
+        item = entry[3]
+        m = re.search(r"(\d{1,3})\s*일\s*남", item.get("cardText") or "")
+        days = int(m.group(1)) if m else 0
+        return (days > 1, item["_regionState"] != "verify",
+                -item["_value"], -entry[0])
 
+    gems = sorted((e for e in shortlist if e[3]["_gem"]), key=_order)
+    rest = sorted((e for e in shortlist if not e[3]["_gem"]), key=_order)
+    return _rotate_daily(gems) + _rotate_daily(rest), excluded_applied
 
 
 # 신청 목록 탭: 기본 탭(신청중)만 보면 선정 건(예: 바다애참치)이 빠진다.
@@ -2721,6 +2855,28 @@ def _main_detail_priority(c):
             r or 9999, dday)
 
 
+def card_only_item(item, region, applicants, recruit, ratio, status):
+    """상세를 못 연 후보. 카드에 있는 값만 싣고 나머지는 비워 둔다."""
+    text = item.get("cardText") or ""
+    return {
+        "_detail_checked": False,
+        "_detail_empty": item.get("_detail_empty"),
+        "platform": PLATFORM_NAME,
+        "status": status,
+        "region": region,
+        "storeName": (store_name_of(item.get("cardTitle", ""))
+                      or title_of(text)),
+        "benefit": (item.get("cardBenefit") or "").strip()[:200],
+        "possibleDays": "", "possibleTime": "", "impossibleDays": "",
+        "applyEndAt": extract_dday_deadline(text),
+        "reviewEndAt": "", "announceAt": "", "contact": "",
+        "link": item["link"], "campaignId": item["campaignId"],
+        "businessGuide": "", "keywords": "",
+        "applicants": applicants, "recruit": recruit,
+        "competitionRatio": ratio,
+    }
+
+
 def main():
     global PARSE_STARTED_AT
     kst_now = get_kst_now()
@@ -2846,46 +3002,49 @@ def main():
         "미신청(신청목록 대조 완료)" if auth_state == "ok" else "신청목록 확인불가"
     )
 
-    # 1단계: 목록 카드에서 지역으로 거르지 않는다(카드에 지역명이 없음).
-    # 신청자수·모집인원으로 경쟁률 5대1 이상 또는 신청 300명 이상만 추리고,
-    # 이미 신청한 캠페인은 제외한다.
+    # 1단계: 카드의 [시도 구]·제공·신청 인원으로 후보를 추린다.
     shortlist, excluded_applied = build_shortlist(candidates, applied_ids)
     print(
-        f"경쟁률 기준 통과 {len(shortlist)}건 "
+        f"후보 기준 통과 {len(shortlist)}건 "
         f"(이미 신청해 제외 {excluded_applied}건, "
         f"상세 확인은 최대 {MAX_DETAIL_CALLS}건)",
         flush=True,
     )
 
-    # 2단계: 상세 최대 5건만 열어 주소에서 지역을 확인한 것만 전송한다.
+    # 2단계: 앞에서부터 상세 최대 5건을 열어 시간·주소를 확인하고,
+    # 나머지는 카드 값만으로 전송한다.
     items = []
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
     for ratio, applicants, recruit, item in shortlist:
-        if detail_calls >= candidate_detail_cap or STOP_REQUESTS:
+        if len(items) >= MAX_CANDIDATES:
             break
         text = item["cardText"]
-        detail_calls += 1
-        time.sleep(DETAIL_REQUEST_DELAY)
-        detail_html = fetch_html(session, item["link"], "상세")
-        if STOP_REQUESTS:
-            break
-        detail_text = clean_text(detail_html)
+        detail_html = ""
+        if detail_calls < candidate_detail_cap and not STOP_REQUESTS:
+            detail_calls += 1
+            time.sleep(DETAIL_REQUEST_DELAY)
+            detail_html = fetch_html(session, item["link"], "상세")
+        region = item["_region"]
+        if not detail_html:
+            if item["_regionState"] == "ok":
+                items.append(card_only_item(
+                    item, region, applicants, recruit, ratio,
+                    candidate_status))
+            continue
+        detail_text = detail_main_text(clean_text(detail_html))
         _mark_detail_result(item, detail_text)
-        region, region_reason = address_region_detail(detail_text)
-        if not region:
-            # 상세 주소에서 못 찾으면 카드·제목의 [지역] 표기를 보조로 본다
-            bracket = re.search(r"\[([^\]]{1,30})\]", text + "\n" + detail_text[:500])
-            if bracket and not is_excluded(bracket.group(1)):
-                region = region_of(bracket.group(1))
-                if region:
-                    region_reason = "제목지역표기"
-        if not region and region_reason != "제외지역" \
-                and item.get("searchRegion"):
-            # 지역 검색에서 나온 후보는 상세 주소 확인이 안 돼도
-            # 검색 지역으로 포함한다(제외 지역으로 확인된 경우 제외).
-            region = item["searchRegion"]
-            region_reason = "검색지역(상세주소미확인)"
+        addr_region, region_reason = address_region_detail(
+            _section_text(detail_html, "방문 및 예약"))
+        if region_reason == "주소줄없음":
+            addr_region, region_reason = address_region_detail(detail_text)
+        if region_reason == "제외지역":
+            region = ""
+        elif item["_regionState"] == "verify":
+            # 부천·인천 중구는 주소가 확인된 것만 보낸다.
+            region = (region or addr_region) if addr_region else ""
+        elif not addr_region:
+            region_reason = "카드지역표기"
         print(
             f"상세 확인 id={item['campaignId']} 신청 {applicants}명·모집 {recruit}명 "
             f"{ratio}대1 지역={('확인:' + region) if region else '미확인'} "
