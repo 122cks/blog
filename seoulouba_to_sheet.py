@@ -2027,6 +2027,24 @@ def applied_has_blanks(items):
         for it in items)
 
 
+def _souba_dates(text):
+    """상세의 '크리에이터 모집 / 26-06-08 ~ 26-06-14' 형식을 읽는다."""
+    def iso(m):
+        return f"20{int(m[0]):02d}-{int(m[1]):02d}-{int(m[2]):02d}"
+    one = r"(\d{2})-(\d{2})-(\d{2})"
+    out = {}
+    for key, label in (("apply_end", r"크리에이터\s*모집"),
+                       ("review_end", r"리뷰\s*등록\s*기간")):
+        m = re.search(label + r"\s*\n+\s*" + one + r"\s*~\s*" + one,
+                      str(text or ""))
+        if m:
+            out[key] = iso(m.groups()[3:])
+    m = re.search(r"크리에이터\s*선정\s*\n+\s*" + one, str(text or ""))
+    if m:
+        out["announce_at"] = iso(m.groups())
+    return out
+
+
 def candidate_status(c, applied_ids, seen_ids):
     """후보/추천 상태 반환, 탈락이면 빈 문자열.
 
@@ -2044,6 +2062,8 @@ def candidate_status(c, applied_ids, seen_ids):
         return ""
     if _is_closed_text(head):
         return ""
+    if re.search(r"(?m)^\s*마감\s*$", c["text"][:400]):
+        return ""  # 목록의 남은 날짜 칸이 '마감'인 끝난 캠페인
     if _candidate_deadline_passed(c):
         return ""  # 신청 마감 경과(날짜/D+ 기준)
     a, r = c["applicants"], c["recruit"]
@@ -2075,7 +2095,8 @@ def fallback_candidate(cards, applied_ids, seen_ids):
             continue
         if _is_closed_text(head):
             continue
-        if _candidate_deadline_passed(c):
+        if _candidate_deadline_passed(c) or re.search(
+                r"(?m)^\s*마감\s*$", c["text"][:400]):
             continue  # 최소 1건 추천도 마감 경과는 제외
         kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                            exclude_text=f"{c['region']} {c['name']}")
@@ -2382,6 +2403,9 @@ def main():
                                       "리뷰 등록", "리뷰 마감"])
             or extract_deadline(text, ["리뷰 마감", "후기 마감"])
             or _relative_review_deadline(text))
+        c.update(_souba_dates(text))
+        if "신청기간이 아닙니다" in text and not c.get("apply_end"):
+            c["apply_end"] = "2000-01-01"  # 끝난 캠페인: 아래에서 제외
         _a, _r = c["applicants"] or 0, c["recruit"] or 0
         print(f"상세 확인 id={c['campaignId']} {c['name'][:30]} "
               f"신청 {_a}명·모집 {_r}명 "
