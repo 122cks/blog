@@ -198,6 +198,8 @@ PARSE_STARTED_AT = ""
 PROFILE_METRIC = {}
 STOP_KIND = ""
 STOP_REASON = ""
+# 로그인이 만료돼 공개 목록·상세만 읽는 회차(신청 대조 못 함).
+PUBLIC_ONLY = False
 
 
 # --- improve5 공통 견고성 헬퍼 (2026-12-20) ---
@@ -2903,7 +2905,7 @@ def fetch_candidates(session, applied_ids, slot=None):
                     c, ("reviewend", "extendedreviewend"),
                     exclude=("apply",)),
                 impossible_days=str(c.get("impossibleDays") or "").strip(),
-                applied_checked=True,
+                applied_checked=not PUBLIC_ONLY,
             ))
 
     # 기준 충족 후보가 하나도 없을 때만 플랫폼별 최소 1건을 남긴다.
@@ -2937,7 +2939,7 @@ def fetch_candidates(session, applied_ids, slot=None):
                 c, ("reviewend", "extendedreviewend"),
                 exclude=("apply",)),
             impossible_days=str(c.get("impossibleDays") or "").strip(),
-            applied_checked=True,
+            applied_checked=not PUBLIC_ONLY,
         ))
 
     candidates.sort(
@@ -3090,7 +3092,8 @@ def main():
         print("리뷰노트 동기화 일시중지 상태(REVIEWNOTE_PAUSED=True) -> 접속하지 않고 건너뜁니다.", flush=True)
         return
 
-    global PARSE_STARTED_AT
+    global PARSE_STARTED_AT, PUBLIC_ONLY
+    global STOP_REQUESTS, STOP_REASON
     kst_now = get_kst_now()
     PARSE_STARTED_AT = kst_now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = is_reviewnote_schedule_allowed(kst_now)
@@ -3392,9 +3395,24 @@ def main():
     # 이미 신청한 캠페인은 제외한다. 중단 신호가 있으면 접속하지 않는다.
     candidate_items = []
     candidate_detail_calls = 0
+    # 로그인 만료(401 등)면 인증 헤더를 떼고 누구나 보는 공개 목록만
+    # 읽는다(2026-12-29 로그인 없이 200 확인). 접속 횟수 상한은 같다.
+    # 403·429·타임아웃은 제한 신호라 기존대로 전부 멈춘다.
+    if STOP_REQUESTS and STOP_KIND == "auth_expired":
+        PUBLIC_ONLY = True
+        STOP_REQUESTS = False
+        rate_limited = False
+        STOP_REASON += " -> 공개 목록만 수집(신청 대조 못 함)"
+        for _h in ("Cookie", "Authorization"):
+            session.headers.pop(_h, None)
+        session.cookies.clear()
+        print("로그인 만료 -> 공개 후보 목록만 수집합니다.", flush=True)
     if not STOP_REQUESTS and not rate_limited:
         time.sleep(CANDIDATE_PAGE_DELAY)
         applied_id_set = {str(c.get("id")) for c in merged_campaigns if c.get("id")}
+        if PUBLIC_ONLY and known:
+            # 신청 목록을 못 읽었으니 시트 신청내역으로 뺀다.
+            applied_id_set |= known["all"] | known["applied"]
         candidate_items = fetch_candidates(session, applied_id_set)
 
     # 후보 예약 슬롯 2건(선정·신청 보완이 3건 미만이면 그만큼
@@ -3527,7 +3545,8 @@ def main():
         session, applied_items, candidate_items, items=items,
         metric_items=metric_items,
         status=("coverage_warning"
-                if coverage_warning and not STOP_REQUESTS else None),
+                if coverage_warning and not STOP_REQUESTS
+                and not PUBLIC_ONLY else None),
         reason="; ".join(warning_reasons + [
             f"후보 리뷰마감 빈칸 {candidate_review_missing}/"
             f"{len(candidate_items)}건"

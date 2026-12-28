@@ -2478,7 +2478,7 @@ function parserKnownDetails_(ss, platform) {
     var id = parserRowText_(row, col, '캠페인ID');
     return /^\d+$/.test(id) ? id : '';
   }
-  var cand = [], applied = [], selected = [];
+  var cand = [], applied = [], selected = [], all = [];
   var t = table(PARSER_CANDIDATE_SHEET_);
   if (t) {
     t.rows.forEach(function (row) {
@@ -2507,6 +2507,7 @@ function parserKnownDetails_(ss, platform) {
       if (parserRowText_(row, a.col, '플랫폼') !== platform) return;
       var id = idOf(row, a.col);
       if (!id) return;
+      all.push(id); // 로그인 만료 회차에 신청한 곳을 후보에서 뺄 때 쓴다.
       // 리뷰까지 끝났거나 만료된 건은 더 열 이유가 없다.
       if (/^(리뷰완료|만료)/.test(parserRowText_(row, a.col, '상태'))) {
         applied.push(id);
@@ -2523,7 +2524,8 @@ function parserKnownDetails_(ss, platform) {
     });
   }
   return 'KNOWN_DETAILS:cand=' + cand.join(',') + ':applied=' +
-    applied.join(',') + ':selected=' + selected.join(',') + ':end';
+    applied.join(',') + ':selected=' + selected.join(',') +
+    ':all=' + all.join(',') + ':end';
 }
 
 function parserCooldownDecisionFor_(ss, query) {

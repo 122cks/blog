@@ -137,7 +137,8 @@ def gem_first(candidates):
 
 
 _KNOWN_RE = re.compile(
-    r"KNOWN_DETAILS:cand=([\d,]*):applied=([\d,]*):selected=([\d,]*):end")
+    r"KNOWN_DETAILS:cand=([\d,]*):applied=([\d,]*):selected=([\d,]*)"
+    r"(?::all=([\d,]*))?:end")
 
 
 def parse_known_details(text):
@@ -145,8 +146,9 @@ def parse_known_details(text):
     m = _KNOWN_RE.search(str(text or ""))
     if not m:
         return None
-    return {key: {x for x in m.group(i).split(",") if x}
-            for i, key in enumerate(("cand", "applied", "selected"), 1)}
+    return {key: {x for x in (m.group(i) or "").split(",") if x}
+            for i, key in enumerate(
+                ("cand", "applied", "selected", "all"), 1)}
 
 
 def known_details(webhook_url, platform):
