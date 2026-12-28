@@ -61,7 +61,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
-from candidate_filter_common import is_non_food
+from candidate_filter_common import is_non_food, known_details
 
 BASE_URL = "https://gangnam-review.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -3007,6 +3007,9 @@ def main():
 
     # 2단계: 앞에서부터 상세 최대 5건을 열어 시간·주소를 확인하고,
     # 나머지는 카드 값만으로 전송한다.
+    # 시트에 상세가 이미 채워진 곳은 카드 값만 보내고 다시 열지 않는다.
+    _known = known_details(WEBHOOK_URL, PLATFORM_NAME)
+    known_ids = _known["cand"] if _known else set()
     items = []
     detail_calls = 0
     candidate_detail_cap = MAX_DETAIL_CALLS  # 본 후보 우선, 신청내역 보완은 남은 슬롯만
@@ -3015,13 +3018,16 @@ def main():
             break
         text = item["cardText"]
         detail_html = ""
-        if detail_calls < candidate_detail_cap and not STOP_REQUESTS:
+        is_known = str(item["campaignId"]) in known_ids
+        if not is_known and detail_calls < candidate_detail_cap \
+                and not STOP_REQUESTS:
             detail_calls += 1
             time.sleep(DETAIL_REQUEST_DELAY)
             detail_html = fetch_html(session, item["link"], "상세")
         region = item["_region"]
         if not detail_html:
-            if item["_regionState"] == "ok":
+            # 이미 확보한 곳은 전에 주소까지 확인돼 시트에 있는 곳이다.
+            if item["_regionState"] == "ok" or is_known:
                 items.append(card_only_item(
                     item, region, applicants, recruit, ratio,
                     candidate_status))

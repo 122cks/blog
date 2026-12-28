@@ -31,7 +31,8 @@ from urllib.parse import quote, urljoin
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+    cap_candidates, gem_first, is_non_food, known_details, offer_amount,
+    order_unknown, regions_for_now, rotate)
 
 BASE_URL = "https://dinnerqueen.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -2945,9 +2946,16 @@ def main():
     # (시트는 빈 값으로 기존 값을 지우지 않는다).
     _slots = MAX_DETAIL_CALLS - _announce_reserve
     _turn = now.date().toordinal() * 2 + (0 if now.hour < 12 else 1)
-    detail_order = rotate(
-        gem_first(sorted(ordered, key=_main_detail_priority)),
-        _slots, _turn)[:_slots]
+    _prior = sorted(ordered, key=_main_detail_priority)
+    _known = known_details(WEBHOOK_URL, PLATFORM_NAME)
+    if _known:
+        detail_order = order_unknown(
+            [c for c in _prior if c.get("_gem")],
+            [c for c in _prior if not c.get("_gem")], _known,
+            lambda c: offer_amount(c.get("offer")),
+            lambda c: c["campaignId"])[:_slots]
+    else:
+        detail_order = rotate(gem_first(_prior), _slots, _turn)[:_slots]
     detail_calls = 0
     candidate_detail_calls = 0
     for c in detail_order:

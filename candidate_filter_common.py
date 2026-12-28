@@ -1,6 +1,7 @@
 """체험단 후보 공통 필터(2026-12-29).
 
-여러 파서가 같은 기준을 쓰도록 한곳에 모은다. 외부 접속은 하지 않는다.
+여러 파서가 같은 기준을 쓰도록 한곳에 모은다. 체험단 사이트에는 접속하지
+않는다(known_details만 우리 시트 웹훅에 읽기 전용으로 묻는다).
 - is_non_food: 음식점·카페가 아닌 캠페인(미용·안경·강습 등) 제외
 - is_gem: 지역별 최소 제공 금액과 경쟁률 상한을 만족하는 알짜 여부
 - regions_for_now: 회차(아침/오후)별 검색 지역
@@ -133,3 +134,51 @@ def rotate(entries, size, turn):
 def gem_first(candidates):
     """알짜를 앞에 두고 나머지 순서는 유지한다(상세를 먼저 열 순서)."""
     return sorted(candidates, key=lambda c: not c.get("_gem"))
+
+
+_KNOWN_RE = re.compile(
+    r"KNOWN_DETAILS:cand=([\d,]*):applied=([\d,]*):selected=([\d,]*):end")
+
+
+def parse_known_details(text):
+    """웹훅 응답에서 상세를 이미 확보한 캠페인 ID 묶음을 뽑는다."""
+    m = _KNOWN_RE.search(str(text or ""))
+    if not m:
+        return None
+    return {key: {x for x in m.group(i).split(",") if x}
+            for i, key in enumerate(("cand", "applied", "selected"), 1)}
+
+
+def known_details(webhook_url, platform):
+    """시트에 상세가 채워진 캠페인을 묻는다. 실패하면 None(기존 방식 유지).
+
+    같은 캠페인의 상세를 회차마다 다시 여는 낭비를 막는다. 상세 상한은
+    그대로다. 시트는 빈 값으로 기존 값을 지우지 않아 건너뛰어도 안전하다.
+    """
+    if not str(webhook_url or "").lower().startswith("https://"):
+        return None
+    try:
+        import requests
+        res = requests.post(webhook_url, json={"stateQuery": {
+            "platform": platform, "kind": "knownDetails"}}, timeout=60)
+        res.raise_for_status()
+        known = parse_known_details(res.text)
+    except Exception as exc:
+        print(f"상세 확보 목록 조회 실패({type(exc).__name__}) -> 기존 순서",
+              flush=True)
+        return None
+    if known is None:
+        print("상세 확보 목록 없음 -> 기존 순서", flush=True)
+        return None
+    print("상세 확보: 후보 {cand}건·신청중 {applied}건·선정 {selected}건"
+          " -> 다시 열지 않음".format(
+              **{k: len(v) for k, v in known.items()}), flush=True)
+    return known
+
+
+def order_unknown(gems, rest, known, amount, cid):
+    """상세를 열 후보만: 모르는 곳 중 알짜를 제공 금액 순으로 먼저."""
+    skip = known["cand"]
+    return (sorted((x for x in gems if str(cid(x)) not in skip),
+                   key=lambda x: -amount(x))
+            + [x for x in rest if str(cid(x)) not in skip])

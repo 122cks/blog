@@ -193,6 +193,12 @@ function handleParserPayload_(data) {
       !Array.isArray(data.stateQuery)) {
     try {
       var ssq = SpreadsheetApp.openById(PARSER_SPREADSHEET_ID_);
+      // 상세를 이미 확보한 캠페인 목록(파서가 다시 열지 않게 한다).
+      if (parserText_(data.stateQuery.kind) === 'knownDetails') {
+        result.metricChanges.push(
+          parserKnownDetails_(ssq, parserText_(data.stateQuery.platform)));
+        return result;
+      }
       var decision = parserCooldownDecisionFor_(ssq, data.stateQuery);
       result.cooldownDecision = decision;
       result.metricChanges.push(parserCooldownMarker_(decision));
@@ -2450,6 +2456,74 @@ function parserCooldownDecision_(entries) {
   return { action: 'run', streak: streak, skipIndex: 0,
            skipTotal: skipTotal,
            reason: '쿨다운 ' + skipTotal + '회차 후 1회 확인' };
+}
+
+// 상세를 이미 확보한 캠페인 ID를 마커 문자열로 돌려준다(읽기 전용).
+// cand: 후보 상태에서 리뷰 마감과 (체험시간 또는 가이드)가 있는 행
+// applied: 신청내역에서 가능 시간·가이드가 있는 행
+// selected: 위에 더해 연락처와 '블로그 체험단' 주소·체험 가이드·티맵까지 있는 행
+function parserKnownDetails_(ss, platform) {
+  function table(name) {
+    var sheet = ss.getSheetByName(name);
+    if (!sheet || sheet.getLastRow() < 2) return null;
+    var headers = parserReadHeaders_(sheet);
+    return { col: parserHeaderMap_(headers),
+      rows: sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length)
+        .getValues() };
+  }
+  function has(row, col, header) {
+    return header in col && !parserIsPlaceholder_(row[col[header]]);
+  }
+  function idOf(row, col) {
+    var id = parserRowText_(row, col, '캠페인ID');
+    return /^\d+$/.test(id) ? id : '';
+  }
+  var cand = [], applied = [], selected = [];
+  var t = table(PARSER_CANDIDATE_SHEET_);
+  if (t) {
+    t.rows.forEach(function (row) {
+      if (parserRowText_(row, t.col, '플랫폼') !== platform) return;
+      var id = idOf(row, t.col);
+      if (id && has(row, t.col, '리뷰 마감') &&
+          (has(row, t.col, '체험시간') || has(row, t.col, '체험 가이드'))) {
+        cand.push(id);
+      }
+    });
+  }
+  var blogDone = {};
+  var b = table(PARSER_BLOG_SHEET_);
+  if (b) {
+    b.rows.forEach(function (row) {
+      if (parserRowText_(row, b.col, '플랫폼') !== platform) return;
+      if (['전체 주소', '체험 가이드', '티맵 링크']
+        .every(function (h) { return has(row, b.col, h); })) {
+        blogDone[parserRowText_(row, b.col, '업체명').replace(/\s+/g, '')] = 1;
+      }
+    });
+  }
+  var a = table('신청내역');
+  if (a) {
+    a.rows.forEach(function (row) {
+      if (parserRowText_(row, a.col, '플랫폼') !== platform) return;
+      var id = idOf(row, a.col);
+      if (!id) return;
+      // 리뷰까지 끝났거나 만료된 건은 더 열 이유가 없다.
+      if (/^(리뷰완료|만료)/.test(parserRowText_(row, a.col, '상태'))) {
+        applied.push(id);
+        selected.push(id);
+        return;
+      }
+      if (has(row, a.col, '가능 시간') && has(row, a.col, '체험 가이드')) {
+        applied.push(id);
+        if (has(row, a.col, '연락처') && blogDone[
+            parserRowText_(row, a.col, '업체명').replace(/\s+/g, '')]) {
+          selected.push(id);
+        }
+      }
+    });
+  }
+  return 'KNOWN_DETAILS:cand=' + cand.join(',') + ':applied=' +
+    applied.join(',') + ':selected=' + selected.join(',') + ':end';
 }
 
 function parserCooldownDecisionFor_(ss, query) {

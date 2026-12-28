@@ -6,7 +6,9 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
-from candidate_filter_common import cap_candidates, is_non_food, rotate
+from candidate_filter_common import (
+    cap_candidates, is_non_food, known_details, offer_amount,
+    order_unknown, rotate)
 
 # 리뷰노트 서버 접속 완전 차단 스위치 (제한 해제 후 False로 변경하면 재개)
 REVIEWNOTE_PAUSED = False
@@ -3133,13 +3135,19 @@ def main():
     # 선정·신청 3건 + 후보 예약 2건(총 5건 불변). 선정·신청이
     # 3건 미만이면 후보가 남은 슬롯을 전부 쓸 수 있다.
     detail_budget = DetailSlotBudget(DEFAULT_MAX_DETAIL_CALLS)
+    # 시트에 상세가 이미 채워진 건은 다시 열지 않는다(2026-12-29).
+    # 신청중으로 채워진 건도 선정되면 연락처 때문에 한 번 더 연다.
+    known = known_details(WEBHOOK_URL, PLATFORM_NAME)
 
-    def get_detail(cid, phase="applied"):
+    def get_detail(cid, phase="applied", selected=False):
         nonlocal detail_calls, rate_limited
         if not cid or DEFAULT_MAX_DETAIL_CALLS <= 0:
             return {}
         if cid in detail_cache:
             return detail_cache[cid]
+        if known and phase != "candidate" and str(cid) in known[
+                "selected" if selected else "applied"]:
+            return {}
         if rate_limited:
             return {}
         if not detail_budget.allow(phase, cid):
@@ -3186,7 +3194,7 @@ def main():
         if cid and not rate_limited and (not has_clock_time(avail_time) or not contact or not fill_fields["address"]
                 or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]
                 or not has_bottom_guide(guide0)):
-            detail = get_detail(cid)
+            detail = get_detail(cid, selected=True)
             detail_time = extract_available_time(detail)
             if has_clock_time(detail_time) or not avail_time:
                 avail_time = detail_time or avail_time
@@ -3258,7 +3266,7 @@ def main():
                 or not fill_fields["postingGuide"]
                 or not fill_fields["tmapUrl"]
                 or not has_bottom_guide(guide0)):
-            detail = get_detail(cid)
+            detail = get_detail(cid, selected=True)
             for _k, _v in sheet_fill_fields_from_obj(
                     detail, store_name).items():
                 fill_fields[_k] = fill_fields.get(_k) or _v
@@ -3332,7 +3340,8 @@ def main():
                 or not fill_fields["postingGuide"] or not fill_fields["tmapUrl"]
                 or (status_label == "선정(체험중)"
                     and not has_bottom_guide(business_guide))):
-            detail = get_detail(cid)
+            detail = get_detail(
+                cid, selected=status_label == "선정(체험중)")
             possible_days = possible_days or _s(detail.get("possibleDays"))
             detail_time = extract_available_time(detail)
             if has_clock_time(detail_time) or not possible_time:
@@ -3396,10 +3405,16 @@ def main():
         # 알짜(제공·경쟁률 기준)를 먼저, 회차마다 다른 후보를 연다.
         _ordered = sorted(candidate_items, key=_main_detail_priority)
         _turn = get_kst_now().date().toordinal() * 4 + candidate_slot()
-        _ordered = (
-            rotate([x for x in _ordered if x.get("_gem")],
-                   CANDIDATE_DETAIL_RESERVED, _turn)
-            + [x for x in _ordered if not x.get("_gem")])
+        _gems = [x for x in _ordered if x.get("_gem")]
+        _rest = [x for x in _ordered if not x.get("_gem")]
+        if known:
+            _ordered = order_unknown(
+                _gems, _rest, known,
+                lambda x: offer_amount(x.get("benefit")),
+                lambda x: x.get("campaignId"))
+        else:
+            _ordered = rotate(
+                _gems, CANDIDATE_DETAIL_RESERVED, _turn) + _rest
         for it in _ordered:
             if detail_calls >= DEFAULT_MAX_DETAIL_CALLS or rate_limited:
                 break
