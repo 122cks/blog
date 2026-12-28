@@ -2731,7 +2731,7 @@ def _main_detail_priority(c):
 
 
 def main():
-    global PARSE_STARTED_AT
+    global PARSE_STARTED_AT, STOP, STOP_KIND, STOP_REASON
     now = kst_now()
     PARSE_STARTED_AT = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
     allowed, reason = schedule_allowed(now)
@@ -2787,6 +2787,13 @@ def main():
             print(f"신청 목록 {VERIFIED_APPLIED_PATH}: 신청 목록 내용 "
                   f"근거 없음(카드 {len(cards)}건) -> 다른 경로를 "
                   "추측해 순회하지 않고 확인불가로 분리", flush=True)
+    if STOP and STOP_KIND == "auth_expired":
+        # 목록 JSON은 로그인 없이도 열린다(2026-12-28 확인). 로그인이 풀린
+        # 회차도 쿠키를 빼고 후보 수집은 계속한다. 신청 대조만 확인불가.
+        print("로그인 만료 추정 -> 쿠키 없이 후보 목록만 수집합니다.", flush=True)
+        STOP, STOP_KIND, STOP_REASON = False, "", ""
+        session.headers.pop("Cookie", None)
+        diag_labels = ["로그인 만료 추정(공개 목록만 수집)"]
     # 후보 수집용 메인은 신청 목록 확인 뒤 1회만 연다.
     home = ""
     if not STOP:

@@ -1626,7 +1626,23 @@ def extract_offer_v2(text, fallback=""):
     금액 표기(5천원·3만5천원·₩80,000·8만 상당)를 공통
     _offer_from_text로 본다(2026-12-24).
     """
-    return _offer_from_text(text, fallback)
+    # '제공내역' 다음 줄은 금액, '*상세제공내역 :' 줄은 메뉴다. 둘을 합친다.
+    # 공통 추출기는 '캠페인 정보' 다음의 '크리에이터'를 집어 오기록했다.
+    text = str(text or "")
+    amount = re.search(r"(?m)^\s*제공\s*내역\s*\n+\s*([^\n]{3,120})", text)
+    menu = re.search(r"상세\s*제공\s*내역\s*[:：]\s*([^\n]{3,200})", text)
+    amount = amount.group(1).strip() if amount else ""
+    if amount.startswith("*") or "크리에이터" in amount:
+        amount = ""
+    if menu:
+        menu = menu.group(1).strip()
+        return f"{amount} ({menu})"[:200] if amount else menu
+    if amount:
+        return amount
+    value = _offer_from_text(text, fallback)
+    if value.strip() in ("크리에이터", "리뷰", "신청", "모집"):
+        return str(fallback or "").split("\n")[0].strip()
+    return value
 
 
 def extract_dday_deadline(text):
