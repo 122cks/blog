@@ -2522,7 +2522,7 @@ def build_shortlist(candidates, applied_ids):
             continue
         value = offer_amount(offer)
         if applicants / recruit < MIN_RATIO and applicants < MIN_APPLICANTS \
-                and value < MIN_VALUE:
+                and value < min(MIN_VALUE, _gem_need(region)):
             skipped["기준미달"] += 1
             continue
         item["_region"], item["_regionState"] = region, state

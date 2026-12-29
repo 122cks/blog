@@ -27,7 +27,8 @@ from urllib.parse import quote, urljoin
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+    cap_candidates, gem_first, is_easy_gem,
+    is_non_food, regions_for_now, rotate)
 
 BASE_URL = "https://www.ringble.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -2048,6 +2049,8 @@ def candidate_ok(c, applied_ids, seen_ids):
     if not region_ok(f"{c['region']} {c['name']}"):
         return False
     a, r = c["applicants"], c["recruit"]
+    if is_easy_gem(f"{c['region']} {c['name']}", c.get("offer", ""), a, r):
+        return True
     if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
         return False
     return True

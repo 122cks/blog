@@ -4,6 +4,7 @@
 않는다(known_details만 우리 시트 웹훅에 읽기 전용으로 묻는다).
 - is_non_food: 음식점·카페가 아닌 캠페인(미용·안경·강습 등) 제외
 - is_gem: 지역별 최소 제공 금액과 경쟁률 상한을 만족하는 알짜 여부
+- is_easy_gem: 경쟁률 5대1 미만이지만 제공이 좋은 후보(버리지 않는다)
 - regions_for_now: 회차(아침/오후)별 검색 지역
 - cap_candidates: 알짜를 먼저 남기고 회차당 전송 건수를 제한
 """
@@ -78,10 +79,21 @@ def gem_need(region):
 
 
 def is_gem(region, offer, applicants, recruit, max_ratio=20):
-    if not applicants or not recruit:
+    """제공이 지역 기준 이상이고 경쟁률이 상한 이하면 알짜.
+
+    경쟁률이 낮거나 신청이 0명이어도 당첨이 쉬운 것이라 알짜로 본다
+    (2026-12-29: 3대1 미만을 버려 포포몬·포블로그·가보자 알짜를 놓쳤다).
+    """
+    if applicants in (None, "") or not recruit:
         return False
     return (offer_amount(offer) >= gem_need(region)
-            and 3 <= applicants / recruit <= max_ratio)
+            and applicants / recruit <= max_ratio)
+
+
+def is_easy_gem(region, offer, applicants, recruit):
+    """경쟁률 5대1 미만이라 기존 기준에서 빠지지만 제공이 좋은 후보."""
+    return (is_gem(region, offer, applicants, recruit)
+            and applicants / recruit < 5)
 
 
 def is_morning(hour=None):
@@ -104,15 +116,17 @@ def cap_candidates(candidates, limit=MAX_SEND, max_ratio=20):
         return ""
 
     def num(v):
-        m = re.search(r"\d+(?:\.\d+)?", str(v or "").replace(",", ""))
-        return float(m.group()) if m else 0.0
+        m = re.search(r"\d+(?:\.\d+)?",
+                      str("" if v is None else v).replace(",", ""))
+        return float(m.group()) if m else None
 
     scored = []
     for i, c in enumerate(candidates):
         offer = field(c, "benefit", "offer")
         a, r = num(c.get("applicants")), num(c.get("recruit"))
         ratio = a / r if a and r else 0
-        gem = is_gem(field(c, "region"), offer, a, r, max_ratio)
+        gem = is_gem(f"{field(c, 'region')} {field(c, 'name', 'storeName')}",
+                     offer, a, r, max_ratio)
         c["_gem"] = gem
         over = ratio > max_ratio
         scored.append((not gem, over, -offer_amount(offer), i))

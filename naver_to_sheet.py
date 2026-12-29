@@ -224,7 +224,29 @@ def extract_contact(body):
     return re.sub(r"\s+", "", m.group(0)) if m else ""
 
 
+def send_tick():
+    """새 선정 메일이 없어도 시트를 깨워 '알짜 자동'을 다시 계산하게 한다.
+
+    30분마다 도는 이 파서가 시계 역할을 한다. 조회 회차가 못 돌았으면 시트가
+    보고 초안을 대신 쓴다. 실패해도 메일 확인 자체는 성공으로 끝낸다.
+    """
+    try:
+        res = requests.post(WEBHOOK_URL, json={"gemTick": True}, timeout=120)
+        res.raise_for_status()
+        print("알짜 자동 다시 계산:", res.text[:300])
+    except (requests.RequestException, ValueError) as e:
+        print("알짜 자동 신호 실패:", type(e).__name__)
+
+
 def main():
+    try:
+        collect_mail()
+    finally:
+        # 메일 로그인이 실패한 날에도 시트 신호는 보낸다.
+        send_tick()
+
+
+def collect_mail():
     mail = imaplib.IMAP4_SSL("imap.naver.com", 993)
     mail.login(NAVER_ID, NAVER_PW)
     mail.select("INBOX")
@@ -281,7 +303,7 @@ def main():
         return
 
     print(f"총 {len(items)}건 추출됨. 시트 웹훅 전송 중...")
-    res = requests.post(WEBHOOK_URL, json={"items": items}, timeout=30)
+    res = requests.post(WEBHOOK_URL, json={"items": items}, timeout=60)
     res.raise_for_status()
     print("시트 반영 결과:", res.text)
 

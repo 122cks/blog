@@ -215,7 +215,9 @@ function handleParserPayload_(data) {
   var hasStatus = !!(data.parseStatus && typeof data.parseStatus === 'object');
   var hasMetrics = Array.isArray(data.metricItems) && data.metricItems.length > 0;
   var hasDetails = Array.isArray(data.detailItems) && data.detailItems.length > 0;
-  if (!hasCandidates && !hasStatus && !hasMetrics && !hasDetails && !hasApplied) return result;
+  // 메일 확인(30분마다)이 보내는 신호. 새 자료가 없어도 '알짜 자동'을 다시 계산한다.
+  var hasTick = data.gemTick === true;
+  if (!hasCandidates && !hasStatus && !hasMetrics && !hasDetails && !hasApplied && !hasTick) return result;
 
   var lock = null;
   var lockError = '';
@@ -340,6 +342,10 @@ function handleParserPayload_(data) {
         result.parseStatusAppended = p.appended;
         result.parseStatusDuplicate = p.duplicate;
       });
+    }
+    if (hasCandidates || hasApplied || hasStatus || hasTick) {
+      // 후보가 바뀔 때마다 알짜를 다시 고르고, 보고가 비어 있으면 초안을 쓴다.
+      runStage_('알짜 자동', function () { gemTick_(ss); });
     }
     runStage_('오래된 행 보관', function () { parserArchiveDaily_(ss, false); });
   } catch (err) {
@@ -800,30 +806,32 @@ function parserRegionKind_(region, storeName) {
 // 제공 내역 금액(원). '3만원 체험권'·'69000원상당'·'15~20만원'에서
 // 가장 큰 금액을 읽는다. 금액 표기가 없으면 ''.
 function parserOfferAmount_(offer) {
-  var t = parserText_(offer).replace(/,/g, '');
-  var best = '';
-  var re = /(\d+(?:\.\d+)?)\s*만\s*원/g, m;
+  // '6만 8천', '5만 상당', '4만6천원', '4만 5000원', '69,000원'까지 읽는다.
+  // candidate_filter_common.py의 offer_amount와 같은 규칙이다.
+  var t = parserText_(offer), best = '', m, v;
+  var re = /(\d+(?:\.\d+)?)\s*만(?:\s*(\d)\s*천|\s*(\d,?\d{3})(?=\s*원))?/g;
   while ((m = re.exec(t)) !== null) {
-    var v = Number(m[1]) * 10000;
+    v = Math.round(Number(m[1]) * 10000) + Number(m[2] || 0) * 1000 +
+      Number((m[3] || '0').replace(',', ''));
     if (best === '' || v > best) best = v;
   }
-  // '3만5천원'은 35000원, '5천원'은 5000원으로 읽는다(김포 제공 판정).
-  re = /(\d+)\s*만\s*(\d+)\s*천\s*원/g;
+  re = /(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d{4,7})\s*(?:원|상당)/g;
   while ((m = re.exec(t)) !== null) {
-    var v3 = Number(m[1]) * 10000 + Number(m[2]) * 1000;
-    if (best === '' || v3 > best) best = v3;
+    v = Number(m[1].replace(/,/g, ''));
+    if (best === '' || v > best) best = v;
   }
-  re = /(\d+)\s*천\s*원/g;
-  while ((m = re.exec(t)) !== null) {
-    var v4 = Number(m[1]) * 1000;
-    if (best === '' || v4 > best) best = v4;
-  }
-  re = /(\d{4,})\s*원/g;
-  while ((m = re.exec(t)) !== null) {
-    var v2 = Number(m[1]);
-    if (best === '' || v2 > best) best = v2;
+  re = /(?<![\d만])\s(\d)\s*천\s*원/g;
+  while ((m = re.exec(' ' + t)) !== null) {
+    v = Number(m[1]) * 1000;
+    if (best === '' || v > best) best = v;
   }
   return best;
+}
+// 지역별 알짜 최소 제공 금액(원).
+function parserGemNeed_(kind, place) {
+  if (kind === '김포' || /고양|일산|덕양/.test(place)) return 70000;
+  return /부평|청라|서해|서구|계양|부천|소사|오정|송내|강서|마곡|화곡|발산|등촌|가양|방화|염창/
+    .test(place) ? 40000 : 50000;
 }
 // 김포 2순위 추천 기준: 제공이 괜찮은 것만(금액 3만원 이상 또는
 // 2인 식사·코스·세트 표기). 제공 미확인·금액 미표시는 추천하지 않는다.
@@ -1019,9 +1027,7 @@ function parserStaleHold_(row, col, applyIso, todayIso, status) {
   var offer = parserRowText_(row, col, '제공');
   var amount = parserOfferAmount_(offer);
   var place = regionText + ' ' + name;
-  var need = region.kind === '김포' || /고양|일산|덕양/.test(place) ? 70000
-    : (/부평|청라|서해|서구|계양|부천|소사|오정|송내|강서|마곡|화곡|발산|등촌|가양|방화|염창/
-        .test(place) ? 40000 : 50000);
+  var need = parserGemNeed_(region.kind, place);
   if (amount !== '' && amount < need) return false;
   if (amount === '' && !/2인|세트|코스|뷔페|무한리필|모둠|모듬|숙박/.test(offer)) return false;
   var ratio = parserCandidateRatio_(row, col).ratio;
@@ -1303,6 +1309,14 @@ function parserRecomputeCandidateDerived_(row, col, parserHint,
   } else if (cr.ratio === '' && cr.applicants === '') {
     recommend = '판단불가(경쟁률 미확인)';
     reason = region.kind + '(' + region.token + '), 경쟁률 미확인';
+  } else if (region.kind === '포함' && cr.ratio !== '' &&
+             Number(parserOfferAmount_(parserRowText_(row, col, '제공')) || 0) >=
+             parserGemNeed_(region.kind, parserRowText_(row, col, '지역') + ' ' +
+               parserRowText_(row, col, '업체명'))) {
+    // 경쟁률이 낮아도 제공이 좋으면 당첨이 쉬운 후보다(2026-12-29).
+    recommend = '조건밖 추천';
+    reason = '당첨 쉬움·제공 좋음, 포함지역(' + region.token + '), ' + ratioText +
+      (applicantsText ? ', ' + applicantsText : '') + ', ' + timeClass.reason;
   } else if (region.kind === '포함') {
     recommend = '비추천';
     reason = '포함지역(' + region.token + ') 경쟁률 미달, ' + ratioText +

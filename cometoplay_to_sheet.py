@@ -31,6 +31,8 @@ from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
+from candidate_filter_common import is_easy_gem
+
 BASE_URL = "https://cometoplay.kr"
 APPLIED_URL = BASE_URL + "/review_wait_list.php"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -1750,7 +1752,9 @@ def main():
                 if not region_ok(f"{c['region']} {c['name']} {c['text'][:200]}"):
                     continue
                 a, r = c["applicants"], c["recruit"]
-                if a and r and a / r < 5 and a < 300:
+                if a and r and a / r < 5 and a < 300 and c.get("offer") \
+                        and not is_easy_gem(f"{c['region']} {c['name']}",
+                                            c["offer"], a, r):
                     continue  # 인원 확인된 탈락만 제외, 미확인은 상세에서 판정
                 candidates[c["campaignId"]] = c
                 kept += 1
@@ -1812,7 +1816,10 @@ def main():
                   f"{c['name'][:30]}", flush=True)
             continue
         a, r = c["applicants"], c["recruit"]
-        if not a or (not r and a < 300) or (r and a / r < 5 and a < 300):
+        if not is_easy_gem(f"{c['region']} {c['name']}",
+                           c.get("offer", ""), a, r) and (
+                not a or (not r and a < 300)
+                or (r and a / r < 5 and a < 300)):
             print(f"상세 제외(경쟁률) id={c['campaignId']} {c['name'][:30]} "
                   f"신청 {a}명·모집 {r}명", flush=True)
             continue

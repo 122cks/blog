@@ -25,7 +25,8 @@ from urllib.parse import quote, urljoin
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+    cap_candidates, gem_first, is_easy_gem,
+    is_non_food, regions_for_now, rotate)
 
 BASE_URL = "https://www.mrblog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -2139,7 +2140,10 @@ def main():
                     f"{c['region']} {c['name']}"):
                 continue
             a, r = c["applicants"], c["recruit"]
-            if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
+            if not is_easy_gem(f"{c['region']} {c['name']}",
+                               c.get("offer", ""), a, r) and (
+                    not a or (not r and a < 300)
+                    or (r and a / r < 3 and a < 300)):
                 continue
             candidates[c["campaignId"]] = c
             kept += 1
@@ -2168,7 +2172,10 @@ def main():
                     f"{c['region']} {c['name']}"):
                 continue
             a, r = c["applicants"], c["recruit"]
-            if not a or (not r and a < 300) or (r and a / r < 3 and a < 300):
+            if not is_easy_gem(f"{c['region']} {c['name']}",
+                               c.get("offer", ""), a, r) and (
+                    not a or (not r and a < 300)
+                    or (r and a / r < 3 and a < 300)):
                 continue
             candidates[c["campaignId"]] = c
             kept += 1

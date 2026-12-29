@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, is_non_food, known_details, offer_amount,
+    cap_candidates, is_easy_gem, is_non_food, known_details, offer_amount,
     order_unknown, rotate)
 
 # 리뷰노트 서버 접속 완전 차단 스위치 (제한 해제 후 False로 변경하면 재개)
@@ -2863,6 +2863,11 @@ def fetch_candidates(session, applied_ids, slot=None):
             ratio = applicants / recruit if recruit else (
                 999.0 if applicants >= 300 else 0.0)
             status = _candidate_status(kind, applicants, ratio)
+            if not status and kind == "포함" and is_easy_gem(
+                    f"{region} {_s(c.get('title'))}",
+                    _s(c.get("offer") or c.get("benefit")),
+                    applicants, recruit):
+                status = "추천(당첨 쉬움·제공 좋음)"
             if not status:
                 if kind == "포함":
                     stats["candidateIncludedBelowThreshold"] += 1

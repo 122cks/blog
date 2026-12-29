@@ -44,7 +44,8 @@ import json
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+    cap_candidates, gem_first, is_easy_gem,
+    is_non_food, regions_for_now, rotate)
 
 BASE_URL = "https://popomon.com"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -2245,6 +2246,63 @@ def applied_has_blanks(items):
         for it in items)
 
 
+DETAIL_API_PATH = "/api_p/campaignDetail/fetch_getCampaignData?contentIdx="
+
+
+def detail_text_from_api(page):
+    """상세 JSON을 기존 추출기가 읽는 '라벨: 값' 글로 바꾼다. 아니면 ''."""
+    try:
+        d = json.loads(page or "")["data"]["contentsData"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+    if not isinstance(d, dict) or not d.get("C_idx"):
+        return ""
+
+    def plain(v):
+        v = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", str(v or ""))
+        v = html.unescape(re.sub(r"<[^>]+>", " ", v))
+        return re.sub(r"[ \t\xa0]+", " ", v).strip()
+
+    guide = plain(d.get("C_keyword"))
+    tip = plain(d.get("C_visit_tip"))
+    days = re.search(r"가능\s*일자?\s*[:：]\s*([^\n]+)", guide)
+    hours = re.search(r"체험\s*(?:가능\s*)?시간\s*[:：]\s*([^\n]+)", guide)
+    when = " ".join(m.group(1).strip() for m in (days, hours) if m) \
+        or plain(d.get("C_visit_time"))
+    price = _to_int(d.get("C_provision_price")) or 0
+    offer = plain(d.get("C_provision"))
+    if price >= 1000:
+        offer = f"{offer} ({price:,}원)".strip()
+    tags = str(d.get("C_keyword_tag") or "").replace("#", " ").split()
+
+    def ymd(key):
+        return str(d.get(key) or "").replace("-", ".")
+
+    rows = [
+        ("제공 내역", offer),
+        ("체험 가능 시간", when),
+        ("신청 기간", f"{ymd('C_regi_start_date')} ~ {ymd('C_regi_end_date')}"),
+        ("선정 발표", ymd("C_choice_date")),
+        ("리뷰 등록 기간", f"{ymd('C_start_date')} ~ {ymd('C_end_date')}"),
+        ("키워드", ", ".join(tags)),
+        ("주소", plain(d.get("C_address_full"))),
+        ("연락처", d.get("C_visit_reservation_phone") or ""),
+    ]
+    text = "\n".join(f"{k}: {v}" for k, v in rows
+                     if str(v or "").strip(" ~"))
+    return "\n".join(x for x in (text, "체험 안내", tip, guide) if x)
+
+
+def fetch_detail(session, link, label, allow_404=False):
+    """상세 1건 = 요청 1회. 화면 주소 대신 같은 내용의 JSON을 읽는다."""
+    m = re.search(r"/campaign/(\d+)", str(link or ""))
+    if not m:
+        return fetch(session, link, label, allow_404=allow_404)
+    page = fetch(session, BASE_URL + DETAIL_API_PATH + m.group(1), label,
+                 allow_404=allow_404) or ""
+    return detail_text_from_api(page) or page
+
+
 def parse_list_api(page):
     """목록 JSON(contentsData)을 카드로 바꾼다. 아니면 빈 목록."""
     try:
@@ -2263,6 +2321,9 @@ def parse_list_api(page):
             continue  # 블로그가 아닌 채널(클립·릴스·샤오홍슈 등)
         end = _s(x.get("C_regi_end_date"))[:10]
         offer = clean(_s(x.get("C_provision")))
+        _price = _to_int(x.get("C_provision_price")) or 0
+        if _price >= 1000:
+            offer = f"{offer} ({_price:,}원)".strip()
         applicants = _to_int(x.get("C_volunteer_count"))
         recruit = _to_int(x.get("C_choice_count"))
         cards.append({
@@ -2306,6 +2367,9 @@ def candidate_evaluation(c, applied_ids, seen_ids):
     a, r = c["applicants"], c["recruit"]
     kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                        exclude_text=f"{c['region']} {head[:80]}")
+    if kind == "포함" and r and is_easy_gem(
+            f"{c['region']} {c['name']}", c.get("offer", ""), a, r):
+        return "추천(당첨 쉬움·제공 좋음)", ""
     if not a:
         return "", "applicant_missing"
     if not r and a < 300:
@@ -2955,7 +3019,8 @@ def main():
         if detail_calls >= candidate_detail_cap or STOP:
             break
         detail_calls += 1
-        detail = fetch(session, c["link"], "상세", allow_404=True) or ""
+        detail = fetch_detail(session, c["link"], "상세",
+                              allow_404=True) or ""
         if STOP:
             break
         text = clean(detail)
@@ -2990,7 +3055,7 @@ def main():
     # 남은 상세 슬롯(상한 내)으로 신청내역 빈칸 보완: 선정 우선·날짜 로테이션.
     if not STOP:
         detail_calls = enrich_applied_items(
-            session, applied_items, detail_calls, fetch, clean,
+            session, applied_items, detail_calls, fetch_detail, clean,
             MAX_DETAIL_CALLS)
     # 상세 상한으로 못 연 후보도 카드 텍스트에서 마감·시간 보완
     # (추가 요청 없음, 2026-12-23: 신청마감 빈칸 54/149·리뷰마감 83/149)

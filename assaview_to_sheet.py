@@ -25,7 +25,8 @@ from urllib.parse import quote, urljoin
 import requests
 
 from candidate_filter_common import (
-    cap_candidates, gem_first, is_non_food, regions_for_now, rotate)
+    cap_candidates, gem_first, is_easy_gem,
+    is_non_food, regions_for_now, rotate)
 
 BASE_URL = "https://assaview.co.kr"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
@@ -2310,6 +2311,9 @@ def candidate_status(c, applied_ids, seen_ids):
     a, r = c["applicants"], c["recruit"]
     kind = region_kind(f"{c['region']} {c['name']} {head[:200]}",
                        exclude_text=f"{c['region']} {head[:80]}")
+    if kind == "포함" and r and is_easy_gem(
+            f"{c['region']} {c['name']}", c.get("offer", ""), a, r):
+        return "추천(당첨 쉬움·제공 좋음)"
     if not a or (not r and a < 300):
         return ""
     if not r:

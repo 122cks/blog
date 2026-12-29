@@ -43,6 +43,8 @@ from urllib.parse import urljoin
 
 import requests
 
+from candidate_filter_common import is_easy_gem
+
 BASE_URL = "https://4blog.net"
 WEBHOOK_URL = os.environ.get("APPS_SCRIPT_WEBHOOK_URL", "").strip()
 AUTH_RAW = os.environ.get("FOURBLOG_AUTH", "").strip()
@@ -2848,7 +2850,9 @@ def main():
                 continue
             # 카드에 신청자수가 있으면 여기서 먼저 거른다
             a, r = c.get("applicants"), c.get("recruit")
-            if a and r and a / r < 5 and a < 300:
+            if a and r and a / r < 5 and a < 300 and not is_easy_gem(
+                    f"{c.get('region', '')} {c.get('name', '')}",
+                    c.get("offer") or c.get("benefit") or "", a, r):
                 continue
             pool[c.get("campaignId")] = c
             kept += 1
@@ -2874,7 +2878,10 @@ def main():
         c.update({k: v for k, v in info.items() if v not in (None, "")})
         a, r = c.get("applicants"), c.get("recruit")
         ratio = a / r if a and r else None
-        passed = bool((ratio and ratio >= 5) or (a and a >= 300))
+        passed = bool((ratio and ratio >= 5) or (a and a >= 300)
+                      or is_easy_gem(
+                          f"{c.get('region', '')} {c.get('name', '')}",
+                          c.get("offer") or c.get("benefit") or "", a, r))
         print(f"상세 확인 id={c.get('campaignId')} {str(c.get('name',''))[:30]} "
               f"신청 {a}명·모집 {r}명 "
               f"{f'{ratio:.1f}대1' if ratio else '경쟁률 미확인'} "
