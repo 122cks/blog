@@ -906,11 +906,19 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
   var possible = {};
   var impossible = {};
   function addDays(set, text) {
-    days.forEach(function (d) { if (text.indexOf(d) >= 0) set[d] = true; });
+    // 다른 낱말에 붙은 글자(화로, 일정)는 세지 않고 따로 선 요일만 센다.
+    var re = /(?<![가-힣])([월화수목금토일]+)(?=$|[^가-힣]|은|는|만|에|오전|오후|저녁|점심|휴무|불가|제외|정기)/g, m;
+    while ((m = re.exec(text)) !== null) m[1].split('').forEach(function (d) { set[d] = true; });
   }
-  addDays(impossible, parserText_(impossibleDays).replace(/매일|평일|주말/g, ''));
+  // '월요일'의 일, '3일 전', '당일', '공휴일'을 일요일로 읽지 않게 먼저 지운다.
+  function cleanDays(text) {
+    return parserText_(text).replace(/([월화수목금토일])요일/g, '$1')
+      .replace(/당일|공휴일|휴일|\d+[월일](?!\s*[~\-–])/g, ' ').replace(/\s*부터\s*/g, '~').replace(/까지/g, ' ');
+  }
+  addDays(impossible, cleanDays(impossibleDays).replace(/매일|평일|주말/g, ' '));
+  timeText = cleanDays(timeText);
 
-  var text = (parserText_(possibleDays) + ' ' + parserText_(timeText)).trim();
+  var text = (cleanDays(possibleDays) + ' ' + timeText).trim();
   var daily = /매일|연중|상시/.test(text);
   var weekdayFlag = false;
   var weekendFlag = false;
@@ -929,7 +937,7 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
     if (/불가|휴무|제외/.test(clause)) {
       if (clause.indexOf('주말') >= 0) weekendBlocked = true;
       if (clause.indexOf('평일') >= 0) weekdayBlocked = true;
-      addDays(impossible, clause.replace(/매일|평일|주말/g, ''));
+      addDays(impossible, clause.replace(/매일|평일|주말/g, ' '));
     } else {
       if (clause.indexOf('평일') >= 0) weekdayFlag = true;
       if (clause.indexOf('주말') >= 0) weekendFlag = true;
