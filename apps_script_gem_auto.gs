@@ -215,7 +215,7 @@ function gemBook_(book) {
 
 // 신청내역과 블로그 체험단의 이름·번호 색인
 function gemHistory_(ss) {
-  var out = { ids: {}, names: {}, visited: [], selected: [] };
+  var out = { ids: {}, names: {}, visited: [], selected: [], waiting: [] };
   var ap = gemRows_(ss.getSheetByName('신청내역'), 1);
   ap.rows.forEach(function (r) {
     var st = parserRowText_(r, ap.col, '상태');
@@ -224,6 +224,9 @@ function gemHistory_(ss) {
     var name = parserRowText_(r, ap.col, '업체명');
     if (id) out.ids[p + '|' + id] = st;
     if (name) out.names[gemNorm_(name)] = st;
+    if (/^신청중/.test(st)) {
+      out.waiting.push({ platform: p, name: name, day: gemIso_(r[ap.col['발표일']]), end: gemIso_(r[ap.col['마감일']]) });
+    }
     if (/^선정/.test(st)) {
       out.selected.push({ platform: p, id: id, name: name, region: parserRowText_(r, ap.col, '지역'),
         offer: parserRowText_(r, ap.col, '제공 내역'), time: parserRowText_(r, ap.col, '가능 시간'),
@@ -325,7 +328,7 @@ function gemJudge_(o, ctx) {
   if (o.end && o.end < ctx.today) return bad('신청 마감');
   if (o.expired) return bad('마감 또는 오래 확인 안 됨');
   if (parserIsNonFood_(o.name, o.offer) ||
-      /펌(?:\s|\]|\)|$)|연장|살롱|수업|레코딩|선물\s*세트/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
+      /펌(?:\s|\]|\)|$)|연장|살롱|수업|레코딩|선물\s*세트|츄르|고양이|동물\s*카페|입장권/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
   var food = o.food || gemFood_(o.name, o.offer, o.extra);
   if (food === '확인 필요' && !/식사|체험권|이용권|코스|메뉴|인분|세트/.test(o.offer)) return bad('음식점인지 확인 안 됨');
   if (/배송|택배|기자단|구매평|재택/.test(o.name + ' ' + o.offer) ||
@@ -348,6 +351,12 @@ function gemJudge_(o, ctx) {
   var limit = o.platform === '리뷰노트' ? S['리뷰노트 경쟁률 상한'] : S['경쟁률 상한'];
   var time = parserTimeClass_(o.time, o.days, o.noDays);
   if (!o.time && time.kind === '적합' && !o.days) time = { kind: '미확인', reason: '체험시간 미확인' };
+  // 시각만 있고 요일이 없으면 주말이 된다고 적지 않는다.
+  var noDay = o.time && !/[월화수목금토일](?![가-힣])|요일|평일|주말|매일|연중|상시|휴무|공휴일|\d+\/\d+/.test([o.days, o.noDays, o.time].join(' '));
+  if (noDay && time.kind === '적합') {
+    time = parserTimeClass_(o.time, '평일', '').kind === '적합' ?
+      { kind: '적합', reason: '18시 이후 가능' } : { kind: '미확인', reason: '요일 확인 불가' };
+  }
   if (time.kind === '부적합' && amount < S['평일 낮 예외 금액']) return bad('평일 18시 전만 가능');
   if (/1인/.test(o.offer) && !/2인|1인당|1인\s*[\d,]+/.test(o.offer) && amount < need * 1.5) return bad('1인 제공');
 
@@ -359,10 +368,14 @@ function gemJudge_(o, ctx) {
 
   var todo = [];
   if (time.kind === '미확인' && !o.timeNone) todo.push('체험 시간');
+  if (noDay && time.kind === '미확인') todo.push('가능 요일');
   if (!amount) todo.push('제공 금액');
   if (o.ratio === '') todo.push('신청자수');
   if (!o.end) todo.push('신청 마감');
   if (o.seenAt && ctx.yesterday > o.seenAt) todo.push('모집 중인지(마지막 확인 ' + gemMD_(o.seenAt) + ')');
+
+  // 리뷰노트는 상세를 열지 않는 곳이라 사람이 확인할 수 없다. 자동 조회가 다시 보면 살아난다.
+  if (o.platform === '리뷰노트') todo = [];
 
   var kind = '', why = '';
   var good = amount >= need, okTime = time.kind !== '미확인';
@@ -378,7 +391,7 @@ function gemJudge_(o, ctx) {
       o.ratio <= S['등급용 경쟁률 상한'] && time.kind === '적합') kind = '알짜(등급용)';
   else why = !good ? '제공 ' + gemWon_(amount) + '(기준 ' + gemWon_(need) + ')' : '경쟁률 ' + o.ratio + '대1';
 
-  if (kind && stale) kind = good ? '확인 후보' : '';
+  if (kind && stale) kind = good && o.platform !== '리뷰노트' ? '확인 후보' : '';
   if (kind === '확인 후보' && o.end === ctx.today) kind = '';
   if (!kind && !why) why = '오래 확인 안 됨';
 
@@ -390,8 +403,8 @@ function gemJudge_(o, ctx) {
   if (time.kind === '적합') plus.push(/주말/.test(time.reason) ? '주말 가능' : time.reason);
   if (home) plus.push('집과 가까움');
   if (time.kind === '부적합') minus.push('평일 낮만 가능');
-  if (time.kind === '적합' && !/[월화수목금토일]|평일|주말|매일/.test(o.time + o.days)) minus.push('요일 표시 없음, 예약 때 주말 확인');
-  if (time.kind === '미확인') minus.push(o.timeNone ? '상세에 시간이 없어 예약 때 저녁·주말 되는지 확인' : '체험 시간 확인 필요');
+  if (noDay) minus.push('요일 표시 없음, 예약 때 확인');
+  if (time.kind === '미확인' && !noDay) minus.push(o.timeNone ? '상세에 시간이 없어 예약 때 저녁·주말 되는지 확인' : '체험 시간 확인 필요');
   if (/추가\s*금|예약금|보증금|이상\s*(?:주문|결제)|초과\s*금/.test(o.offer + ' ' + o.guide)) minus.push('추가 결제 조건 있음');
   if (/등급\s*순/.test(o.guide)) minus.push('등급순 선정');
   if (visit.other) minus.push('다른 지점 방문 이력(' + visit.other + ')');
@@ -408,7 +421,7 @@ function gemLine_(o, j) {
   return ['', j.kind, o.name, o.platform, [o.region, o.addr].filter(String).join(' / ') || '확인 필요',
     o.a !== '' && o.r ? '신청 ' + o.a + '명 / 모집 ' + o.r + '명' : '확인 필요',
     o.ratio !== '' ? o.ratio + '대1' : '확인 필요', o.offer || '확인 필요',
-    [o.days, o.time].filter(String).join(' ') || (o.timeNone ? '미표시(상세에 없음)' : '확인 필요'), o.end || '확인 필요', o.review || '확인 필요',
+    gemTime_([o.days, o.time].filter(String).join(' ')) || (o.timeNone ? '미표시(상세에 없음)' : '확인 필요'), o.end || '확인 필요', o.review || '확인 필요',
     o.link, o.check.indexOf('대조 완료') === 0 ? '대조 완료' : '신청내역 탭 대조 완료', j.note,
     o.food || gemFood_(o.name, o.offer, o.extra), String(j.score), j.todo.join(', '), o.id,
     String((o.book && o.book.shown) || 0)];
@@ -464,6 +477,23 @@ function gemSelected_(hist, today) {
         (v.norm.length >= 3 && (n.indexOf(v.norm) >= 0 || v.norm.indexOf(n) >= 0)));
     });
   });
+}
+
+// 발표일이 됐는데 아직 신청중인 건 (발표일을 모르면 신청 마감 다음 날부터)
+function gemWaiting_(hist, today) {
+  return hist.waiting.filter(function (w) { return w.day ? w.day <= today : w.end && w.end < today; })
+    .map(function (w) { return w.name + '(' + w.platform + ', 발표 ' + (w.day ? gemMD_(w.day) : '일 모름') + ')'; });
+}
+
+// 선정된 곳 가운데 리뷰 마감이 3일 안이고 블로그 체험단에 등록 표시가 없는 건
+function gemReviewDue_(hist, today) {
+  var edge = Utilities.formatDate(new Date(Date.now() + 3 * 86400000), PARSER_TZ_, 'yyyy-MM-dd');
+  return hist.selected.filter(function (s) {
+    if (!s.end || s.end < today || s.end > edge) return false;
+    var n = gemNorm_(s.name);
+    return !hist.visited.some(function (v) { return v.norm === n && v.done; });
+  }).sort(function (a, b) { return a.end < b.end ? -1 : 1; })
+    .map(function (s) { return s.name + '(' + gemMD_(s.end) + ')'; });
 }
 
 /* ---------- 조회 계획 ---------- */
@@ -541,8 +571,40 @@ function gemBuild_(ss) {
   auto.getRange('D1').setValue(round.label);
   auto.getRange(5, 2, 3, 1).setValues([[todo.join('\n') || '없음'],
     ['둘러볼 곳: ' + (plan.due.join(', ') || '없음') + ' / 출석 남음: ' +
-      (plan.attend.join(', ') || '없음')], [problems.join(', ') || '없음']]);
+      (plan.attend.join(', ') || '없음') + ' / 발표 확인: ' +
+      (gemWaiting_(res.ctx.hist, round.date).join(', ') || '없음')], [problems.join(', ') || '없음']]);
   return { sheets: sheets, round: round, res: res, lines: lines, problems: problems, plan: plan };
+}
+
+/** '월 / 화 / 수 / 목 / 금 오후 1시 ~ 오후 5시 30분' -> '월~금 13:00~17:30' */
+function gemTime_(text) {
+  var t = parserText_(text);
+  // '오전 12시'는 낮 12시를 잘못 고른 경우가 많아 단정하지 않고 그대로 둔다.
+  t = t.replace(/(오전|오후)\s*(\d{1,2})\s*(?:시(?:\s*(\d{1,2})\s*분)?|:(\d{2}))/g, function (m, ap, h, m1, m2) {
+    h = Number(h);
+    if (h > 12 || (ap === '오전' && h === 12)) return m;
+    if (ap === '오후' && h < 12) h += 12;
+    return (h < 10 ? '0' : '') + h + ':' + ('0' + (m1 || m2 || '0')).slice(-2);
+  });
+  var D = '월화수목금토일';
+  t = t.replace(/(?<![가-힣])[월화수목금토일](?:\s*[\/,·]\s*[월화수목금토일](?![가-힣]))+/g, function (m) {
+    var a = m.replace(/[^월화수목금토일]/g, '').split(''), out = [], i = 0;
+    if (a.length === 7) return '매일';
+    while (i < a.length) {
+      var j = i;
+      while (j + 1 < a.length && D.indexOf(a[j + 1]) === D.indexOf(a[j]) + 1) j++;
+      out.push(j - i >= 2 ? a[i] + '~' + a[j] : a.slice(i, j + 1).join('·'));
+      i = j + 1;
+    }
+    return out.join('·');
+  });
+  // '14:00~8시까지'처럼 뒤쪽에 오후가 빠진 표기
+  t = t.replace(/(\d{2}):(\d{2})\s*[~\-–]\s*(\d{1,2})시(?:\s*(\d{1,2})\s*분)?/g, function (m, h, mi, e, em) {
+    var x = Number(e);
+    if (x < 12 && x <= Number(h) && x + 12 > Number(h)) x += 12;
+    return h + ':' + mi + '~' + ('0' + x).slice(-2) + ':' + ('0' + (em || '0')).slice(-2);
+  });
+  return t.replace(/(\d{1,2}:\d{2})\s*[~\-–]\s*(\d{1,2}:\d{2})/g, '$1~$2').replace(/\s+/g, ' ').trim();
 }
 
 function gemTell_(l) {
@@ -561,7 +623,7 @@ function gemReport_(ss, byAside) {
   var sel = gemSelected_(b.res.ctx.hist, today);
   sel.forEach(function (s) {
     lines.push(['', '알짜(선정 소식)', s.name, s.platform, s.region || '확인 필요', '선정', '선정',
-      s.offer || '확인 필요', s.time || '확인 필요', '선정 완료', s.end, s.link, '선정',
+      s.offer || '확인 필요', gemTime_(s.time) || '확인 필요', '선정 완료', s.end, s.link, '선정',
       '할 일: 예약하기. 예약일이 블로그 체험단 탭에 아직 없음', gemFood_(s.name, s.offer, ''), '', '', s.id, '']);
   });
   lines.forEach(function (l, i) { l[0] = String(i + 1); });
@@ -571,16 +633,20 @@ function gemReport_(ss, byAside) {
   var todayEnd = lines.filter(function (l) { return l[9] === today; }).map(function (l) { return l[2]; });
   var soon = lines.filter(function (l) { return l[9] === today || l[9] === tomorrow; })
     .map(function (l) { return l[2]; });
+  var due = gemReviewDue_(b.res.ctx.hist, today);
   var drop = b.res.dropped.length ? ' 빠진 알짜: ' + b.res.dropped.join(', ') + '.' : '';
 
-  var plan = b.plan.table, blocked = [];
+  var plan = b.plan.table, blocked = [], byHand = {};
   plan.rows.forEach(function (r) {
-    var bad = parserRowText_(r, plan.col, '이번 이상 징조');
-    if (bad && bad !== '없음') blocked.push(parserRowText_(r, plan.col, '플랫폼') + '(' + bad + ')');
+    var p = parserRowText_(r, plan.col, '플랫폼'), bad = parserRowText_(r, plan.col, '이번 이상 징조');
+    if (bad && bad !== '없음') blocked.push(p + '(' + bad + ')');
+    if (bad || parserRowText_(r, plan.col, '이번 후보 수') || parserRowText_(r, plan.col, '이번 비고')) byHand[p] = true;
   });
-  blocked = blocked.concat(b.problems);
+  // Aside가 직접 본 곳은 자동 조회가 실패했어도 조회 불가로 적지 않는다.
+  blocked = blocked.concat(b.problems.filter(function (x) { return !byHand[x.split('(')[0]]; }));
   var summary = (gems.length ? '알짜 ' + gems.length + '건' : '오늘은 알짜 없음') + ', 도전 ' + tries.length + '건.' +
-    (todayEnd.length ? ' 오늘 마감: ' + todayEnd.join(', ') + '.' : '') + drop +
+    (todayEnd.length ? ' 오늘 마감: ' + todayEnd.join(', ') + '.' : '') +
+    (due.length ? ' 리뷰 마감 임박: ' + due.join(', ') + '.' : '') + drop +
     (byAside ? '' : ' Aside 회차가 돌기 전에 시트가 자동 조회 값만으로 만든 초안이라, 레뷰처럼 직접 보는 곳은 빠져 있음.') +
     (extra[0] ? ' ' + extra[0] : '');
   function part(title, list) { return list.length ? title + ' ' + list.length + '곳: ' + list.map(gemTell_).join(' / ') + '. ' : ''; }
