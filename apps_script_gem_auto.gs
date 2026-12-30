@@ -328,7 +328,7 @@ function gemJudge_(o, ctx) {
   if (o.end && o.end < ctx.today) return bad('신청 마감');
   if (o.expired) return bad('마감 또는 오래 확인 안 됨');
   if (parserIsNonFood_(o.name, o.offer) ||
-      /펌(?:\s|\]|\)|$)|연장|살롱|수업|레코딩|선물\s*세트|츄르|고양이|동물\s*카페|입장권/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
+      /펌(?:\s|\]|\)|$)|연장|살롱|수업|레코딩|선물\s*세트|츄르|고양이|동물\s*카페|입장권|점사(?![장용은])|철학관|신당(?!동)/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
   var food = o.food || gemFood_(o.name, o.offer, o.extra);
   if (food === '확인 필요' && !/식사|체험권|이용권|코스|메뉴|인분|세트/.test(o.offer)) return bad('음식점인지 확인 안 됨');
   if (/배송|택배|기자단|구매평|재택/.test(o.name + ' ' + o.offer) ||
