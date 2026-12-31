@@ -5,20 +5,20 @@ on:
     # 네이버 메일: 30분마다
     - cron: "*/30 * * * *"
     # 리뷰노트 전용 하루 4회
-    # (KST 평일 05:45/10:45/14:45/20:45, 주말 08:45/11:45/15:45/20:45)
+    # (KST 평일 05:45/10:45/14:45/20:45, 주말 05:45/10:45/14:45/20:45)
     - cron: "45 20 * * 0-4"
     - cron: "45 1 * * 1-5"
     - cron: "45 5 * * 1-5"
     - cron: "45 11 * * 1-5"
-    - cron: "45 23 * * 5,6"
-    - cron: "45 2 * * 6,0"
-    - cron: "45 6 * * 6,0"
+    - cron: "45 20 * * 5,6"
+    - cron: "45 1 * * 6,0"
+    - cron: "45 5 * * 6,0"
     - cron: "45 11 * * 6,0"
-    # 강남맛집 전용 (KST 평일 06:15/15:15, 주말 09:15/16:15)
+    # 강남맛집 전용 (KST 평일 06:15/15:15, 주말 06:15/15:15)
     - cron: "15 21 * * 0-4"
     - cron: "15 6 * * 1-5"
-    - cron: "15 0 * * 6,0"
-    - cron: "15 7 * * 6,0"
+    - cron: "15 21 * * 5,6"
+    - cron: "15 6 * * 6,0"
   workflow_dispatch:
     inputs:
       force_reviewnote:
@@ -56,9 +56,9 @@ jobs:
           github.event.schedule == '45 1 * * 1-5' ||
           github.event.schedule == '45 5 * * 1-5' ||
           github.event.schedule == '45 11 * * 1-5' ||
-          github.event.schedule == '45 23 * * 5,6' ||
-          github.event.schedule == '45 2 * * 6,0' ||
-          github.event.schedule == '45 6 * * 6,0' ||
+          github.event.schedule == '45 20 * * 5,6' ||
+          github.event.schedule == '45 1 * * 6,0' ||
+          github.event.schedule == '45 5 * * 6,0' ||
           github.event.schedule == '45 11 * * 6,0'
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
@@ -74,8 +74,8 @@ jobs:
           github.event_name == 'workflow_dispatch' ||
           github.event.schedule == '15 21 * * 0-4' ||
           github.event.schedule == '15 6 * * 1-5' ||
-          github.event.schedule == '15 0 * * 6,0' ||
-          github.event.schedule == '15 7 * * 6,0'
+          github.event.schedule == '15 21 * * 5,6' ||
+          github.event.schedule == '15 6 * * 6,0'
         env:
           GANGNAM_FORCE_RUN: ${{ inputs.force_gangnam && '1' || '0' }}
           GANGNAM_AUTH: ${{ secrets.GANGNAM_AUTH }}
