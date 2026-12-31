@@ -15,7 +15,7 @@ parseStatus만 전송하고 중단한다.
   원미 제외·김포·고양·인천 제외구 제외) 경쟁률 5:1 이상 또는
   신청 300명 이상 = 후보, 지역 밖 서울·경기·인천 20:1 이상 =
   추천, 기준 통과 없으면 플랫폼별 최소 1건 추천.
-- 실행 창: 평일 03:15·12:15 / 주말 06:15·13:15 KST부터 45분. 수동 검증은 CHUBLE_FORCE_RUN=1.
+- 실행 창: 평일 03:15·12:15 / 주말 03:15·12:15 KST부터 45분. 수동 검증은 CHUBLE_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
   응답 90초, 재시도 없이 즉시 중단·기록. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
@@ -41,7 +41,7 @@ FORCE_ENV_NAME = "CHUBLE_FORCE_RUN"
 PLATFORM_NAME = "츄블"
 
 SCHEDULE_WEEKDAY_KST = ((3, 15), (12, 15))
-SCHEDULE_WEEKEND_KST = ((6, 15), (13, 15))
+SCHEDULE_WEEKEND_KST = ((3, 15), (12, 15))
 SCHEDULE_WINDOW_MINUTES = 45
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8

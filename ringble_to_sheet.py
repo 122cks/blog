@@ -11,7 +11,7 @@ parseStatus만 전송하고 중단한다.
 - 후보 기준: 블로그 방문형만(배송·재택·기자단·릴스·클립·인스타·유튜브 제외),
   지역(부천 원미구 제외·인천 연수/송도/강화/미추홀/남동/영종/검단 제외·
   서울 강서/영등포·김포·고양), 경쟁률 5:1 이상 또는 신청 300명 이상.
-- 실행 창: 평일 05:30·14:30 / 주말 08:30·15:30 KST부터 45분. 수동 검증은
+- 실행 창: 평일 05:30·14:30 / 주말 05:30·14:30 KST부터 45분. 수동 검증은
   RINGBLE_FORCE_RUN=1. candidateItems/parseStatus/appliedItems 전송,
   웹훅 전송 시 인증 헤더 제거.
 - 타임아웃 연결 15초·응답 90초, 재시도 없이 즉시 중단·기록.
@@ -38,7 +38,7 @@ FORCE_ENV_NAME = "RINGBLE_FORCE_RUN"
 PLATFORM_NAME = "링블"
 
 SCHEDULE_WEEKDAY_KST = ((5, 30), (14, 30))
-SCHEDULE_WEEKEND_KST = ((8, 30), (15, 30))
+SCHEDULE_WEEKEND_KST = ((5, 30), (14, 30))
 SCHEDULE_WINDOW_MINUTES = 45
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8

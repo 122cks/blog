@@ -102,8 +102,8 @@ function gemRound_(now) {
   var hm = Number(Utilities.formatDate(now, PARSER_TZ_, 'H')) * 60 +
     Number(Utilities.formatDate(now, PARSER_TZ_, 'm'));
   var weekend = u >= 6;
-  // 저녁 회차 준비가 시작되는 시각(평일 15시, 주말 16시) 전은 아침 회차로 본다.
-  var evening = hm >= (weekend ? 16 * 60 : 15 * 60);
+  // 저녁 회차 준비가 시작되는 시각(평일, 주말 모두 15시) 전은 아침 회차로 본다.
+  var evening = hm >= 15 * 60;
   return {
     date: d, weekend: weekend, evening: evening, saturday: u === 6, minutes: hm,
     name: (weekend ? '주말' : '평일') + (evening ? '저녁' : '아침'),
@@ -824,7 +824,7 @@ function gemTick_(ss) {
     return done;
   }
   var round = gemRound_();
-  var from = round.evening ? 0 : (round.weekend ? 9 * 60 : 6 * 60);
+  var from = round.evening ? 0 : 6 * 60;
   var rep = ss.getSheetByName(GEM_REPORT_);
   if (rep && round.minutes >= from && round.minutes < 22 * 60) {
     var h = rep.getRange(1, 1, 1, 8).getValues()[0].map(gemStamp_);

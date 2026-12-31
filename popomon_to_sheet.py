@@ -28,7 +28,7 @@ parseStatus만 전송하고 중단한다. 임시비밀번호 화면(isTemp)으�
   채널 등 탈락 사유별 건수를 parseStatus 사유와 counts에 남긴다
   (리뷰노트와 동일). 후보 0건이 실제 없음인지 카드 추출 실패인지
   스캔 0건 여부로 구분하기 위함이며, 추가 접속은 하지 않는다.
-- 실행 창: 평일 03:00·12:00 / 주말 06:00·13:00 KST부터 45분. 수동 검증은 POPOMON_FORCE_RUN=1.
+- 실행 창: 평일 03:00·12:00 / 주말 03:00·12:00 KST부터 45분. 수동 검증은 POPOMON_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 8건, 간격 8초. 타임아웃 연결 15초·
   응답 90초, 재시도 없이 즉시 중단·기록. 429·403·제한·캡차는
   즉시 중단·재시도 없음.
@@ -55,7 +55,7 @@ FORCE_ENV_NAME = "POPOMON_FORCE_RUN"
 PLATFORM_NAME = "포포몬"
 
 SCHEDULE_WEEKDAY_KST = ((3, 0), (12, 0))
-SCHEDULE_WEEKEND_KST = ((6, 0), (13, 0))
+SCHEDULE_WEEKEND_KST = ((3, 0), (12, 0))
 SCHEDULE_WINDOW_MINUTES = 45
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 8

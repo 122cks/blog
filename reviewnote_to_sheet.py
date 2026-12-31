@@ -107,7 +107,7 @@ def _applied_status_reason(counts, applied_items):
 
 
 # 429 방지: 하루 4번만 허용한다(2026-12-21 사용자 지시로 2회 추가).
-# 평일 05:45/10:45/14:45/20:45, 주말 08:45/11:45/15:45/20:45
+# 평일 05:45/10:45/14:45/20:45, 주말 05:45/10:45/14:45/20:45
 # KST부터 45분 창 허용한다. 실패한 요청은 재시도하지 않는다.
 # 후보 수집(2026-12-20 추가): 공개 목록 API(/api/v2/campaigns) 최대
 # 2페이지(page=0,1), 간격 10초, 상세 접속 없이 목록 카드 정보만으로
@@ -127,7 +127,7 @@ def _applied_status_reason(counts, applied_items):
 # 페이지당 16건(limit 미적용 기본값)처럼 수집 범위가 줄면 정상 ok로
 # 기록하지 않고 coverage_warning으로 분리한다.
 REVIEWNOTE_SCHEDULE_WEEKDAY_KST = ((5, 45), (10, 45), (14, 45), (20, 45))
-REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((8, 45), (11, 45), (15, 45), (20, 45))
+REVIEWNOTE_SCHEDULE_WEEKEND_KST = ((5, 45), (10, 45), (14, 45), (20, 45))
 REVIEWNOTE_SCHEDULE_WINDOW_MINUTES = 45
 # 상세 조회는 최소한으로: 기본 5회, 환경변수로 올려도 5회를 넘지 않는다.
 try:

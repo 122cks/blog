@@ -10,7 +10,7 @@ OPENREVIEW_AUTH로 받아 Cookie 헤더로만 사용한다. 로그인 시도 자
 - 후보 기준: 블로그 방문형만, 포함 지역 경쟁률 5:1 이상 또는 신청
   300명 이상, 지역 밖 서울·경기·인천 20:1 이상 추천, 기준 통과
   없으면 플랫폼별 최소 1건 추천.
-- 실행 창: 평일 04:45·13:45 / 주말 07:45·14:45 KST부터 45분.
+- 실행 창: 평일 04:45·13:45 / 주말 04:45·13:45 KST부터 45분.
   수동 검증은 OPENREVIEW_FORCE_RUN=1.
 - 검색 최대 4회, 상세 최대 5건, 간격 10초. 실패 시 그 회차 중단,
   재시도 없음. 429·403·제한·실제 캡차 즉시 중단.
@@ -36,7 +36,7 @@ FORCE_ENV_NAME = "OPENREVIEW_FORCE_RUN"
 PLATFORM_NAME = "오픈리뷰"
 
 SCHEDULE_WEEKDAY_KST = ((4, 45), (13, 45))
-SCHEDULE_WEEKEND_KST = ((7, 45), (14, 45))
+SCHEDULE_WEEKEND_KST = ((4, 45), (13, 45))
 SCHEDULE_WINDOW_MINUTES = 45
 MAX_SEARCH_CALLS = 4
 MAX_DETAIL_CALLS = 5
