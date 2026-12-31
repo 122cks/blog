@@ -901,6 +901,9 @@ function parserParseTimeRanges_(text) {
 //   적합   : 주말 가능하거나 평일 18시 이후 구간이 있음
 //   부적합 : 주말이 막혀 있고 평일 구간이 전부 18시 이전에 끝남
 //   미확인 : 시간·요일 정보가 부족해 단정할 수 없음(제외로 처리하지 않음)
+// '평일 11:30~12:30 예약 불가'처럼 안 되는 시간만 적은 구간. '12:00~19:30 이 외 불가', '14:00~17:00 (주말 불가)'는 되는 시간이라 걸리지 않는다.
+var PARSER_BLOCKED_TIME_RE_ = /(?:(?:매일|평일|주말|[월화수목금토일](?:\s*[~\-–·,\/]\s*[월화수목금토일])*)\s*)?(?:오전|오후)?\s*\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}\s*분)?)\s*[~\-–]\s*(?:오전|오후)?\s*\d{1,2}(?::\d{2}|시(?:\s*\d{1,2}\s*분)?)\s*(?:에는|에|은|는)?\s*(?:예약|체험|방문|이용)?\s*(?:불가|제외)(?:\s*합니다)?\.?/g;
+
 function parserTimeClass_(timeText, possibleDays, impossibleDays) {
   var days = ['월', '화', '수', '목', '금', '토', '일'];
   var possible = {};
@@ -916,7 +919,7 @@ function parserTimeClass_(timeText, possibleDays, impossibleDays) {
       .replace(/당일|공휴일|휴일|\d+[월일](?!\s*[~\-–])/g, ' ').replace(/\s*부터\s*/g, '~').replace(/까지/g, ' ');
   }
   addDays(impossible, cleanDays(impossibleDays).replace(/매일|평일|주말/g, ' '));
-  timeText = cleanDays(timeText);
+  timeText = cleanDays(timeText).replace(PARSER_BLOCKED_TIME_RE_, ' ').trim();
 
   var text = (cleanDays(possibleDays) + ' ' + timeText).trim();
   var daily = /매일|연중|상시/.test(text);

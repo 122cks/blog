@@ -5,9 +5,10 @@
  * '아사이드 보고' 탭과 '조회 기록'까지 쓴다. 체험단 사이트에는 접속하지 않는다.
  *
  * 탭
- * - 알짜 자동: 계산 결과. F1에 '시작', '다시 계산', '보고' 중 하나를 쓰면 실행된다.
+ * - 알짜 자동: 계산 결과. F1에 '시작', '다시 계산', '보고', '점검' 중 하나를 쓰면 실행된다.
  *   B2 요약 추가, B3 확인 못 한 것, B4 개선점은 보고할 때 같이 실리고 비워진다.
  * - 알짜 장부: 캠페인마다 한 줄. 브라우저로 찾은 후보, 확인한 시간, 제외, 보고 횟수.
+ * - 알짜 점검: 금액과 지역은 알짜 기준에 맞는데 보고에서 빠진 곳과 이유. 보고할 때마다 새로 쓴다.
  * - 조회 계획: 플랫폼별로 언제 볼지, 이번 회차 결과, 오른쪽에 기준 금액 설정.
  */
 
@@ -15,6 +16,9 @@ var GEM_AUTO_ = '알짜 자동';
 var GEM_BOOK_ = '알짜 장부';
 var GEM_PLAN_ = '조회 계획';
 var GEM_REPORT_ = '아사이드 보고';
+var GEM_AUDIT_ = '알짜 점검';
+var GEM_AUDIT_HEADERS_ = ['플랫폼', '업체명', '지역', '제공', '신청/모집', '경쟁률', '체험 가능 시간',
+  '신청 마감', '빠진 이유', '링크', '캠페인ID'];
 var GEM_HEAD_ROW_ = 8;
 var GEM_REPORT_HEADERS_ = ['순번', '구분', '업체명', '플랫폼', '지역/주소', '신청/모집',
   '경쟁률', '제공', '체험 가능 시간', '신청 마감', '리뷰 마감', '링크', '신청목록 대조',
@@ -110,19 +114,19 @@ function gemFood_(name, offer, extra) {
     [/솥밥|한정식/, '한식'], [/칵테일|위스키|혼술|\bBAR\b/i, '술집'], [/깐깐|쌀국수|베트남|분짜/, '베트남음식'], [/참치/, '참치회'], [/장어/, '장어구이'], [/오마카세|스시|초밥/, '초밥(일식)'],
     [/양꼬치|양갈비|양고기/, '양고기'], [/곱창|대창|막창/, '곱창'],
     [/족발|보쌈/, '족발·보쌈'], [/샤브/, '샤브샤브'], [/마라/, '마라탕(중식)'],
-    [/닭갈비|닭볶음|닭도리|찜닭|닭한마리/, '닭요리'], [/치킨|통닭/, '치킨'],
+    [/오리(?!지널|온|엔|진)/, '오리고기'], [/닭갈비|닭볶음|닭도리|찜닭|닭한마리/, '닭요리'], [/치킨|통닭/, '치킨'],
     [/야키토리|이자카야|꼬치/, '이자카야(일식)'], [/돈까스|돈카츠|카츠/, '돈가스'],
     [/삼겹|목살|돼지|흑돼지|주먹고기|항정|돈마호크/, '돼지고기구이'],
     [/한우|소갈비|소고기|우대갈비|차돌|안심|등심|스테이크/, '소고기'],
     [/갈비/, '갈비구이'], [/연탄구이|고기|숯불|화로/, '고기구이'],
     [/파스타|피자|리조또|이탈리/, '파스타·피자(양식)'], [/짬뽕|짜장|탕수육|중식|딤섬|중화/, '중식'],
     [/조개|해물|아구|낙지|쭈꾸미|주꾸미|새우|굴|꼬막/, '해산물'], [/횟집|활어|숙성회|방어|모둠회|(?:^|\s)회(?:\s|$)/, '회'],
-    [/국밥|순대|해장국|곰탕|설렁탕|감자탕/, '국밥·탕'], [/라멘|우동|소바/, '일본면'],
+    [/국밥|순대|해장|곰탕|설렁탕|감자탕/, '국밥·탕'], [/라멘|우동|소바/, '일본면'],
     [/태국|팟타이/, '태국음식'], [/인도|커리|카레/, '커리'],
     [/칼국수|국수|냉면|막국수/, '면요리'], [/부대찌개|찌개|전골/, '찌개·전골'],
     [/떡볶이|김밥|분식/, '분식'], [/버거|햄버거/, '햄버거'], [/뷔페/, '뷔페'],
     [/케이크|베이커리|빵|도넛|디저트|마카롱/, '디저트·빵'], [/커피|카페|음료/, '카페'],
-    [/술집|주점|포차|맥주|호프|펍|와인/, '술집'], [/한정식|백반|식당|한식/, '한식'],
+    [/술집|주점|포차|맥주|호프|펍|와인/, '술집'], [/한정식|백반|식당|한식|밥상/, '한식'],
     [/숙박|호텔|펜션|스테이/, '숙박']
   ];
   function pick(t) {
@@ -316,6 +320,11 @@ function gemCandidates_(ss, book) {
   return list;
 }
 
+function gemNeed_(where, regionKind, S) {
+  return regionKind === '김포' || /고양|일산|덕양/.test(where) ? S['고양·김포 최소 금액']
+    : (GEM_NEAR_RE_.test(where) ? S['가까운 지역 최소 금액'] : S['기본 최소 금액']);
+}
+
 function gemJudge_(o, ctx) {
   var S = ctx.S, b = o.book || {}, bad = function (why) { return { kind: '', why: why }; };
   var key = o.platform + '|' + o.id;
@@ -328,7 +337,7 @@ function gemJudge_(o, ctx) {
   if (o.end && o.end < ctx.today) return bad('신청 마감');
   if (o.expired) return bad('마감 또는 오래 확인 안 됨');
   if (parserIsNonFood_(o.name, o.offer) ||
-      /펌(?:\s|\]|\)|$)|연장|살롱|수업|레코딩|선물\s*세트|츄르|고양이|동물\s*카페|입장권|점사(?![장용은])|철학관|신당(?!동)/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
+      /펌(?:\s|\]|\)|$)|연장|(?<!해장)살롱|수업|레코딩|선물\s*세트|츄르|고양이|동물\s*카페|입장권|점사(?![장용은])|철학관|신당(?!동)/.test(o.name + ' ' + o.offer)) return bad('음식점 아님');
   var food = o.food || gemFood_(o.name, o.offer, o.extra);
   if (food === '확인 필요' && !/식사|체험권|이용권|코스|메뉴|인분|세트/.test(o.offer)) return bad('음식점인지 확인 안 됨');
   if (/배송|택배|기자단|구매평|재택/.test(o.name + ' ' + o.offer) ||
@@ -346,11 +355,12 @@ function gemJudge_(o, ctx) {
 
   var where = place + ' ' + o.name;
   var amount = parserOfferAmount_(o.offer) || 0;
-  var need = region.kind === '김포' || /고양|일산|덕양/.test(where) ? S['고양·김포 최소 금액']
-    : (GEM_NEAR_RE_.test(where) ? S['가까운 지역 최소 금액'] : S['기본 최소 금액']);
+  var need = gemNeed_(where, region.kind, S);
   var limit = o.platform === '리뷰노트' ? S['리뷰노트 경쟁률 상한'] : S['경쟁률 상한'];
   var time = parserTimeClass_(o.time, o.days, o.noDays);
   if (!o.time && time.kind === '적합' && !o.days) time = { kind: '미확인', reason: '체험시간 미확인' };
+  // 안 되는 시간만 적혀 있으면 상세를 다시 열어도 알 수 없다. 예약 때 확인할 것으로 둔다.
+  var onlyBlocked = time.kind === '미확인' && !!o.time && o.time.search(PARSER_BLOCKED_TIME_RE_) >= 0;
   // 시각만 있고 요일이 없으면 주말이 된다고 적지 않는다.
   var noDay = o.time && !/[월화수목금토일](?![가-힣])|요일|평일|주말|매일|연중|상시|휴무|공휴일|\d+\/\d+/.test([o.days, o.noDays, o.time].join(' '));
   if (noDay && time.kind === '적합') {
@@ -367,8 +377,8 @@ function gemJudge_(o, ctx) {
     (home ? 15 : near ? 12 : /영등포|여의도|문래|당산/.test(where) ? 8 : 4));
 
   var todo = [];
-  if (time.kind === '미확인' && !o.timeNone) todo.push('체험 시간');
-  if (noDay && time.kind === '미확인') todo.push('가능 요일');
+  if (time.kind === '미확인' && !o.timeNone && !onlyBlocked) todo.push('체험 시간');
+  if (noDay && time.kind === '미확인' && !onlyBlocked) todo.push('가능 요일');
   if (!amount) todo.push('제공 금액');
   if (o.ratio === '') todo.push('신청자수');
   if (!o.end) todo.push('신청 마감');
@@ -404,14 +414,14 @@ function gemJudge_(o, ctx) {
   if (home) plus.push('집과 가까움');
   if (time.kind === '부적합') minus.push('평일 낮만 가능');
   if (noDay) minus.push('요일 표시 없음, 예약 때 확인');
-  if (time.kind === '미확인' && !noDay) minus.push(o.timeNone ? '상세에 시간이 없어 예약 때 저녁·주말 되는지 확인' : '체험 시간 확인 필요');
+  if (time.kind === '미확인' && !noDay) minus.push(onlyBlocked ? '되는 시간이 안 적혀 있어 예약 때 저녁·주말 되는지 확인' : o.timeNone ? '상세에 시간이 없어 예약 때 저녁·주말 되는지 확인' : '체험 시간 확인 필요');
   if (/추가\s*금|예약금|보증금|이상\s*(?:주문|결제)|초과\s*금/.test(o.offer + ' ' + o.guide)) minus.push('추가 결제 조건 있음');
   if (/등급\s*순/.test(o.guide)) minus.push('등급순 선정');
   if (visit.other) minus.push('다른 지점 방문 이력(' + visit.other + ')');
   if (o.end === ctx.today) minus.push('오늘 마감');
   if (o.check.indexOf('대조 완료') !== 0) minus.push('신청 여부는 시트로만 대조');
   if (kind === '알짜(도전)') minus.unshift('경쟁률 ' + o.ratio + '대1로 높음');
-  return { kind: kind, why: why, score: score, amount: amount, todo: todo, home: home,
+  return { kind: kind, why: why, score: score, amount: amount, todo: todo, home: home, onlyBlocked: onlyBlocked,
     note: (b.shown ? '' : '새로 뜸. ') + '신청할 이유: ' + plus.join(', ') + ' / 걸리는 점: ' +
       (minus.join(', ') || '없음') + (b.memo ? ' / ' + b.memo : '') + ' (' + o.source +
       (o.seenAt ? ' ' + gemMD_(o.seenAt) : '') + ')' };
@@ -421,7 +431,7 @@ function gemLine_(o, j) {
   return ['', j.kind, o.name, o.platform, [o.region, o.addr].filter(String).join(' / ') || '확인 필요',
     o.a !== '' && o.r ? '신청 ' + o.a + '명 / 모집 ' + o.r + '명' : '확인 필요',
     o.ratio !== '' ? o.ratio + '대1' : '확인 필요', o.offer || '확인 필요',
-    gemTime_([o.days, o.time].filter(String).join(' ')) || (o.timeNone ? '미표시(상세에 없음)' : '확인 필요'), o.end || '확인 필요', o.review || '확인 필요',
+    (j.onlyBlocked ? '되는 시간 미표시(' + gemTime_(o.time) + ')' : gemTime_([o.days, o.time].filter(String).join(' '))) || (o.timeNone ? '미표시(상세에 없음)' : '확인 필요'), o.end || '확인 필요', o.review || '확인 필요',
     o.link, o.check.indexOf('대조 완료') === 0 ? '대조 완료' : '신청내역 탭 대조 완료', j.note,
     o.food || gemFood_(o.name, o.offer, o.extra), String(j.score), j.todo.join(', '), o.id,
     String((o.book && o.book.shown) || 0)];
@@ -464,7 +474,7 @@ function gemPick_(ss, sheets) {
     (reasons[why] = reasons[why] || []).push(b.name);
   });
   Object.keys(reasons).forEach(function (w) { dropped.push(reasons[w].join(', ') + '(' + w + ')'); });
-  return { picks: picks, dropped: dropped, ctx: ctx, total: all.length };
+  return { picks: picks, dropped: dropped, ctx: ctx, total: all.length, all: all, judged: judged };
 }
 
 // 선정됐는데 블로그 체험단에 예약일이 아직 없는 건
@@ -607,6 +617,65 @@ function gemTime_(text) {
   return t.replace(/(\d{1,2}:\d{2})\s*[~\-–]\s*(\d{1,2}:\d{2})/g, '$1~$2').replace(/\s+/g, ' ').trim();
 }
 
+// 우리 지역이고 금액이 알짜 기준 이상인데 이번 보고에 없는 곳과 이유
+function gemMissed_(res, reported) {
+  var S = res.ctx.S, today = res.ctx.today, links = {}, names = {}, out = [];
+  reported.forEach(function (l) { links[l[11]] = true; names[gemNorm_(l[2])] = true; });
+  res.all.forEach(function (o) {
+    var j = res.judged[o.platform + '|' + o.id];
+    if (!j || (o.link && links[o.link]) || (o.end && o.end < today)) return;
+    var place = o.region + ' ' + o.addr, kind = parserRegionKind_(place, o.name).kind;
+    if ((kind !== '포함' && kind !== '김포') || /제외 지역|지역 밖/.test(j.why)) return;
+    var amount = parserOfferAmount_(o.offer) || 0;
+    if (amount < gemNeed_(place + ' ' + o.name, kind, S)) return;
+    var why = j.kind ? '점수 순서에서 밀림(' + j.score + '점, ' + j.kind + ')' : j.why, group = '점수 순서에서 밀림';
+    if (names[gemNorm_(o.name)]) why = group = '이번 보고에 같은 업체가 있음';
+    else if (j.kind === '확인 후보') { why = '확인 필요: ' + (j.todo.join(', ') || '모집 상태'); group = '확인 필요'; }
+    else if (!j.kind) {
+      group = /^(신청 상태|같은 업체|신청함)/.test(why) ? '이미 신청함' : /번 보고 완료$/.test(why) ? '이미 여러 번 보고함'
+        : /^제외/.test(why) ? '직접 확인해 제외' : /^경쟁률/.test(why) ? '경쟁률이 높음' : why.replace(/\(.*$/, '');
+    }
+    out.push({ group: group, rank: group === '점수 순서에서 밀림' ? 1000 + j.score : 0, amount: amount,
+      row: [o.platform, o.name, o.region || o.addr, o.offer,
+        o.a !== '' && o.r ? '신청 ' + o.a + '명 / 모집 ' + o.r + '명' : '미표시',
+        o.ratio !== '' ? o.ratio + '대1' : '미표시',
+        gemTime_([o.days, o.time].filter(String).join(' ')) || '미표시', o.end || '미표시', why, o.link, o.id].map(String) });
+  });
+  return out.sort(function (a, b) {
+    return b.rank - a.rank || (a.group < b.group ? -1 : a.group > b.group ? 1 : b.amount - a.amount);
+  });
+}
+
+/** 뮤즈가 누락을 점검할 때 읽는 탭. '아사이드 보고'에 지금 적힌 내용과 비교하고, 보고 탭은 건드리지 않는다. */
+function gemAudit_(ss, res) {
+  var sh = gemSheet_(ss, GEM_AUDIT_, GEM_AUDIT_HEADERS_, 5), W = GEM_AUDIT_HEADERS_.length;
+  var rep = ss.getSheetByName(GEM_REPORT_);
+  var label = gemStamp_(rep.getRange(1, 2).getValue());
+  var reported = rep.getRange(7, 1, Math.max(rep.getLastRow() - 6, 1), GEM_REPORT_HEADERS_.length).getValues()
+    .map(function (r) { return r.map(gemStamp_); }).filter(function (r) { return r[2]; });
+  var t = gemRows_(ss.getSheetByName(PARSER_CANDIDATE_SHEET_), 1), base = 0, rec = 0;
+  t.rows.forEach(function (r) {
+    var x = parserRowText_(r, t.col, '추천 여부');
+    if (parserRowText_(r, t.col, '만료 여부') === '만료') return;
+    if (x === '본리스트 추천') base++;
+    else if (x === '조건밖 추천') rec++;
+  });
+  var miss = gemMissed_(res, reported), count = {}, order = [];
+  miss.forEach(function (m) { if (!count[m.group]) { count[m.group] = 0; order.push(m.group); } count[m.group]++; });
+  function pad(a) { while (a.length < W) a.push(''); return a; }
+  var out = [pad(['회차', label, '작성 시각', gemNow_()]),
+    pad(['건수', '자동 조회 본 리스트 ' + base + '건, 추천 ' + rec + '건. 이번 보고 ' + reported.length +
+      '건. 지역·금액은 맞는데 보고에 없는 곳 ' + miss.length + '건']),
+    pad(['빠진 이유', order.map(function (k) { return k + ' ' + count[k] + '건'; }).join(', ') || '없음']),
+    pad(['용도', '누락 점검용. 사용자 보고에는 옮기지 않음']), GEM_AUDIT_HEADERS_.slice()]
+    .concat(miss.map(function (m) { return m.row; }));
+  if (sh.getMaxRows() < out.length) sh.insertRowsAfter(sh.getMaxRows(), out.length - sh.getMaxRows());
+  var old = sh.getLastRow();
+  sh.getRange(1, 1, out.length, W).setNumberFormat('@').setValues(out);
+  if (old > out.length) sh.getRange(out.length + 1, 1, old - out.length, W).clearContent();
+  return '점검함(빠진 곳 ' + miss.length + '건)';
+}
+
 function gemTell_(l) {
   return l[2] + '(' + l[14].replace(' (업체명으로 추정)', '') + ', ' + l[4].split(' / ')[0].split(' ').slice(0, 3).join(' ') + ', ' +
     l[7].slice(0, 40) + ', ' + l[6] + ', ' + l[8].slice(0, 30) + ', ' + gemMD_(l[9]) + ' 마감, ' + l[3] + ')';
@@ -660,7 +729,7 @@ function gemReport_(ss, byAside) {
 
   var W = GEM_REPORT_HEADERS_.length;
   function pad(a) { a = a.slice(0, W); while (a.length < W) a.push(''); return a; }
-  var out = [pad(['회차', round.label, '보고 상태', '완료', '작성 시각', gemNow_(), '작성자', byAside ? 'Aside' : '시트 자동']),
+  var out = [pad(['회차', round.label, '보고 상태', '완료', '작성 시각', gemNow_(), '작성자', byAside ? 'Aside' : '시트 자동', '누락 점검', "'" + GEM_AUDIT_ + "' 탭"]),
     pad(['요약', summary]),
     pad(['확인 못 한 것', '조회 불가 ' + blocked.length + '곳' + (blocked.length ? ': ' + blocked.join(', ') : '') +
       (extra[1] ? '. ' + extra[1] : '')]),
@@ -672,6 +741,8 @@ function gemReport_(ss, byAside) {
   var old = rep.getLastRow();
   rep.getRange(1, 1, out.length, W).setNumberFormat('@').setValues(out);
   if (old > out.length) rep.getRange(out.length + 1, 1, old - out.length, W).clearContent();
+  // 점검 탭이 잘못돼도 보고는 끝까지 쓴다.
+  try { gemAudit_(ss, b.res); } catch (err) { console.error(err); }
   if (byAside) {
     gemCount_(b, lines);
     gemPlanCommit_(ss, b, lines);
@@ -778,13 +849,14 @@ function gemOnEdit_(e) {
   var sh = e.range.getSheet();
   if (sh.getName() !== GEM_AUTO_ || e.range.getRow() !== 1) return;
   var cmd = parserText_(sh.getRange('F1').getValue());
-  if (cmd !== '시작' && cmd !== '다시 계산' && cmd !== '보고') return;
+  if (cmd !== '시작' && cmd !== '다시 계산' && cmd !== '보고' && cmd !== '점검') return;
   var ss = e.source || SpreadsheetApp.getActiveSpreadsheet(), msg;
   sh.getRange('F1').clearContent();
   sh.getRange('H1').setValue(cmd + ' 하는 중 ' + gemNow_());
   try {
     if (cmd === '보고') msg = gemReport_(ss, true);
     else if (cmd === '시작') msg = gemStart_(ss);
+    else if (cmd === '점검') msg = gemAudit_(ss, gemPick_(ss, gemSetup_(ss)));
     else { gemBuild_(ss); msg = '다시 계산함'; }
   } catch (err) {
     msg = '실패: ' + String(err && err.message ? err.message : err).slice(0, 150);
