@@ -35,8 +35,10 @@ var GEM_SETTINGS_ = [
   ['경쟁률 상한', 20], ['리뷰노트 경쟁률 상한', 40], ['도전 최소 금액', 80000],
   ['평일 낮 예외 금액', 150000], ['집 근처 최소 금액', 30000], ['집 근처 최소 경쟁률', 3],
   ['등급용 최소 금액', 30000], ['등급용 경쟁률 상한', 10], ['알짜 최대 건수', 8],
-  ['같은 곳 보고 최대 횟수', 3]
+  ['같은 곳 보고 최대 횟수', 3], ['보고에서 뺄 경쟁률', 1]
 ];
+// 신청이 모집보다 적은 곳은 인기가 없는 곳이라 보고하지 않는다(2026-12-31 사용자 지시). 후보와 장부에는 그대로 두고 회차마다 다시 판정한다.
+var GEM_LOW_ = '경쟁률이 낮아 보고에서 뺌';
 var GEM_NEAR_RE_ = /부평|계양|청라|서해구|인천\s*서구|소사|오정|송내|강서|마곡|화곡|발산|등촌|가양|방화|염창|까치산|부천/;
 var GEM_HOME_RE_ = /부평|계양|청라|서해구|인천\s*서구|가정동|루원|화곡|까치산/;
 
@@ -404,6 +406,7 @@ function gemJudge_(o, ctx) {
   if (kind && stale) kind = good && o.platform !== '리뷰노트' ? '확인 후보' : '';
   if (kind === '확인 후보' && o.end === ctx.today) kind = '';
   if (!kind && !why) why = '오래 확인 안 됨';
+  if (kind && o.ratio !== '' && o.ratio <= S['보고에서 뺄 경쟁률']) { kind = ''; why = GEM_LOW_ + '(' + o.ratio + '대1)'; }
 
   var plus = [amount ? gemWon_(amount) + ' 제공' : '제공 금액 미표시'], minus = [];
   if (o.a !== '' && o.r) {
@@ -466,8 +469,11 @@ function gemPick_(ss, sheets) {
     var l = ctx.book.map[k].last;
     if (l !== ctx.label && l > last) last = l;
   });
+  var low = {};
+  all.forEach(function (o) { if (o.ratio !== '' && o.ratio <= ctx.S['보고에서 뺄 경쟁률']) low[o.platform + '|' + o.id] = true; });
   Object.keys(ctx.book.map).forEach(function (k) {
     var b = ctx.book.map[k];
+    if (low[k]) return;
     if (!last || b.last !== last || b.kind !== '알짜' || chosen[k]) return;
     var j = judged[k];
     var why = !j ? '목록에서 사라짐' : j.kind ? '더 좋은 곳에 밀림' : j.why;
@@ -633,7 +639,7 @@ function gemMissed_(res, reported) {
     else if (j.kind === '확인 후보') { why = '확인 필요: ' + (j.todo.join(', ') || '모집 상태'); group = '확인 필요'; }
     else if (!j.kind) {
       group = /^(신청 상태|같은 업체|신청함)/.test(why) ? '이미 신청함' : /번 보고 완료$/.test(why) ? '이미 여러 번 보고함'
-        : /^제외/.test(why) ? '직접 확인해 제외' : /^경쟁률/.test(why) ? '경쟁률이 높음' : why.replace(/\(.*$/, '');
+        : /^제외/.test(why) ? '직접 확인해 제외' : why.indexOf(GEM_LOW_) === 0 ? GEM_LOW_ : /^경쟁률/.test(why) ? '경쟁률이 높음' : why.replace(/\(.*$/, '');
     }
     out.push({ group: group, rank: group === '점수 순서에서 밀림' ? 1000 + j.score : 0, amount: amount,
       row: [o.platform, o.name, o.region || o.addr, o.offer,
